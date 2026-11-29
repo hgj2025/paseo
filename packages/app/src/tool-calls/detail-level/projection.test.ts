@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ToolCallDetail } from "@getpaseo/protocol/agent-types";
-import type { StreamItem, ThoughtItem, ToolCallItem } from "@/types/stream";
-import { buildOverviewPreview } from "./overview/preview";
+import type { StreamItem, ToolCallItem } from "@/types/stream";
 import {
   prepareToolCallHistory,
   projectToolCallDetailLevel,
@@ -46,26 +45,11 @@ function assistant(id: string): AssistantMessageItem {
   };
 }
 
-function thought(
-  id: string,
-  text = `thinking ${id}`,
-  status: ThoughtItem["status"] = "ready",
-): ThoughtItem {
-  return {
-    kind: "thought",
-    id,
-    text,
-    status,
-    timestamp: new Date("2026-01-01T00:00:30.000Z"),
-  };
-}
-
 function project(input: {
   level: ToolCallDetailLevel;
   tail?: StreamItem[];
   head?: StreamItem[];
   isTurnActive?: boolean;
-  foldThoughts?: boolean;
   preparedHistory?: PreparedToolCallHistory | null;
 }) {
   const tail = input.tail ?? [];
@@ -73,11 +57,8 @@ function project(input: {
     level: input.level,
     tail,
     head: input.head ?? [],
-    preparedHistory:
-      input.preparedHistory ??
-      prepareToolCallHistory(input.level, tail, { foldThoughts: input.foldThoughts }),
+    preparedHistory: input.preparedHistory ?? prepareToolCallHistory(input.level, tail),
     isTurnActive: input.isTurnActive ?? false,
-    foldThoughts: input.foldThoughts,
   });
 }
 
@@ -143,11 +124,7 @@ describe("tool call detail-level projection", () => {
       preparedHistory: prepared,
     });
     expect(single.head).toEqual([firstCall]);
-    expect(single.groupsByHostId.get(firstCall.id)?.run).toMatchObject({
-      calls: [firstCall],
-      latest: firstCall,
-      isSealed: false,
-    });
+    expect(single.groupsByHostId.size).toBe(0);
 
     const grouped = project({
       level: "overview",
@@ -175,18 +152,11 @@ describe("tool call detail-level projection", () => {
     expect(result.groupsByHostId.get("1")?.isLoading).toBe(true);
   });
 
-  it("builds a loading aggregate for a one-call run", () => {
+  it("leaves a running lone call visible without an aggregate", () => {
     const call = toolCall("1", { type: "shell", command: "one" }, { status: "running" });
     const result = project({ level: "overview", head: [call], isTurnActive: true });
-    const group = result.groupsByHostId.get(call.id);
-    if (!group) {
-      throw new Error("Expected an overview group");
-    }
-
-    expect(group).toMatchObject({
-      isLoading: true,
-      summary: { commandCount: 1 },
-    });
+    expect(result.head).toEqual([call]);
+    expect(result.groupsByHostId.size).toBe(0);
   });
 
   it("keeps an active overview group on its latest call until a visible boundary arrives", () => {
@@ -288,12 +258,13 @@ describe("tool call detail-level projection", () => {
       run: expect.any(Object),
       isLoading: false,
       summary: {
+        thoughtCount: 0,
         editedFileCount: 1,
         commandCount: 1,
         readFileCount: 2,
         searchCount: 0,
         otherToolCount: 0,
-        paseoCallCount: 0,
+        paseoActions: {},
       },
     });
   });
@@ -361,7 +332,7 @@ describe("tool call detail-level projection", () => {
     const result = project({ level: "overview", head: calls });
 
     expect(result.groupsByHostId.get("1")).toMatchObject({
-      summary: { otherToolCount: 2, paseoCallCount: 2 },
+      summary: { otherToolCount: 2, paseoActions: { "Listed agents": 1, "List worktrees": 1 } },
     });
   });
 
@@ -379,7 +350,11 @@ describe("tool call detail-level projection", () => {
     const result = project({ level: "overview", head: calls });
 
     expect(result.groupsByHostId.get("1")).toMatchObject({
-      summary: { searchCount: 3, otherToolCount: 0, paseoCallCount: 3 },
+      summary: {
+        searchCount: 3,
+        otherToolCount: 0,
+        paseoActions: { "Listed providers": 1, "List worktrees": 2 },
+      },
     });
   });
 
@@ -509,192 +484,105 @@ describe("tool call detail-level projection", () => {
     const result = project({ level: "overview", head: [singleCall, plan, speak] });
 
     expect(result.head).toEqual([singleCall, plan, speak]);
-    expect(result.groupsByHostId.get(singleCall.id)?.run.calls).toEqual([singleCall]);
-    expect(result.groupsByHostId.size).toBe(1);
-  });
-
-  it("folds interleaved and adjacent thoughts into one overview group in chronological order", () => {
-    const leadingThought = thought("t0", "check branch");
-    const cmd = toolCall("1", { type: "shell", command: "git status" });
-    const midThought = thought("t1", "inspect conflict");
-    const read = toolCall("2", { type: "read", filePath: "/repo/eden.proxy.js" });
-    const trailingThought = thought("t2", "ready to edit");
-    const reply = assistant("done");
-
-    const result = project({
-      level: "overview",
-      tail: [leadingThought, cmd, midThought, read, trailingThought, reply],
-    });
-
-    expect(result.tail).toEqual([
-      expect.objectContaining({ id: cmd.id, timestamp: read.timestamp }),
-      reply,
-    ]);
-    const group = result.groupsByHostId.get(cmd.id);
-    expect(group?.run.calls).toEqual([cmd, read]);
-    expect(group?.run.entries).toEqual([leadingThought, cmd, midThought, read, trailingThought]);
-    expect(group?.summary).toMatchObject({ commandCount: 1, readFileCount: 1 });
-  });
-
-  it("keeps standalone thoughts ungrouped when no tool calls are adjacent", () => {
-    const t1 = thought("t1", "just reasoning");
-    const reply = assistant("answer");
-    const tail = [t1, reply];
-
-    const result = project({ level: "overview", tail });
-
-    expect(result.tail).toBe(tail);
     expect(result.groupsByHostId.size).toBe(0);
-  });
-
-  it("folds a live streaming thought across the history/head boundary and marks the group loading", () => {
-    const cmd = toolCall("1", { type: "shell", command: "git merge-base HEAD master" });
-    const liveThought = thought("t1", "comparing diff", "loading");
-    const tail = [assistant("start"), cmd];
-
-    const result = project({
-      level: "overview",
-      tail,
-      head: [liveThought],
-      isTurnActive: true,
-    });
-
-    expect(result.tail).toEqual([tail[0], cmd]);
-    expect(result.head).toEqual([]);
-    const group = result.groupsByHostId.get(cmd.id);
-    expect(group).toMatchObject({
-      isLoading: true,
-      run: {
-        calls: [cmd],
-        entries: [cmd, liveThought],
-        isSealed: false,
-      },
-    });
-    expect(result.historyGroupUpdatesByHostId.get(cmd.id)).toBe(group);
-  });
-
-  it("does not split an overview group on whitespace-only assistant placeholders", () => {
-    const t1 = thought("t1", "first thought");
-    const cmd1 = toolCall("1", { type: "shell", command: "git status" });
-    const blank: AssistantMessageItem = {
-      kind: "assistant_message",
-      id: "blank",
-      text: "  \n\t ",
-      timestamp: new Date("2026-01-01T00:00:35.000Z"),
-    };
-    const t2 = thought("t2", "second thought");
-    const cmd2 = toolCall("2", { type: "shell", command: "git diff" });
-    const reply = assistant("final answer");
-
-    const result = project({
-      level: "overview",
-      tail: [t1, cmd1, blank, t2, cmd2, reply],
-    });
-
-    expect(result.tail).toEqual([
-      expect.objectContaining({ id: cmd1.id, timestamp: cmd2.timestamp }),
-      reply,
-    ]);
-    expect(result.groupsByHostId.get(cmd1.id)?.run.entries).toEqual([t1, cmd1, t2, cmd2]);
-  });
-
-  it("keeps thoughts outside overview groups when foldThoughts is disabled", () => {
-    const cmd = toolCall("1", { type: "shell", command: "git status" });
-    const midThought = thought("t1", "auto expanded reasoning");
-    const read = toolCall("2", { type: "read", filePath: "/repo/eden.proxy.js" });
-
-    const result = project({
-      level: "overview",
-      tail: [cmd, midThought, read],
-      foldThoughts: false,
-    });
-
-    expect(result.tail.map((item) => item.id)).toEqual(["1", "t1", "2"]);
-    expect(result.groupsByHostId.get("1")?.run.entries).toEqual([cmd]);
-    expect(result.groupsByHostId.get("2")?.run.entries).toEqual([read]);
   });
 });
 
-describe("overview target preview", () => {
-  it("shows relative path and openFilePath for a single file call", () => {
-    const edit = toolCall("1", { type: "edit", filePath: "/repo/src/eden.proxy.js" });
-    const result = project({ level: "overview", tail: [edit] });
-    const group = result.groupsByHostId.get("1")!;
+it("keeps a heartbeat trigger visible outside grouped work", () => {
+  const trigger = toolCall(
+    "1",
+    { type: "plain_text", text: "Check progress" },
+    { name: "heartbeat" },
+  );
+  const work = toolCall("2", { type: "shell", command: "pwd" });
+  const result = project({ level: "overview", tail: [trigger, work] });
+  expect(result.tail.map((item) => item.id)).toEqual(["1", "2"]);
+  expect(result.groupsByHostId.has("1")).toBe(false);
+});
 
-    expect(buildOverviewPreview(group.run, "/repo")).toEqual({
-      secondaryLabel: "src/eden.proxy.js",
-      openFilePath: "/repo/src/eden.proxy.js",
-    });
-  });
+it("does not merge tools from different canonical turns", () => {
+  const first = toolCall("1", { type: "shell", command: "pwd" });
+  first.turnId = "first";
+  const second = toolCall("2", { type: "shell", command: "ls" });
+  second.turnId = "second";
+  const result = project({ level: "overview", tail: [first, second] });
+  expect(result.tail.map((item) => item.id)).toEqual(["1", "2"]);
+});
 
-  it("shows single-line shell command and falls back to tool name for unknown calls", () => {
-    const shell = toolCall("1", { type: "shell", command: "git diff\n  --stat" });
-    const paseo = toolCall(
-      "2",
-      { type: "unknown", input: null, output: null },
-      { name: "paseo.list_agents" },
-    );
-
-    const shellGroup = project({ level: "overview", tail: [shell] }).groupsByHostId.get("1")!;
-    const paseoGroup = project({ level: "overview", tail: [paseo] }).groupsByHostId.get("2")!;
-
-    expect(buildOverviewPreview(shellGroup.run)).toEqual({
-      secondaryLabel: "git diff --stat",
-    });
-    expect(buildOverviewPreview(paseoGroup.run)).toEqual({
-      secondaryLabel: "List agents",
-    });
-  });
-
-  it("prioritizes edited files and disambiguates colliding basenames in multi-call groups", () => {
-    const calls = [
-      toolCall("1", { type: "shell", command: "git status" }),
-      toolCall("2", { type: "read", filePath: "/repo/README.md" }),
-      toolCall("3", { type: "edit", filePath: "/repo/packages/a/index.ts" }),
-      toolCall("4", { type: "edit", filePath: "/repo/packages/b/index.ts" }),
-    ];
-    const group = project({ level: "overview", tail: calls }).groupsByHostId.get("1")!;
-
-    expect(buildOverviewPreview(group.run, "/repo")).toEqual({
-      secondaryLabel: "packages/a/index.ts, packages/b/index.ts",
-    });
-  });
-
-  it("formats multiple distinct file basenames with overflow count", () => {
-    const calls = [
-      toolCall("1", { type: "read", filePath: "/repo/src/eden.proxy.js" }),
-      toolCall("2", { type: "read", filePath: "/repo/src/edenx.config.ts" }),
-      toolCall("3", { type: "read", filePath: "/repo/src/package.json" }),
-    ];
-    const group = project({ level: "overview", tail: calls }).groupsByHostId.get("1")!;
-
-    expect(buildOverviewPreview(group.run, "/repo")).toEqual({
-      secondaryLabel: "eden.proxy.js, edenx.config.ts +1",
-    });
-  });
-
-  it("joins distinct shell commands when settled and highlights the running command while active", () => {
-    const calls = [
-      toolCall("1", { type: "shell", command: "git merge-base HEAD master" }),
-      toolCall("2", { type: "shell", command: "git diff --stat" }, { status: "running" }),
-    ];
-
-    const liveGroup = project({
+it.each([false, true])(
+  "handles streaming reasoning across retained history (Expand thinking %s)",
+  (autoExpandReasoning) => {
+    const call = { ...toolCall("1", { type: "shell", command: "echo ok" }), turnId: "run" };
+    const thought: StreamItem = {
+      kind: "thought",
+      id: "reasoning",
+      text: "Checking",
+      status: "loading",
+      timestamp: new Date(),
+      turnId: "run",
+    };
+    const tail = [call];
+    const result = project({
       level: "overview",
-      head: calls,
+      tail,
+      head: [thought],
       isTurnActive: true,
-    }).groupsByHostId.get("1")!;
-    expect(buildOverviewPreview(liveGroup.run)).toEqual({
-      secondaryLabel: "git diff --stat",
+      preparedHistory: prepareToolCallHistory("overview", tail, autoExpandReasoning),
     });
+    expect(result.head).toEqual(autoExpandReasoning ? [thought] : []);
+    expect(result.groupsByHostId.get(call.id)?.run.calls).toEqual(
+      autoExpandReasoning ? undefined : [call, thought],
+    );
+    expect(result.groupsByHostId.get(call.id)?.summary).toEqual(
+      autoExpandReasoning
+        ? undefined
+        : expect.objectContaining({
+            commandCount: 1,
+            otherToolCount: 0,
+            thoughtCount: 1,
+          }),
+    );
+  },
+);
 
-    const settledCalls = [calls[0]!, toolCall("2", { type: "shell", command: "git diff --stat" })];
-    const settledGroup = project({
-      level: "overview",
-      tail: settledCalls,
-    }).groupsByHostId.get("1")!;
-    expect(buildOverviewPreview(settledGroup.run)).toEqual({
-      secondaryLabel: "git merge-base HEAD master · git diff --stat",
-    });
+it("turns a retained lone call into a group without replacing its row key", () => {
+  const first = toolCall("1", { type: "shell", command: "one" });
+  const second = toolCall("2", { type: "shell", command: "two" });
+  const tail = [assistant("before"), first];
+  const preparedHistory = prepareToolCallHistory("overview", tail);
+  const single = project({ level: "overview", tail, preparedHistory, isTurnActive: true });
+  const grouped = project({
+    level: "overview",
+    tail,
+    head: [second],
+    preparedHistory,
+    isTurnActive: true,
   });
+  expect(single.groupsByHostId.size).toBe(0);
+  expect(single.tail).toBe(tail);
+  expect(grouped.tail).toBe(single.tail);
+  expect(grouped.head).toEqual([]);
+  expect(grouped.groupsByHostId.get(first.id)?.run.calls).toEqual([first, second]);
+  expect(grouped.historyGroupUpdatesByHostId.get(first.id)).toBe(
+    grouped.groupsByHostId.get(first.id),
+  );
+});
+
+it("shows one thought as itself until another groupable item arrives", () => {
+  const thought: StreamItem = {
+    kind: "thought",
+    id: "thought",
+    text: "Checking",
+    status: "ready",
+    timestamp: new Date(0),
+  };
+  const single = project({ level: "overview", tail: [thought] });
+  expect(single.tail).toEqual([thought]);
+  expect(single.groupsByHostId.size).toBe(0);
+  const grouped = project({
+    level: "overview",
+    tail: [thought, toolCall("1", { type: "shell", command: "one" })],
+  });
+  expect(grouped.tail.map((item) => item.id)).toEqual([thought.id]);
+  expect(grouped.groupsByHostId.get(thought.id)?.run.calls).toHaveLength(2);
 });

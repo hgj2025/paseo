@@ -21,15 +21,14 @@ export function navigateToAgent(input: NavigateToAgentInput): string {
   try {
     const route = resolveNavigateToAgent(input, {
       readAgentNavTarget: ({ serverId, agentId }) => {
-        const targetSession = useSessionStore.getState().sessions[serverId];
-        const targetAgent =
-          targetSession?.agents.get(agentId) ?? targetSession?.agentDetails.get(agentId);
+        const session = useSessionStore.getState().sessions[serverId];
+        const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
         return {
-          agentWorkspaceId: targetAgent?.workspaceId,
+          agentWorkspaceId: agent?.workspaceId,
         };
       },
-      navigateToHostAgent: (targetRoute) => {
-        router.navigate(targetRoute as Href);
+      navigateToHostAgent: (route) => {
+        router.navigate(route as Href);
       },
       navigateToWorkspace,
     });

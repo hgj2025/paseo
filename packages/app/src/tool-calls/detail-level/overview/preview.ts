@@ -111,8 +111,12 @@ function formatDistinctCallPreviews(
 }
 
 export function buildOverviewPreview(run: ToolCallRun, cwd?: string): OverviewPreview {
-  if (run.calls.length === 1) {
-    const call = run.calls[0]!;
+  const toolCalls = run.calls.filter((item): item is ToolCallItem => item.kind === "tool_call");
+  if (toolCalls.length === 0) {
+    return {};
+  }
+  if (toolCalls.length === 1) {
+    const call = toolCalls[0]!;
     const descriptor = describeToolCall(call);
     const openFilePath = extractToolCallFilePath(descriptor.detail) ?? undefined;
     return {
@@ -122,7 +126,7 @@ export function buildOverviewPreview(run: ToolCallRun, cwd?: string): OverviewPr
   }
 
   if (!run.isSealed) {
-    const activeCall = findActiveCall(run.calls);
+    const activeCall = findActiveCall(toolCalls);
     if (activeCall) {
       const activeLabel = describeCallPreview(activeCall, cwd);
       if (activeLabel) {
@@ -134,7 +138,7 @@ export function buildOverviewPreview(run: ToolCallRun, cwd?: string): OverviewPr
   const editedFiles: string[] = [];
   const readFiles: string[] = [];
   const allFiles: string[] = [];
-  for (const call of run.calls) {
+  for (const call of toolCalls) {
     const { detail } = describeToolCall(call);
     if (detail.type === "edit" || detail.type === "write") {
       appendUnique(editedFiles, detail.filePath);
@@ -160,6 +164,6 @@ export function buildOverviewPreview(run: ToolCallRun, cwd?: string): OverviewPr
   }
 
   return {
-    secondaryLabel: formatDistinctCallPreviews(run.calls, cwd),
+    secondaryLabel: formatDistinctCallPreviews(toolCalls, cwd),
   };
 }

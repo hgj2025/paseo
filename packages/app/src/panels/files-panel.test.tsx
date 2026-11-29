@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import React, { useCallback, useEffect } from "react";
+import React, { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { RetainedPanelActivity } from "@/components/retained-panel";
@@ -24,14 +24,9 @@ vi.mock("@/panels/use-add-file-to-chat", () => ({
 vi.mock("@/stores/session-store-hooks", () => ({ useWorkspaceDirectory: () => "/repo" }));
 vi.mock("./session-files-view", () => ({
   sessionFilesStyles: {},
-  SessionFilesTabs: ({ onChange }: { onChange: (mode: string) => void }) => {
-    const handleClick = useCallback(() => onChange("directory"), [onChange]);
-    return (
-      <button type="button" onClick={handleClick}>
-        Tree
-      </button>
-    );
-  },
+  SessionFilesTabs: ({ onChange }: { onChange: (mode: string) => void }) => (
+    <button onClick={() => onChange("directory")}>Tree</button>
+  ),
 }));
 vi.mock("./session-files", () => ({
   SessionFiles: ({ onBrowse }: { onBrowse: (scope: object, path: string) => void }) => {
@@ -43,12 +38,8 @@ vi.mock("./session-files", () => ({
         activity.releases();
       };
     }, []);
-    const handleBrowse = useCallback(
-      () => onBrowse({ serverId: "remote", workspaceId: "other" }, "/browse"),
-      [onBrowse],
-    );
     return (
-      <button type="button" onClick={handleBrowse}>
+      <button onClick={() => onBrowse({ serverId: "remote", workspaceId: "other" }, "/browse")}>
         Browse
       </button>
     );
