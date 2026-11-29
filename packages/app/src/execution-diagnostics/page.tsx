@@ -19,7 +19,7 @@ export function ExecutionDiagnosticPage() {
       <Button
         size="sm"
         variant="ghost"
-        onPress={() => router.replace(buildSettingsSectionRoute("diagnostics"))}
+        onPress={() => router.replace(buildSettingsSectionRoute("about"))}
       >
         {t("executionDiagnostics.backToDiagnostics")}
       </Button>

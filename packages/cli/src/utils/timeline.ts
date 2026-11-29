@@ -1,4 +1,4 @@
-import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client-core";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 
 export const LIVE_HISTORY_FETCH_TIMEOUT_MS = 2_000;

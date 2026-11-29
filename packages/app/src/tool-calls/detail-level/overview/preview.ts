@@ -63,7 +63,6 @@ function describeCallPreview(call: ToolCallItem, cwd?: string): string | undefin
   const displayStatus = descriptor.status === "executing" ? "running" : descriptor.status;
   const display = buildToolCallDisplayModel({
     name: descriptor.name,
-    agentMessage: call.payload.source === "agent" ? call.payload.data.agentMessage : undefined,
     status: displayStatus,
     error: descriptor.error ?? null,
     detail: descriptor.detail,

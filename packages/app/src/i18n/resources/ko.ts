@@ -259,6 +259,9 @@ export const ko: TranslationResources = {
       searchPlaceholder: "모드 검색...",
       selectWithValue: "에이전트 모드 선택 ({{value}})",
     },
+    sheet: {
+      title: "에이전트 설정",
+    },
     hints: {
       thinking: "사고 모드",
       model: "모델 변경",
@@ -316,6 +319,7 @@ export const ko: TranslationResources = {
     archived: {
       callout: "이 에이전트는 보관되었습니다",
       unarchive: "보관 해제",
+      unarchiving: "보관 해제 중...",
     },
   },
   sessions: {
@@ -536,7 +540,20 @@ export const ko: TranslationResources = {
       copyBranchName: "브랜치 이름 복사",
       copied: "복사됨",
     },
+    linkActions: {
+      openInPaseo: "Paseo에서 열기",
+      openInDefaultBrowser: "기본 브라우저에서 열기",
+      copyLink: "링크 복사",
+      linkCopiedLabel: "링크",
+    },
     fileActions: {
+      revealInFiles: "파일에서 보기",
+      openInDefaultApp: "기본 앱으로 열기",
+      pathCopiedLabel: "경로",
+      relativePathCopiedLabel: "상대 경로",
+      openInDefaultAppFailed: "기본 앱으로 파일을 열 수 없습니다",
+      outsideWorkspace: "이 파일은 작업 공간 밖에 있습니다",
+      notFoundInFiles: "파일에서 해당 파일을 찾을 수 없습니다",
       openFile: "파일 열기",
       openIn: "{{target}}에서 열기",
       openToSide: "옆에 열기",
@@ -569,6 +586,12 @@ export const ko: TranslationResources = {
       },
     },
     fileExplorer: {
+      filter: {
+        placeholder: "파일 검색",
+        clear: "검색 지우기",
+        loading: "파일 검색 중...",
+        empty: "일치하는 파일 없음",
+      },
       sort: {
         name: "이름",
         modified: "수정일",
@@ -680,6 +703,24 @@ export const ko: TranslationResources = {
         invalidUrl: "잘못된 브라우저 URL",
         unsupportedProtocol: "지원되지 않는 브라우저 URL을 차단했습니다: {{protocol}}",
       },
+      routing: {
+        tooltipHost: "{{hostName}}을(를) 통해 탐색 중입니다. 클릭하여 로컬로 탐색하세요.",
+        tooltipLocal: "로컬로 탐색 중입니다. 클릭하여 {{hostName}}을(를) 통해 탐색하세요.",
+        switchToLocal: "브라우저 라우팅을 {{hostName}}에서 로컬로 전환",
+        switchToHost: "브라우저 라우팅을 로컬에서 {{hostName}}(으)로 전환",
+      },
+      proxy: {
+        connecting: "{{hostName}}에 연결 중...",
+        reconnecting: "{{hostName}}에 다시 연결 중...",
+        updateTitle: "이 호스트를 통해 탐색하려면 {{hostName}}을(를) 업데이트하세요",
+        updateDescription: "이 호스트는 아직 브라우저 프록시를 지원하지 않습니다.",
+        routedTitle: "라우팅된 호스트에서는 브라우저 프록시를 사용할 수 없습니다",
+        routedDescription: "이 호스트에 직접 연결하거나 로컬로 탐색하세요.",
+        offlineTitle: "{{hostName}}이(가) 오프라인입니다",
+        offlineDescription: "호스트가 다시 연결될 때까지 기다리거나 로컬로 탐색하세요.",
+        errorTitle: "브라우저 프록시에 연결할 수 없습니다",
+        browseLocally: "로컬로 탐색",
+      },
     },
     terminal: {
       hostDisconnected: "호스트가 연결되어 있지 않습니다",
@@ -762,7 +803,6 @@ export const ko: TranslationResources = {
         agentIdCopiedLabel: "에이전트 ID",
         terminalIdCopiedLabel: "터미널 ID",
         resumeCommandCopiedLabel: "재개 명령",
-        filePathCopiedLabel: "파일 경로",
         resumeIdUnavailable: "재개 ID를 사용할 수 없습니다",
         resumeCommandUnavailable: "재개 명령을 사용할 수 없습니다",
         reloadingAgent: "에이전트 다시 로드 중...",
@@ -1886,6 +1926,12 @@ export const ko: TranslationResources = {
     searchAllPlaceholder: "모든 모델 검색...",
     searchPlaceholder: "모델 검색...",
     openProviderSettings: "{{provider}} 설정 열기",
+    searchModelsAndProfilesPlaceholder: "모델 및 프로필 검색...",
+    shownOfTotal: "{{total}}개 중 {{shown}}개 표시",
+    olderModels: "이전 모델 ({{count}})",
+    allModels: "모든 모델 ({{count}})",
+    olderTag: "이전",
+    allModelsTag: "모든 모델",
   },
   providerCatalog: {
     title: "프로바이더 추가",
@@ -2417,7 +2463,7 @@ export const ko: TranslationResources = {
     title: "설정",
     loading: "설정 불러오는 중...",
     groups: {
-      app: "앱",
+      app: "이 기기",
       host: "호스트",
     },
     hostPicker: {
@@ -2435,7 +2481,9 @@ export const ko: TranslationResources = {
     groupInfo: "{{title}} 정보",
     sections: {
       general: "일반",
+      hosts: "호스트",
       chat: "채팅",
+      chatAndPanes: "채팅 및 패널",
       appearance: "모양",
       sidebar: "사이드바",
       terminal: "터미널",
@@ -2448,6 +2496,16 @@ export const ko: TranslationResources = {
       permissions: "권한",
       diagnostics: "진단",
       about: "정보",
+    },
+    clientHosts: {
+      title: "저장된 호스트",
+      info: "이 기기가 연결하는 호스트입니다. 이름, 아이콘, 배지 및 경로는 이 기기에만 적용됩니다.",
+      backToHosts: "호스트로 돌아가기",
+      routesTitle: "이 기기의 연결 방식",
+      routesInfo:
+        "이 기기가 이 호스트에 연결할 때 사용하는 저장된 경로입니다. Paseo가 가장 빠른 경로를 선택합니다.",
+      addRoute: "경로 추가",
+      activeRoute: "활성",
     },
     layout: en.settings.layout,
     editor: {
@@ -2465,6 +2523,47 @@ export const ko: TranslationResources = {
     },
     notifications: {
       title: "알림",
+      enabled: {
+        label: "알림 사용",
+        description: "이 기기에서 에이전트, 터미널, 플러그인 알림을 받습니다",
+        pausedDescription: "플러그인을 포함한 모든 알림이 이 기기에서 일시 중지되었습니다",
+      },
+      events: {
+        title: "이벤트",
+        agentPermission: {
+          label: "에이전트 권한 필요",
+          description: "승인, 계획 및 질문",
+        },
+        agentError: {
+          label: "에이전트 오류",
+          description: "에이전트가 오류로 중단될 때",
+        },
+        agentFinished: {
+          label: "에이전트 완료",
+          description: "에이전트가 턴을 완료할 때",
+        },
+        terminalNeedsInput: {
+          label: "터미널 입력 대기",
+          description: "터미널 명령이 입력을 기다릴 때",
+        },
+        terminalFinished: {
+          label: "터미널 완료",
+          description: "터미널 명령이 완료될 때",
+        },
+      },
+      plugins: {
+        title: "플러그인",
+        enabled: {
+          label: "플러그인 알림",
+          description: "설치된 플러그인이 알림을 보낼 수 있도록 허용",
+        },
+        empty: "설치된 플러그인이 여기에 표시되어 개별적으로 음소거할 수 있습니다",
+      },
+      legacyHostTitle: "푸시 설정을 위해 호스트 업데이트 필요",
+      legacyHostHint: "이 기기의 맞춤 푸시 알림 설정을 동기화하려면 연결된 호스트를 업데이트하세요",
+      desktop: {
+        title: "시스템",
+      },
       permission: "알림 권한",
       refreshAccessibility: "알림 권한 새로 고침",
       playSound: "소리 재생",
@@ -2482,6 +2581,7 @@ export const ko: TranslationResources = {
       projects: "프로젝트",
       connections: "연결",
       agents: "에이전트",
+      tools: "도구 및 프롬프트",
       agentProfiles: "에이전트 프로필",
       metadata: "메타데이터",
       voice: "음성",
@@ -2491,12 +2591,13 @@ export const ko: TranslationResources = {
       terminals: "터미널",
       plugins: "플러그인",
       host: "개요",
+      daemon: "데몬",
     },
     plugins: pluginSettings.ko,
     metadataGeneration: {
       title: "메타데이터 생성",
       description:
-        "워크스페이스 제목, 브랜치 이름, 커밋 메시지 및 풀 리퀘스트 초안에 사용할 모델을 선택하세요",
+        "워크스페이스 제목, 브랜치 이름, 커밋 메시지 및 풀 리퀘스트 초안에 사용할 모델과 지침을 선택하세요",
       selection: "모델 선택",
       automatic: "자동",
       preferred: "수동",
@@ -2504,6 +2605,10 @@ export const ko: TranslationResources = {
       preferredHint: "Paseo에서 사용할 모델을 선택하세요",
       model: "모델",
       modelHint: "이 모델만 사용합니다. 실패해도 Paseo는 다른 모델을 시도하지 않습니다",
+      instructions: "지침",
+      instructionsHint: "이 호스트에서 생성되는 모든 메타데이터에 적용됩니다",
+      instructionsPlaceholder:
+        "예: 한국어로 작성하세요. 제목과 커밋 메시지의 문체를 일관되게 유지하세요. 긴 대시(—)는 사용하지 마세요.",
       docs: "문서",
       saveError: "메타데이터 생성을 업데이트할 수 없습니다",
     },
@@ -3031,6 +3136,10 @@ export const ko: TranslationResources = {
           delete: "스킬 삭제",
         },
       },
+      tools: {
+        instructionsTitle: "지침",
+        toolsTitle: "에이전트 도구",
+      },
       orchestration: {
         title: "오케스트레이션",
         unavailable: "오케스트레이션을 관리하려면 이 호스트에 연결하세요",
@@ -3097,6 +3206,8 @@ export const ko: TranslationResources = {
       },
       agentProfiles: {
         sectionTitle: "에이전트 프로필",
+        sectionDescription:
+          "빠르게 선택할 수 있고 에이전트가 작업을 위임할 때도 사용할 수 있는 에이전트 설정을 저장합니다",
         unavailable: "에이전트 프로필을 관리하려면 이 호스트에 연결하세요",
         unsupported: "이 호스트에서 실행 중인 데몬은 아직 에이전트 프로필을 지원하지 않습니다",
         emptyState:
@@ -3121,6 +3232,9 @@ export const ko: TranslationResources = {
         featuresLabel: "기능",
         featureCount: "기능 {{count}}개",
         featureCountOne: "기능 {{count}}개",
+        systemPromptLabel: "시스템 프롬프트",
+        systemPromptPlaceholder: "레이아웃, 접근성, 디자인 토큰에 집중하세요.",
+        systemPromptHint: "새 에이전트에만 적용됩니다",
         notesLabel: "사용 시점",
         notesPlaceholder: "UI 작업에 사용 — 컴포넌트, 레이아웃, 디자인 토큰.",
         notesHint: "에이전트가 다른 에이전트를 시작할 때 이 프로필을 선택하는 데 사용됩니다.",
@@ -3158,6 +3272,7 @@ export const ko: TranslationResources = {
         },
       },
       daemon: {
+        runtimeTitle: "에이전트 런타임",
         rename: {
           editLabel: "레이블 편집",
           title: "호스트 이름 변경",
@@ -3297,6 +3412,13 @@ export const ko: TranslationResources = {
         retrying: "다시 시도 중...",
         noSearchMatches: "검색과 일치하는 모델이 없습니다",
         noneDetected: "감지된 모델이 없습니다",
+        shownInfo: "선택한 모델이 선택기에 먼저 표시됩니다. 나머지는 검색으로 찾을 수 있습니다.",
+        shownCount: "표시됨 ({{count}})",
+        allShown: "모든 모델 표시됨",
+        resetShown: "재설정",
+        resetShownLabel: "선택기에 모든 모델 표시",
+        shownReset: "모든 모델을 표시합니다",
+        failedToSaveShown: "표시할 모델을 저장하지 못했습니다",
         noCustom: "사용자 지정 모델 없음",
         title: "모델",
         custom: "사용자 지정 모델",
