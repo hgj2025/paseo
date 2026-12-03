@@ -2458,6 +2458,70 @@ describe("PluginAgentClientRegistry", () => {
     }
   });
 
+  test("strips daemon-only uploadedImage metadata before sending image blocks to a plugin provider", async () => {
+    const harness = createProviderHarness({
+      capabilities: [...CAPABILITIES, "prompt.image", "prompt.steer"],
+      handleInput: async (input, emit) => {
+        if (input.type !== "session.prompt") return false;
+        emit({
+          type: "session.prompt_result",
+          sessionId: input.sessionId,
+          clientMessageId: input.prompt.clientMessageId,
+          result:
+            input.prompt.delivery === "steer"
+              ? { type: "steer", turnId: "turn-1" }
+              : { type: "turn", turnId: "turn-1" },
+        });
+        return true;
+      },
+    });
+    const registry = new PluginAgentClientRegistry(createTestLogger());
+    registry.replace([harness.registration]);
+    const client = registry.clients()[harness.registration.id]!;
+    const session = await client.createSession({ provider: harness.registration.id, cwd: "/tmp" });
+    const promptWithUploadedImage = [
+      { type: "text" as const, text: "describe this screenshot" },
+      {
+        type: "image" as const,
+        data: "iVBORw0KGgo=",
+        mimeType: "image/png",
+        uploadedImage: {
+          id: "upload-1",
+          fileName: "screenshot.png",
+          mimeType: "image/png",
+          size: 123,
+          path: "/tmp/paseo-home/uploads/upload-1-screenshot.png",
+        },
+      },
+    ];
+    try {
+      await expect(
+        session.startTurn(promptWithUploadedImage, { clientMessageId: "msg-image-1" }),
+      ).resolves.toEqual({ turnId: "turn-1" });
+      await expect(
+        session.steerActiveTurn!(promptWithUploadedImage, {
+          expectedTurnId: "turn-1",
+          clientMessageId: "steer-image-1",
+        }),
+      ).resolves.toEqual({ status: "accepted" });
+
+      const prompts = harness.inputs.filter((input) => input.type === "session.prompt");
+      expect(prompts).toHaveLength(2);
+      for (const sent of prompts) {
+        expect(sent.prompt.input).toEqual({
+          type: "message",
+          content: [
+            { type: "text", text: "describe this screenshot" },
+            { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+          ],
+        });
+      }
+    } finally {
+      await session.close();
+      registry.replace([]);
+    }
+  });
+
   test("offers no steering when the provider did not negotiate prompt.steer", async () => {
     const harness = createProviderHarness({
       capabilities: [

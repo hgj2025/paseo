@@ -2309,7 +2309,25 @@ function mapPromptInput(
 }
 
 function mapPromptContent(prompt: AgentPromptInput): ProviderContent[] {
-  const content = typeof prompt === "string" ? [{ type: "text" as const, text: prompt }] : prompt;
+  const content: ProviderContent[] =
+    typeof prompt === "string"
+      ? [{ type: "text", text: prompt }]
+      : prompt.map((block): ProviderContent => {
+          if (block.type === "image") {
+            return { type: "image", data: block.data, mimeType: block.mimeType };
+          }
+          if (block.type === "uploaded_file") {
+            return {
+              type: "uploaded_file",
+              id: block.id,
+              fileName: block.fileName,
+              mimeType: block.mimeType,
+              size: block.size,
+              path: block.path,
+            };
+          }
+          return block;
+        });
   return toJsonValue(content, "prompt content") as ProviderContent[];
 }
 

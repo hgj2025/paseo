@@ -12,7 +12,6 @@ import { ComboboxTrigger } from "@/components/ui/combobox-trigger";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { Combobox, type ComboboxOption, type ComboboxProps } from "@/components/ui/combobox";
 import { ModelBrowser, ModelProviderGlyph, useModelBrowser } from "@/components/model-browser";
-import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative, isWeb } from "@/constants/platform";
 import type { ProviderSelectorProvider } from "@/provider-selection/provider-selection";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
@@ -25,6 +24,7 @@ import {
 import { useKeyboardToggle, type KeyboardToggleAction } from "@/hooks/use-keyboard-toggle";
 
 const EMPTY_COMBOBOX_OPTIONS: ComboboxOption[] = [];
+const DEFAULT_DESKTOP_MIN_WIDTH = 360;
 const DEFAULT_TRIGGER_DECORATION = { showCaret: true, tooltip: undefined };
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 
@@ -86,6 +86,37 @@ function availableProfileAction<T>(
   return !previewing && action ? handler : undefined;
 }
 
+function DefaultModelTriggerContent({
+  provider,
+  serverId,
+  label,
+  toolbar,
+}: {
+  provider: string;
+  serverId: string | null;
+  label: string;
+  toolbar?: CombinedModelSelectorProps["toolbar"];
+}) {
+  return (
+    <>
+      {provider.trim().length > 0 ? (
+        <View style={toolbar ? styles.toolbarGlyph : styles.glyph}>
+          <ModelProviderGlyph
+            provider={provider}
+            serverId={serverId}
+            size={toolbar?.glyph.size ?? ICON_SIZE.md}
+            strokeWidth={toolbar?.glyph.strokeWidth}
+            tone={toolbar?.glyph.tone}
+          />
+        </View>
+      ) : null}
+      <Text style={styles.triggerText} numberOfLines={1} ellipsizeMode="tail">
+        {label}
+      </Text>
+    </>
+  );
+}
+
 export function CombinedModelSelector({
   providers: baseProviders,
   selectedProvider: baseProvider,
@@ -106,7 +137,7 @@ export function CombinedModelSelector({
   disabled = false,
   serverId: baseServerId = null,
   desktopPlacement,
-  desktopMinWidth,
+  desktopMinWidth = DEFAULT_DESKTOP_MIN_WIDTH,
   triggerFill = false,
   toolbar,
 }: CombinedModelSelectorProps) {
@@ -128,7 +159,6 @@ export function CombinedModelSelector({
     loading: isLoading,
     select: selectExecution,
   } = execution;
-  const isCompact = useIsCompactFormFactor();
   const anchorRef = useRef<View>(null);
   const [isOpen, setIsOpen] = useState(false);
   const [isContentReady, setIsContentReady] = useState(isWeb);
@@ -335,20 +365,12 @@ export function CombinedModelSelector({
           chevron={showCaret === false ? null : undefined}
           tooltip={tooltip}
         >
-          {baseProvider.trim().length > 0 ? (
-            <View style={toolbar ? styles.toolbarGlyph : styles.glyph}>
-              <ModelProviderGlyph
-                provider={baseProvider}
-                serverId={baseServerId}
-                size={toolbar?.glyph.size ?? ICON_SIZE.md}
-                strokeWidth={toolbar?.glyph.strokeWidth}
-                tone={toolbar?.glyph.tone}
-              />
-            </View>
-          ) : null}
-          <Text style={styles.triggerText} numberOfLines={1} ellipsizeMode="tail">
-            {currentModelLabel}
-          </Text>
+          <DefaultModelTriggerContent
+            provider={baseProvider}
+            serverId={baseServerId}
+            label={currentModelLabel}
+            toolbar={toolbar}
+          />
         </ComboboxTrigger>
       )}
       <Combobox

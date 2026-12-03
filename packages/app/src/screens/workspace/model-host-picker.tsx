@@ -201,7 +201,7 @@ function ModelHostPicker() {
             keepOpenOnSelect
             desktopPreventInitialFlash
             desktopPlacement="bottom-start"
-            desktopMinWidth={240}
+            desktopMinWidth={280}
             title={t("workspace.execution.chooseHost")}
           />
         ))}
@@ -214,7 +214,7 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: theme.spacing[1],
-    maxWidth: 160,
+    maxWidth: 180,
     minWidth: 0,
   },
   error: { color: theme.colors.foreground, fontSize: theme.fontSize.sm, padding: theme.spacing[3] },
