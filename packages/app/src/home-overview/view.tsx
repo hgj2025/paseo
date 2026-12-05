@@ -1,10 +1,76 @@
 import { useMemo, useState } from "react";
-import { FlatList, Pressable, Text, View } from "react-native";
+import { FlatList, Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { PressHighlight } from "@/components/ui/press-highlight";
 import { AdaptiveTextInput } from "@/components/adaptive-text-input";
+import { useStableEvent } from "@/hooks/use-stable-event";
+import { shortenPath } from "@/utils/shorten-path";
 import type { HomeHost, HomeSession } from "./model";
+
+const sessionKey = (row: HomeSession) => JSON.stringify([row.agent.serverId, row.agent.id]);
+const rowStyle = ({ hovered }: { hovered?: boolean }) => [styles.row, hovered && styles.hover];
+
+function HostFilterButton({
+  item,
+  selected,
+  onSelect,
+}: {
+  item: HomeHost;
+  selected: boolean;
+  onSelect: (serverId: string) => void;
+}) {
+  const handlePress = useStableEvent(() => onSelect(item.serverId));
+  return (
+    <Button size="sm" variant={selected ? "secondary" : "ghost"} onPress={handlePress}>
+      {item.label}
+    </Button>
+  );
+}
+
+function HomeOverviewRow({
+  row,
+  openSession,
+}: {
+  row: HomeSession;
+  openSession: (serverId: string, agentId: string) => void;
+}) {
+  const { t } = useTranslation();
+  const handlePress = useStableEvent(() => openSession(row.agent.serverId, row.agent.id));
+  const workingDirectory = shortenPath(row.agent.cwd);
+  return (
+    <PressHighlight
+      accessibilityRole="button"
+      accessibilityLabel={`${row.agent.serverLabel} · ${row.agent.title || row.agent.id} · ${t(`homeOverview.state.${row.state}`)}`}
+      onPress={handlePress}
+      style={rowStyle}
+    >
+      <View style={styles.rowTop}>
+        <Text style={styles.title} numberOfLines={1}>
+          {row.agent.title || row.agent.id}
+        </Text>
+        <Text
+          style={[
+            styles.status,
+            (row.state === "waiting" || row.state === "failed") && styles.attention,
+          ]}
+        >
+          {t(`homeOverview.state.${row.state}`)}
+        </Text>
+      </View>
+      {workingDirectory ? (
+        <Text style={styles.hint} numberOfLines={1} ellipsizeMode="middle">
+          {workingDirectory}
+        </Text>
+      ) : null}
+      <Text style={styles.hint}>
+        {t("homeOverview.lastActivity")} {row.agent.lastActivityAt.toLocaleTimeString()} ·{" "}
+        {row.agent.id.slice(0, 8)}
+      </Text>
+    </PressHighlight>
+  );
+}
 
 export function HomeOverviewView({
   hosts,
@@ -23,6 +89,12 @@ export function HomeOverviewView({
   const [filter, setFilter] = useState<"active" | "all">("active");
   const [host, setHost] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const selectActiveFilter = useStableEvent(() => setFilter("active"));
+  const selectAllFilter = useStableEvent(() => setFilter("all"));
+  const clearHost = useStableEvent(() => setHost(null));
+  const selectHost = useStableEvent((serverId: string) => setHost(serverId));
+  const activeFilterState = useMemo(() => ({ selected: filter === "active" }), [filter]);
+  const allFilterState = useMemo(() => ({ selected: filter === "all" }), [filter]);
   const rows = useMemo(
     () =>
       sessions.filter(
@@ -43,6 +115,18 @@ export function HomeOverviewView({
   const finished = sessions.filter(
     (row) => row.state === "finished" && row.agent.requiresAttention,
   ).length;
+  const emptyListComponent = useMemo(
+    () =>
+      !loading ? (
+        <Text style={styles.empty}>
+          {t(hosts.length ? "homeOverview.empty" : "homeOverview.noHosts")}
+        </Text>
+      ) : null,
+    [hosts.length, loading, t],
+  );
+  const renderItem = useStableEvent(({ item }: { item: HomeSession }) => (
+    <HomeOverviewRow row={item} openSession={openSession} />
+  ));
   return (
     <View style={styles.body} testID="home-overview">
       <View style={styles.intro}>
@@ -54,16 +138,16 @@ export function HomeOverviewView({
         <Button
           size="sm"
           variant={filter === "active" ? "secondary" : "ghost"}
-          accessibilityState={{ selected: filter === "active" }}
-          onPress={() => setFilter("active")}
+          accessibilityState={activeFilterState}
+          onPress={selectActiveFilter}
         >
           {t("homeOverview.active")}
         </Button>
         <Button
           size="sm"
           variant={filter === "all" ? "secondary" : "ghost"}
-          accessibilityState={{ selected: filter === "all" }}
-          onPress={() => setFilter("all")}
+          accessibilityState={allFilterState}
+          onPress={selectAllFilter}
         >
           {t("homeOverview.all")}
         </Button>
@@ -72,22 +156,16 @@ export function HomeOverviewView({
         </Button>
       </View>
       <View style={styles.controls}>
-        <Button
-          size="sm"
-          variant={host === null ? "secondary" : "ghost"}
-          onPress={() => setHost(null)}
-        >
+        <Button size="sm" variant={host === null ? "secondary" : "ghost"} onPress={clearHost}>
           {t("homeOverview.allHosts")}
         </Button>
         {hosts.map((item) => (
-          <Button
+          <HostFilterButton
             key={item.serverId}
-            size="sm"
-            variant={host === item.serverId ? "secondary" : "ghost"}
-            onPress={() => setHost(item.serverId)}
-          >
-            {item.label}
-          </Button>
+            item={item}
+            selected={host === item.serverId}
+            onSelect={selectHost}
+          />
         ))}
       </View>
       {hosts
@@ -109,45 +187,11 @@ export function HomeOverviewView({
       <FlatList
         data={rows}
         style={styles.list}
-        keyExtractor={(row) => JSON.stringify([row.agent.serverId, row.agent.id])}
+        keyExtractor={sessionKey}
         initialNumToRender={15}
         windowSize={5}
-        ListEmptyComponent={
-          !loading ? (
-            <Text style={styles.empty}>
-              {t(hosts.length ? "homeOverview.empty" : "homeOverview.noHosts")}
-            </Text>
-          ) : null
-        }
-        renderItem={({ item: row }) => (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`${row.agent.serverLabel} · ${row.agent.title || row.agent.id} · ${t(`homeOverview.state.${row.state}`)}`}
-            onPress={() => openSession(row.agent.serverId, row.agent.id)}
-            style={({ hovered }) => [styles.row, hovered && styles.hover]}
-          >
-            <View style={styles.rowTop}>
-              <Text style={styles.title} numberOfLines={1}>
-                {row.agent.title || row.agent.id}
-              </Text>
-              <Text
-                style={[
-                  styles.status,
-                  (row.state === "waiting" || row.state === "failed") && styles.attention,
-                ]}
-              >
-                {t(`homeOverview.state.${row.state}`)}
-              </Text>
-            </View>
-            <Text style={styles.hint} numberOfLines={1}>
-              {row.agent.serverLabel} · {row.agent.provider} · {row.agent.cwd}
-            </Text>
-            <Text style={styles.hint}>
-              {t("homeOverview.lastActivity")} {row.agent.lastActivityAt.toLocaleTimeString()} ·{" "}
-              {row.agent.id.slice(0, 8)}
-            </Text>
-          </Pressable>
-        )}
+        ListEmptyComponent={emptyListComponent}
+        renderItem={renderItem}
       />
     </View>
   );

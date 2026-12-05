@@ -46,7 +46,9 @@ import {
   useSyncExternalStore,
   useImperativeHandle,
   memo,
+  type ComponentProps,
   type ReactElement,
+  type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -316,6 +318,56 @@ function buildRealtimeVoiceButtonStyle(pressed: boolean, voiceButtonDisabled: bo
 }
 
 const EMPTY_METRICS: AgentMetric[] = [];
+
+function deriveInitialConversationTitle(prompt: string): string | null {
+  const firstLine = prompt
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith("[Team context]"));
+  if (!firstLine) return null;
+  const normalized = firstLine.replace(/\s+/g, " ").trim().slice(0, 60).trim();
+  return normalized.length > 0 ? normalized : null;
+}
+
+function getAgentTrimmedTitle(
+  sessions: ReturnType<typeof useSessionStore.getState>["sessions"],
+  serverId: string,
+  agentId: string,
+): string {
+  return sessions[serverId]?.agents.get(agentId)?.title?.trim() ?? "";
+}
+
+function renameAgentBestEffort(serverId: string, agentId: string, name: string): void {
+  const client = getHostRuntimeStore().getClient(serverId);
+  if (!client) return;
+  void client.updateAgent(agentId, { name }).catch(() => undefined);
+}
+
+function syncUntitledConversationTitleForAgents(input: {
+  prompt: string;
+  serverId: string;
+  agentId: string;
+  teamSender: { serverId: string; agentId: string; alias: string } | null | undefined;
+}): void {
+  const derived = deriveInitialConversationTitle(input.prompt);
+  if (!derived) return;
+  const sessions = useSessionStore.getState().sessions;
+  const { serverId, agentId, teamSender } = input;
+  const rootUntitled = teamSender
+    ? getAgentTrimmedTitle(sessions, teamSender.serverId, teamSender.agentId).length === 0
+    : false;
+  const currentTitle = agentId ? getAgentTrimmedTitle(sessions, serverId, agentId) : "";
+  const isLegacyAlias =
+    rootUntitled && currentTitle.length > 0 && currentTitle === teamSender?.alias.trim();
+  if (agentId && (!currentTitle || isLegacyAlias)) {
+    renameAgentBestEffort(serverId, agentId, derived);
+  }
+  const isDifferentRoot =
+    teamSender != null && (teamSender.serverId !== serverId || teamSender.agentId !== agentId);
+  if (rootUntitled && isDifferentRoot) {
+    renameAgentBestEffort(teamSender.serverId, teamSender.agentId, derived);
+  }
+}
 
 function buildAgentStateSelector(serverId: string, agentId: string) {
   return (state: ReturnType<typeof useSessionStore.getState>) => {
@@ -1849,12 +1901,24 @@ function ComposerContentImpl({
       onMessageSent,
     ],
   );
+  const syncUntitledConversationTitle = useCallback(
+    (prompt: string) => {
+      syncUntitledConversationTitleForAgents({
+        prompt,
+        serverId,
+        agentId: agentIdRef.current,
+        teamSender,
+      });
+    },
+    [serverId, teamSender],
+  );
   const submitMessage = useCallback(
     async (text: string, submitAttachments: ComposerAttachment[]) => {
       if (executionSwitching) throw new Error(t("workspace.execution.changing"));
       const original = text;
       if (recipient) {
         await submitTeamRequest(text, submitAttachments);
+        syncUntitledConversationTitle(original);
         rememberSentMessage(teamComposerKey, original);
         return;
       }
@@ -1876,6 +1940,7 @@ function ComposerContentImpl({
         submitAttachments,
         appSettings.sendBehavior === "steer" ? "steer" : "interrupt",
       );
+      syncUntitledConversationTitle(original);
       rememberSentMessage(teamComposerKey, original);
     },
     [
@@ -1888,6 +1953,7 @@ function ComposerContentImpl({
       teamSender,
       team,
       submitTeamRequest,
+      syncUntitledConversationTitle,
       teamComposerKey,
     ],
   );
@@ -2452,12 +2518,6 @@ function ComposerContentImpl({
             sessionMetrics={agentState.sessionMetrics}
             toolbarRing={TOOLBAR_RINGS[controlSizing]}
           />
-          <ConversationQuotaBar
-            key={`${serverId}:${agentId}`}
-            serverId={serverId}
-            agentId={agentId}
-            size={TOOLBAR_RINGS[controlSizing].size}
-          />
         </View>
       ) : null,
     [
@@ -2870,6 +2930,93 @@ function ComposerContentImpl({
       ) : null,
     [canCollapse, composerCollapsed, toggleComposer, t],
   );
+  const teamComposerHeaderNode =
+    !isFullscreen && (workspaceToolbar || composerCollapsed) ? (
+      <View style={styles.teamComposerHeader}>
+        <View style={styles.teamToolbarSlot}>{workspaceToolbar}</View>
+        {composerCollapsed &&
+          (teamDraftText.trim().length > 0 || selectedAttachments.length > 0) && (
+            <Text style={styles.teamDraftLabel}>{t("workspace.team.group.draft")}</Text>
+          )}
+        {composerCollapsed && queuedMessages.length > 0 && (
+          <Text style={styles.teamDraftLabel}>{queuedMessages.length}</Text>
+        )}
+        {composerCollapsed && isAgentRunning && activeActionContent}
+
+        {canCollapse && composerCollapsed && (
+          <Button size="sm" variant="ghost" testID="team-composer-toggle" onPress={toggleComposer}>
+            {t(
+              composerCollapsed
+                ? "workspace.team.group.expandComposer"
+                : "workspace.team.group.collapseComposer",
+            )}
+          </Button>
+        )}
+      </View>
+    ) : null;
+  const composerAutocompleteNode = (
+    <View style={composerCollapsed ? styles.collapsedComposer : styles.expandedComposer}>
+      <ComposerAutocompleteBinding
+        text={textSource}
+        cursor={cursor}
+        recall={recall}
+        inputRef={messageInputRef}
+        anchorStyle={messageInputContainerStyle}
+        show={mode.showAutocomplete && !isFullscreen && !composerCollapsed}
+        ref={autocompleteRef}
+        configuration={autocompleteConfiguration}
+      >
+        <ComposerForgeBinding
+          text={textSource}
+          configuration={forgeConfiguration}
+          ref={forgeAutoAttachRef}
+          onResolvingChange={setIsForgeResolving}
+        />
+
+        {/* MessageInput handles everything: text, dictation, attachments, all buttons */}
+        <RenderProfile id="MessageInput">{messageInputNode}</RenderProfile>
+        <Combobox
+          options={githubSearchOptions}
+          value=""
+          onSelect={noop}
+          keepOpenOnSelect
+          searchable
+          searchPlaceholder={t("composer.github.searchPlaceholder", {
+            context: forgePresentation.changeRequestContext,
+          })}
+          title={t("composer.github.title", {
+            context: forgePresentation.changeRequestContext,
+          })}
+          open={isGithubPickerOpen}
+          onOpenChange={handleGithubPickerOpenChange}
+          onSearchQueryChange={setGithubSearchQuery}
+          desktopPlacement="top-start"
+          anchorRef={attachButtonRef}
+          emptyText={githubEmptyText}
+          renderOption={renderGithubPickerOption}
+        />
+        {pluginAttachments.picker}
+      </ComposerAutocompleteBinding>
+    </View>
+  );
+  const executionContextNode = !isFullscreen ? (
+    <ComposerExecutionContext
+      key={`${serverId}:${agentId}:${cwd}`}
+      serverId={serverId}
+      agentId={agentId}
+      cwd={cwd}
+      trailing={collapseControl}
+    />
+  ) : null;
+  const quotaBarNode =
+    !isFullscreen && hasAgent ? (
+      <ConversationQuotaBar
+        key={`${serverId}:${agentId}`}
+        serverId={serverId}
+        agentId={agentId}
+        model={agentState.model}
+      />
+    ) : null;
   return (
     <>
       <ComposerKeyboardRegistration
@@ -2882,108 +3029,57 @@ function ComposerContentImpl({
         focusMessageInputForKeyboardAction={focusMessageInputForKeyboardAction}
         isMessageInputFocused={isMessageInputFocused}
       />
-      <View
-        style={
-          isFullscreen ? animatedStaticStyles.fullscreenContainer : animatedStaticStyles.container
-        }
+      <ComposerInputShell
+        isFullscreen={isFullscreen}
+        lightboxSource={lightboxSource}
+        onLightboxClose={handleLightboxClose}
+        inputAreaContainerStyle={inputAreaContainerStyle}
+        inputAreaContentStyle={inputAreaContentStyle}
       >
-        <AttachmentLightbox source={lightboxSource} onClose={handleLightboxClose} />
-        {/* Input area */}
-        <View
-          style={inputAreaContainerStyle}
-          dataSet={isFullscreen ? undefined : CHAT_COLUMN_RAIL_DATASET}
-        >
-          <View style={inputAreaContentStyle}>
-            {isFullscreen ? null : queueList}
-            {!isFullscreen && sendErrorNode}
-
-            {!isFullscreen && (
-              <ComposerExecutionContext
-                key={`${serverId}:${agentId}:${cwd}`}
-                serverId={serverId}
-                agentId={agentId}
-                cwd={cwd}
-                trailing={collapseControl}
-              />
-            )}
-            <View style={messageInputContainerStyle}>
-              {!isFullscreen && (workspaceToolbar || composerCollapsed) && (
-                <View style={styles.teamComposerHeader}>
-                  <View style={styles.teamToolbarSlot}>{workspaceToolbar}</View>
-                  {composerCollapsed &&
-                    (teamDraftText.trim().length > 0 || selectedAttachments.length > 0) && (
-                      <Text style={styles.teamDraftLabel}>{t("workspace.team.group.draft")}</Text>
-                    )}
-                  {composerCollapsed && queuedMessages.length > 0 && (
-                    <Text style={styles.teamDraftLabel}>{queuedMessages.length}</Text>
-                  )}
-                  {composerCollapsed && isAgentRunning && activeActionContent}
-
-                  {canCollapse && composerCollapsed && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      testID="team-composer-toggle"
-                      onPress={toggleComposer}
-                    >
-                      {t(
-                        composerCollapsed
-                          ? "workspace.team.group.expandComposer"
-                          : "workspace.team.group.collapseComposer",
-                      )}
-                    </Button>
-                  )}
-                </View>
-              )}
-              {!isFullscreen && teamSender?.id === team?.captainId && <TeamGroupFeed />}
-              <View style={composerCollapsed ? styles.collapsedComposer : styles.expandedComposer}>
-                <ComposerAutocompleteBinding
-                  text={textSource}
-                  cursor={cursor}
-                  recall={recall}
-                  inputRef={messageInputRef}
-                  anchorStyle={messageInputContainerStyle}
-                  show={mode.showAutocomplete && !isFullscreen && !composerCollapsed}
-                  ref={autocompleteRef}
-                  configuration={autocompleteConfiguration}
-                >
-                  <ComposerForgeBinding
-                    text={textSource}
-                    configuration={forgeConfiguration}
-                    ref={forgeAutoAttachRef}
-                    onResolvingChange={setIsForgeResolving}
-                  />
-
-                  {/* MessageInput handles everything: text, dictation, attachments, all buttons */}
-                  <RenderProfile id="MessageInput">{messageInputNode}</RenderProfile>
-                  <Combobox
-                    options={githubSearchOptions}
-                    value=""
-                    onSelect={noop}
-                    keepOpenOnSelect
-                    searchable
-                    searchPlaceholder={t("composer.github.searchPlaceholder", {
-                      context: forgePresentation.changeRequestContext,
-                    })}
-                    title={t("composer.github.title", {
-                      context: forgePresentation.changeRequestContext,
-                    })}
-                    open={isGithubPickerOpen}
-                    onOpenChange={handleGithubPickerOpenChange}
-                    onSearchQueryChange={setGithubSearchQuery}
-                    desktopPlacement="top-start"
-                    anchorRef={attachButtonRef}
-                    emptyText={githubEmptyText}
-                    renderOption={renderGithubPickerOption}
-                  />
-                  {pluginAttachments.picker}
-                </ComposerAutocompleteBinding>
-              </View>
-            </View>
-          </View>
+        {isFullscreen ? null : queueList}
+        {!isFullscreen && sendErrorNode}
+        {executionContextNode}
+        <View style={messageInputContainerStyle}>
+          {teamComposerHeaderNode}
+          {!isFullscreen && teamSender?.id === team?.captainId && <TeamGroupFeed />}
+          {composerAutocompleteNode}
         </View>
-      </View>
+        {quotaBarNode}
+      </ComposerInputShell>
     </>
+  );
+}
+
+function ComposerInputShell({
+  isFullscreen,
+  lightboxSource,
+  onLightboxClose,
+  inputAreaContainerStyle,
+  inputAreaContentStyle,
+  children,
+}: {
+  isFullscreen: boolean;
+  lightboxSource: ComponentProps<typeof AttachmentLightbox>["source"];
+  onLightboxClose: () => void;
+  inputAreaContainerStyle: ComponentProps<typeof View>["style"];
+  inputAreaContentStyle: ComponentProps<typeof View>["style"];
+  children: ReactNode;
+}) {
+  return (
+    <View
+      style={
+        isFullscreen ? animatedStaticStyles.fullscreenContainer : animatedStaticStyles.container
+      }
+    >
+      <AttachmentLightbox source={lightboxSource} onClose={onLightboxClose} />
+      {/* Input area */}
+      <View
+        style={inputAreaContainerStyle}
+        dataSet={isFullscreen ? undefined : CHAT_COLUMN_RAIL_DATASET}
+      >
+        <View style={inputAreaContentStyle}>{children}</View>
+      </View>
+    </View>
   );
 }
 

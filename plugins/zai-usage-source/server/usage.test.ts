@@ -260,4 +260,128 @@ describe("session discovery", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("discovers and fetches BigModel 5h and 7d quota windows for Claude-compatible GLM providers", async () => {
+    const accounts = await discoverSession({
+      kind: "session",
+      provider: "claude",
+      env: {
+        ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic",
+        ANTHROPIC_AUTH_TOKEN: "glm_secret_token_value",
+      },
+    });
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0]).toMatchObject({
+      label: "GLM",
+      harness: "GLM",
+      provider: "claude",
+      input: {
+        store: "gateway",
+        origin: "https://open.bigmodel.cn",
+      },
+    });
+    // Raw token must never leak into UsageInput.
+    expect(JSON.stringify(accounts[0]!.input)).not.toContain("glm_secret_token_value");
+
+    const fetchApi = mockFetch(
+      new Map([
+        [
+          "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+          () =>
+            jsonResponse({
+              code: 200,
+              success: true,
+              data: {
+                level: "pro",
+                limits: [
+                  {
+                    type: "CREDIT_LIMIT",
+                    unit: 6,
+                    number: 1,
+                    usage: 60000,
+                    currentValue: 28356,
+                    remaining: 31643,
+                    percentage: 47,
+                    nextResetTime: 1796253705983,
+                  },
+                  {
+                    type: "CREDIT_LIMIT",
+                    unit: 3,
+                    number: 5,
+                    usage: 12000,
+                    currentValue: 12000,
+                    remaining: 0,
+                    percentage: 100,
+                    nextResetTime: 1796029435194,
+                  },
+                ],
+              },
+            }),
+        ],
+        [
+          "https://open.bigmodel.cn/api/biz/subscription/list",
+          () =>
+            jsonResponse({
+              data: [
+                {
+                  productName: "GLM Coding Pro",
+                  status: "VALID",
+                },
+              ],
+            }),
+        ],
+      ]),
+    );
+
+    const report = await fetchUsage(
+      accounts[0]!.input as Parameters<typeof fetchUsage>[0],
+      fetchApi,
+    );
+    expect(report).toMatchObject({
+      status: "available",
+      planLabel: "GLM Coding Pro",
+      windows: [
+        {
+          id: "five_hour",
+          label: "Session",
+          shortLabel: "5h",
+          summary: true,
+          usedPct: 100,
+          remainingPct: 0,
+          durationSeconds: 18000,
+          resetsAt: new Date(1796029435194).toISOString(),
+          tone: "danger",
+        },
+        {
+          id: "weekly",
+          label: "Weekly",
+          shortLabel: "7d",
+          summary: true,
+          usedPct: 47,
+          remainingPct: 53,
+          durationSeconds: 604800,
+          resetsAt: new Date(1796253705983).toISOString(),
+          tone: "ok",
+        },
+      ],
+      details: expect.arrayContaining([
+        { id: "five_hour_usage", label: "5h credits", value: "12,000 / 12,000" },
+        { id: "weekly_usage", label: "Weekly credits", value: "28,356 / 60,000" },
+        { id: "status", label: "Status", value: "VALID" },
+      ]),
+    });
+  });
+
+  it("ignores non-BigModel/Z.ai ANTHROPIC_BASE_URL gateways", async () => {
+    expect(
+      await discoverSession({
+        kind: "session",
+        provider: "claude",
+        env: {
+          ANTHROPIC_BASE_URL: "https://gateway.example.com",
+          ANTHROPIC_AUTH_TOKEN: "other_token",
+        },
+      }),
+    ).toEqual([]);
+  });
 });

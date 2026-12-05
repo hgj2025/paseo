@@ -138,12 +138,13 @@ export async function prepareConversationExecutor(input: {
     throw new Error(
       "Conversation context is too large to transfer safely. Compact it before switching.",
     );
+  const preservedTitle = snapshot.title?.trim() || undefined;
   const created = await target.createAgent({
     config: {
       provider: input.provider,
       cwd: input.scope.directory,
       model: input.model,
-      title: snapshot.title ?? input.member.alias,
+      ...(preservedTitle ? { title: preservedTitle } : {}),
       systemPrompt,
     },
     workspaceId: input.scope.workspaceId,

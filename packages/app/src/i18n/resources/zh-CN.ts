@@ -57,6 +57,12 @@ export const zhCN: TranslationResources = {
     details: "额度详情",
     used: "已用 {{percent}}",
     reset: "{{minutes}} 分钟后恢复",
+    resetAt: "重置 {{time}}",
+    resumesAt: "恢复 {{time}}",
+    accountUnavailable: "不可用",
+    credits: "额度",
+    creditsLeft: "剩 {{left}}/{{limit}}",
+    noReading: "暂无额度数据",
     resetting: "等待额度更新",
     updated: "{{minutes}} 分钟前更新",
     stale: "数据可能已过期",
@@ -90,7 +96,6 @@ export const zhCN: TranslationResources = {
   mobileHome: {
     active: "活跃",
     more: "更多",
-    memory: "记忆",
     remove: "移除",
   },
   executionContext: {

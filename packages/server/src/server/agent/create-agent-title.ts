@@ -7,7 +7,7 @@ function deriveInitialAgentTitle(prompt: string): string | null {
   const firstContentLine = prompt
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find((line) => line.length > 0);
+    .find((line) => line.length > 0 && !line.startsWith("[Team context]"));
   if (!firstContentLine) {
     return null;
   }

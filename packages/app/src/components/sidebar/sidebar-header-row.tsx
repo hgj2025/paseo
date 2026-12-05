@@ -1,4 +1,3 @@
-import { useTranslation } from "react-i18next";
 import { useContext } from "react";
 import { MoreHorizontal } from "lucide-react-native";
 import { SidebarRailContext } from "./sidebar-rail-context";
@@ -7,11 +6,7 @@ import { PressHighlight as Pressable } from "@/components/ui/press-highlight";
 import { useCallback, useState, type ComponentType, type ReactNode, type Ref } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
-import {
-  HEADER_INNER_HEIGHT,
-  HEADER_INNER_HEIGHT_MOBILE,
-  useIsCompactFormFactor,
-} from "@/constants/layout";
+import { HEADER_INNER_HEIGHT, HEADER_INNER_HEIGHT_MOBILE } from "@/constants/layout";
 import { DensityIcon } from "@/components/ui/density-icon";
 import { Shortcut } from "@/components/ui/shortcut";
 import { density, densityIconBox } from "@/styles/density";
@@ -48,14 +43,6 @@ interface SidebarHeaderRowProps {
   rowRef?: Ref<View>;
 }
 
-function useMobileSidebarLabel(label: string) {
-  const compact = useIsCompactFormFactor();
-  const { t } = useTranslation();
-  if (compact && (label === "项目记忆" || label === "Project memory"))
-    return t("mobileHome.memory");
-  return label;
-}
-
 export function SidebarHeaderRow({
   icon,
   label,
@@ -70,7 +57,7 @@ export function SidebarHeaderRow({
   rowRef,
 }: SidebarHeaderRowProps) {
   const rail = useContext(SidebarRailContext);
-  const displayLabel = useMobileSidebarLabel(label);
+  const displayLabel = label;
   const [isHovered, setIsHovered] = useState(false);
   const handlePointerEnter = useCallback(() => setIsHovered(true), []);
   const handlePointerLeave = useCallback(() => setIsHovered(false), []);

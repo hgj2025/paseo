@@ -32,4 +32,13 @@ describe("resolveCreateAgentTitles", () => {
     expect(resolved.explicitTitle).toBeNull();
     expect(resolved.provisionalTitle).toBeNull();
   });
+
+  test("ignores injected Team context lines when deriving an initial title", () => {
+    const resolved = resolveCreateAgentTitles({
+      configTitle: undefined,
+      initialPrompt: "\n\n[Team context] You are Captain for workspace wks_123.",
+    });
+
+    expect(resolved.provisionalTitle).toBeNull();
+  });
 });

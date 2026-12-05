@@ -57,6 +57,12 @@ export const en = {
     details: "Usage details",
     used: "{{percent}} used",
     reset: "Resets in {{minutes}} min",
+    resetAt: "Resets {{time}}",
+    resumesAt: "Resumes {{time}}",
+    accountUnavailable: "Unavailable",
+    credits: "Credits",
+    creditsLeft: "{{left}}/{{limit}} left",
+    noReading: "No quota data",
     resetting: "Awaiting reset update",
     updated: "Updated {{minutes}} min ago",
     stale: "May be outdated",
@@ -90,7 +96,6 @@ export const en = {
   mobileHome: {
     active: "Active",
     more: "More",
-    memory: "Memory",
     remove: "Remove",
   },
   executionContext: {

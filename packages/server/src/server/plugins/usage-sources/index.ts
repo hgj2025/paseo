@@ -15,7 +15,7 @@ import {
   type UsageProblem,
   type UsageReport,
 } from "@getpaseo/protocol/messages";
-import { selectProviderUsageEnv } from "./provider-env.js";
+import { selectGatewayUsageTarget, selectProviderUsageEnv } from "./provider-env.js";
 
 export interface UsageSource {
   id: string;
@@ -55,6 +55,8 @@ interface DiscoverOptions {
   scope: UsageScope;
   /** When set, dispatch ONLY to usage sources whose declared `providers` includes this ID. */
   matchProvider?: string;
+  /** When set, dispatch ONLY to the built-in usage source with this exact ID. */
+  matchSourceId?: string;
   /** Names logins discovered in this scope; defaults to the account's harness or source label. */
   harness?: string;
   /** This scope's last result; a source whose discovery fails keeps its accounts from it. */
@@ -339,12 +341,22 @@ export class UsageSourceRegistry {
       launch,
     } of this.agents.providerEnvironments?.() ?? []) {
       const sanitizedEnv = selectProviderUsageEnv({ provider, env, configuredEnvKeys, launch });
-      if (!sanitizedEnv) continue;
-      scopes.push({
-        scope: { kind: "session", provider, env: sanitizedEnv },
-        matchProvider: provider,
-        harness: label,
-      });
+      if (sanitizedEnv) {
+        scopes.push({
+          scope: { kind: "session", provider, env: sanitizedEnv },
+          matchProvider: provider,
+          harness: label,
+        });
+        continue;
+      }
+      const gatewayTarget = selectGatewayUsageTarget({ provider, env, configuredEnvKeys, launch });
+      if (gatewayTarget) {
+        scopes.push({
+          scope: { kind: "session", provider, env: gatewayTarget.env },
+          matchSourceId: gatewayTarget.sourceId,
+          harness: label,
+        });
+      }
     }
     return scopes;
   }
@@ -362,7 +374,7 @@ export class UsageSourceRegistry {
     // and keeps its own last result across transient discovery failures.
     const unique = new Map<string, DiscoverOptions>();
     for (const entry of scopes) {
-      const key = canonicalJson(entry.scope);
+      const key = `${entry.matchSourceId ?? ""}:${canonicalJson(entry.scope)}`;
       if (!unique.has(key)) unique.set(key, entry);
     }
     const previous = this.defaultsByScope;
@@ -484,12 +496,16 @@ export class UsageSourceRegistry {
   private async discover({
     scope,
     matchProvider,
+    matchSourceId,
     harness,
     previous = new Map(),
   }: DiscoverOptions): Promise<Map<string, KnownReport>> {
-    const targets = matchProvider
-      ? [...this.sources.values()].filter((source) => source.providers?.includes(matchProvider))
-      : [...this.sources.values()];
+    let targets = [...this.sources.values()];
+    if (matchSourceId) {
+      targets = targets.filter((source) => source.id === matchSourceId);
+    } else if (matchProvider) {
+      targets = targets.filter((source) => source.providers?.includes(matchProvider));
+    }
     const discovered = await Promise.all(
       targets.map(async (source) => {
         const reports = new Map<string, KnownReport>();

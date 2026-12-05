@@ -16,46 +16,51 @@ import {
 } from "../../../../../../plugins/cursor-usage-source/server/usage.js";
 import { inputSchema as cursorInputSchema } from "../../../../../../plugins/cursor-usage-source/shared/input.js";
 
-test("switching a shared Claude home replaces the account without borrowing its usage", async () => {
+test("switching a shared Claude gateway replaces the account without borrowing its usage", async () => {
   const root = await mkdtemp(join(tmpdir(), "claude-accounts-"));
   try {
-    const defaultHome = join(root, "default");
-    const otherHome = join(root, "other");
-    await Promise.all([mkdir(defaultHome), mkdir(otherHome)]);
-    const login = (home: string, token: string) =>
-      writeFile(
-        join(home, ".credentials.json"),
-        JSON.stringify({ claudeAiOauth: { accessToken: token } }),
-      );
-    await login(defaultHome, "old");
-
+    const now = Date.parse("2026-11-30T10:00:00Z");
     const sessions = new Map([
       [
         "default",
         {
           sessionKey: "first",
           provider: "claude",
-          env: { HOME: root, CLAUDE_CONFIG_DIR: defaultHome },
+          env: {
+            HOME: root,
+            ANTHROPIC_BASE_URL: "https://gateway-a.example.test",
+            ANTHROPIC_AUTH_TOKEN: "token-old",
+          },
         },
       ],
     ]);
-    const registry = new UsageSourceRegistry(Date.now, 300_000, undefined, {
+    const registry = new UsageSourceRegistry(() => now, 300_000, undefined, {
       hasAgent: (id) => sessions.has(id),
       usageSession: (id) => sessions.get(id) ?? null,
     });
-    const usageTokens: string[] = [];
     const fetchApi: typeof fetch = async (url, init) => {
       const token = new Headers(init?.headers).get("Authorization")?.split(" ")[1];
       if (!token) throw new Error("Missing fixture token");
-      const account = token === "rotated" ? "old" : token;
-      if (String(url).endsWith("/profile")) {
-        return Response.json({
-          account: { uuid: account, email: account + "@example.com" },
-          organization: { uuid: "org" },
-        });
-      }
-      usageTokens.push(token);
-      return Response.json({ five_hour: { utilization: account === "old" ? 100 : 17 } });
+      const isOld = token === "token-old";
+      return Response.json({
+        accounts: [
+          {
+            account_id: isOld ? "acct-old" : "acct-new",
+            label: isOld ? "old@example.com" : "new@example.com",
+            provider: "claude",
+            current: true,
+            state: "available",
+            windows: [
+              {
+                kind: "five_hour",
+                used_ratio: isOld ? 1 : 0.17,
+                resets_at: "2026-11-30T14:00:00Z",
+                checked_at: "2026-11-30T09:59:00Z",
+              },
+            ],
+          },
+        ],
+      });
     };
     registry.register({
       id: "claude",
@@ -65,55 +70,52 @@ test("switching a shared Claude home replaces the account without borrowing its 
           scope,
           {
             home: root,
-            env: { CLAUDE_CONFIG_DIR: defaultHome },
-            platform: "linux",
+            env: { HOME: root },
+            now: () => now,
           },
           fetchApi,
         ),
-      fetch: (input) => fetchClaudeUsage(claudeInputSchema.parse(input), fetchApi),
+      fetch: (input) =>
+        fetchClaudeUsage(claudeInputSchema.parse(input), fetchApi, { now: () => now }),
     });
     const usage = (reports: Awaited<ReturnType<typeof registry.listReports>>) =>
       Object.fromEntries(
-        reports.map((entry) => [entry.account.label, entry.report.windows?.[0]?.usedPct]),
+        reports.map((entry) => [
+          entry.account.label,
+          entry.report.status === "available" ? entry.report.windows[0]?.usedPct : undefined,
+        ]),
       );
 
     expect(usage(await registry.listReports({ agentId: "default" }))).toEqual({
-      "old@example.com": 100,
+      old: 100,
     });
-    await login(defaultHome, "rotated");
-    expect(
-      usage(await registry.listReports({ reportIds: ["claude:old.org"], forceRefresh: true })),
-    ).toEqual({ "old@example.com": 100 });
-    expect(usageTokens).toContain("rotated");
-    await login(defaultHome, "new");
-    usageTokens.length = 0;
-    const [stale] = await registry.listReports({
-      reportIds: ["claude:old.org"],
-      forceRefresh: true,
-    });
-    expect.soft(stale?.report).toEqual({
-      status: "error",
-      error: "This Claude login now belongs to a different account. Refresh the usage list.",
-    });
-    expect.soft(stale?.lastSuccessful?.report.windows[0]?.usedPct).toBe(100);
-    expect.soft(usageTokens).toEqual([]);
 
-    const host = await registry.listReports({ forceRefresh: true });
-    expect.soft(usage(host)).toEqual({ "new@example.com": 17 });
-    expect
-      .soft(usage(await registry.listReports({ agentId: "default" })))
-      .toEqual({ "new@example.com": 17 });
-
-    await login(otherHome, "old");
-    sessions.set("other", {
+    sessions.set("default", {
       sessionKey: "second",
       provider: "claude",
-      env: { HOME: root, CLAUDE_CONFIG_DIR: otherHome },
+      env: {
+        HOME: root,
+        ANTHROPIC_BASE_URL: "https://gateway-b.example.test",
+        ANTHROPIC_AUTH_TOKEN: "token-new",
+      },
+    });
+    expect(usage(await registry.listReports({ agentId: "default", forceRefresh: true }))).toEqual({
+      new: 17,
+    });
+
+    sessions.set("other", {
+      sessionKey: "third",
+      provider: "claude",
+      env: {
+        HOME: root,
+        ANTHROPIC_BASE_URL: "https://gateway-a.example.test",
+        ANTHROPIC_AUTH_TOKEN: "token-old",
+      },
     });
     await registry.listReports({ agentId: "other" });
     expect(usage(await registry.listReports({ forceRefresh: true }))).toEqual({
-      "new@example.com": 17,
-      "old@example.com": 100,
+      new: 17,
+      old: 100,
     });
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -2089,4 +2091,72 @@ test("unregister clears failure backoff and observed refetch throttle for that s
   await registry.observeUsage("working", { sourceId: "claude", windows: [] });
   await new Promise((resolve) => setImmediate(resolve));
   expect(fetches).toBe(3);
+});
+
+test("host discovery routes GLM and AsterGate Claude gateways strictly to their owning built-in source", async () => {
+  const received: Array<{ source: string; env: Record<string, string> }> = [];
+  const registry = new UsageSourceRegistry(Date.now, 300_000, undefined, {
+    hasAgent: () => false,
+    usageSession: () => null,
+    providerEnvironments: () => [
+      {
+        provider: "claude",
+        label: "GLM 官方",
+        env: {
+          HOME: "/home/alice",
+          ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic",
+          ANTHROPIC_AUTH_TOKEN: "glm-secret",
+          OPENAI_API_KEY: "should-be-stripped",
+        },
+        configuredEnvKeys: ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"],
+      },
+      {
+        provider: "claude",
+        label: "Claude API",
+        env: {
+          HOME: "/home/alice",
+          ANTHROPIC_BASE_URL: "https://gateway.example.com",
+          ANTHROPIC_AUTH_TOKEN: "ag-secret",
+          HTTPS_PROXY: "http://127.0.0.1:7897",
+          MY_SECRET: "should-be-stripped",
+        },
+        configuredEnvKeys: ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "HTTPS_PROXY"],
+      },
+    ],
+  });
+
+  for (const id of ["zai", "claude", "third-party"]) {
+    registry.register({
+      id,
+      label: id,
+      providers: id === "claude" ? ["claude"] : undefined,
+      discover: async (scope) => {
+        if (scope.kind === "session") received.push({ source: id, env: scope.env });
+        return [];
+      },
+      fetch: async () => ({ status: "available", windows: [] }),
+    });
+  }
+
+  await registry.listReports();
+
+  expect(received).toEqual([
+    {
+      source: "zai",
+      env: {
+        HOME: "/home/alice",
+        ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic",
+        ANTHROPIC_AUTH_TOKEN: "glm-secret",
+      },
+    },
+    {
+      source: "claude",
+      env: {
+        HOME: "/home/alice",
+        ANTHROPIC_BASE_URL: "https://gateway.example.com",
+        ANTHROPIC_AUTH_TOKEN: "ag-secret",
+        HTTPS_PROXY: "http://127.0.0.1:7897",
+      },
+    },
+  ]);
 });

@@ -36,6 +36,7 @@ import {
   type FileTransferFrame,
 } from "@getpaseo/protocol/binary-frames/index";
 import { Session } from "./session.js";
+import { getOrCreateServerId } from "./server-id.js";
 import { createAgentMessageDelivery } from "./agent/agent-messages/index.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import {
@@ -6969,6 +6970,140 @@ describe("non-agent activeTurnBehavior queue in Session", () => {
     } finally {
       await agentMessages.close();
       rmSync(receiptDir, { recursive: true, force: true });
+    }
+  });
+
+  test("propagates first prompt title from switched conversation executor to untitled root agent and replaces Captain alias placeholder", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "paseo-session-executor-title-"));
+    const receiptDir = join(homeDir, "receipts");
+    const teamDir = join(homeDir, "conversation-teams");
+    mkdirSync(teamDir, { recursive: true });
+    const memberId = "0f716069-b7b4-4e63-8bc8-b74dcc3e7e83";
+    const rootAgentId = "33333333-3333-4333-8333-333333333333";
+    const executorAgentId = "44444444-4444-4444-8444-444444444444";
+    const setTitles: Array<[string, string]> = [];
+    const storedRecords = new Map<
+      string,
+      {
+        id: string;
+        title: string | null;
+        lastUserMessageAt: string | null;
+        labels: Record<string, string>;
+      }
+    >([
+      [rootAgentId, { id: rootAgentId, title: null, lastUserMessageAt: null, labels: {} }],
+      [
+        executorAgentId,
+        {
+          id: executorAgentId,
+          title: "Captain",
+          lastUserMessageAt: null,
+          labels: { "paseo.conversation.executor": memberId },
+        },
+      ],
+    ]);
+
+    const agentMessages = createAgentMessageDelivery({
+      isRunning: () => false,
+      canSteer: () => true,
+      subscribe: () => () => {},
+      dispatch: async () => "turn_started",
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      paseoHome: homeDir,
+      messages,
+      agentMessages,
+      messageReceipts: new MessageReceipts(receiptDir),
+      agentManager: {
+        waitForAgentClose: async () => undefined,
+        subscribe: () => () => {},
+        getAgent: (id: string) =>
+          storedRecords.has(id)
+            ? ({
+                id,
+                status: "idle",
+                config: { title: storedRecords.get(id)!.title },
+              } as never)
+            : undefined,
+        setTitle: async (id: string, title: string) => {
+          setTitles.push([id, title]);
+          const record = storedRecords.get(id);
+          if (record) record.title = title;
+        },
+      },
+      agentStorage: {
+        get: async (id: string) => (storedRecords.get(id) ?? null) as never,
+      },
+    });
+
+    try {
+      const serverId = getOrCreateServerId(homeDir);
+      writeFileSync(
+        join(teamDir, "wks_mock__sess_1.json"),
+        JSON.stringify({
+          version: 1,
+          workspaceId: "wks_mock",
+          sessionId: "22222222-2222-4222-8222-222222222222",
+          status: "active",
+          revision: 2,
+          captainId: memberId,
+          members: [
+            {
+              id: memberId,
+              alias: "Captain",
+              serverId,
+              workspaceId: "wks_mock",
+              agentId: rootAgentId,
+              provider: "glm-api",
+              role: "Coordinate tasks",
+              skills: [],
+              execution: {
+                serverId,
+                workspaceId: "wks_mock",
+                agentId: executorAgentId,
+                provider: "claude-api",
+                model: "claude-opus-4-6",
+                operationId: "11111111-1111-4111-8111-111111111111",
+              },
+            },
+          ],
+          tasks: [],
+        }),
+      );
+
+      await session.handleMessage({
+        type: "send_agent_message_request",
+        requestId: "req-exec-1",
+        agentId: executorAgentId,
+        text: "分析 mock2.0 路由回归问题\n\n[Team context] You are Captain for workspace wks_mock.",
+        messageId: "msg-exec-1",
+        activeTurnBehavior: "queue",
+      });
+
+      expect(setTitles).toEqual([
+        [executorAgentId, "分析 mock2.0 路由回归问题"],
+        [rootAgentId, "分析 mock2.0 路由回归问题"],
+      ]);
+
+      // Subsequent messages must not overwrite the established title.
+      setTitles.length = 0;
+      storedRecords.get(executorAgentId)!.lastUserMessageAt = new Date().toISOString();
+      await session.handleMessage({
+        type: "send_agent_message_request",
+        requestId: "req-exec-2",
+        agentId: executorAgentId,
+        text: "第二条消息不应该改标题",
+        messageId: "msg-exec-2",
+        activeTurnBehavior: "queue",
+      });
+      expect(setTitles).toEqual([]);
+    } finally {
+      await agentMessages.close();
+      rmSync(homeDir, { recursive: true, force: true });
     }
   });
 });

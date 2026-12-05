@@ -144,11 +144,17 @@ it("shows cross-host active sessions in a narrow sidebar without idle rows and o
   ];
   const sessions = buildHomeSessions(
     [
-      agent({ title: "Running", serverLabel: "Mac", lastActivityAt: new Date() }),
+      agent({
+        title: "Running",
+        serverLabel: "Mac",
+        cwd: "/Users/alice/code/paseo",
+        lastActivityAt: new Date(),
+      }),
       agent({
         serverId: "vm",
         serverLabel: "devbox",
         title: "Finished",
+        cwd: "/home/alice/projects/api",
         lastActivityAt: new Date(),
         status: "idle",
         attentionReason: "finished",
@@ -176,6 +182,10 @@ it("shows cross-host active sessions in a narrow sidebar without idle rows and o
   const ui = within(container);
   expect(ui.getByText("今日活跃")).toBeTruthy();
   expect(ui.queryByText("Old idle")).toBeNull();
+  expect(ui.getByText("~/code/paseo")).toBeTruthy();
+  expect(ui.getByText("~/projects/api")).toBeTruthy();
+  expect(ui.queryByText("Mac · codex")).toBeNull();
+  expect(ui.queryByText("devbox · codex")).toBeNull();
   const selectedRow = ui.getByRole("button", { name: "devbox · Finished · 已完成" });
   expect(selectedRow.getAttribute("aria-current")).toBe("page");
   expect(
@@ -195,13 +205,13 @@ it("keeps plugin navigation clickable and labeled in the icon rail without a tex
   act(() =>
     root?.render(
       <SidebarRailContext.Provider value={true}>
-        <SidebarHeaderRow icon={null} label="项目记忆" onPress={open} testID="memory-rail-test" />
+        <SidebarHeaderRow icon={null} label="示例插件" onPress={open} testID="plugin-rail-test" />
       </SidebarRailContext.Provider>,
     ),
   );
   const ui = within(container);
-  expect(ui.queryByText("项目记忆")).toBeNull();
-  act(() => ui.getByRole("button", { name: "项目记忆" }).click());
+  expect(ui.queryByText("示例插件")).toBeNull();
+  act(() => ui.getByRole("button", { name: "示例插件" }).click());
   expect(open).toHaveBeenCalledOnce();
 });
 

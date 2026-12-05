@@ -9,9 +9,11 @@ import { resolveActiveSessionHeight, useActiveSessionHeight } from "./sidebar-he
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useStableEvent } from "@/hooks/use-stable-event";
-import { FlatList, Pressable, Text, View, useWindowDimensions } from "react-native";
+import { FlatList, Text, View, useWindowDimensions } from "react-native";
+import { PressHighlight } from "@/components/ui/press-highlight";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
+import { shortenPath } from "@/utils/shorten-path";
 import { todaySessions, type HomeSession } from "./model";
 
 export function ActiveSessionSidebarView({
@@ -118,7 +120,7 @@ export function ActiveSessionSidebarView({
       <View style={styles.heading}>
         {!fill && <Text style={styles.label}>{t("homeOverview.today")}</Text>}
         {signalFilter !== null && (
-          <Pressable
+          <PressHighlight
             accessibilityRole="button"
             accessibilityLabel={t("homeOverview.clearSignalFilter")}
             testID="sidebar-clear-signal-filter"
@@ -126,7 +128,7 @@ export function ActiveSessionSidebarView({
             style={styles.signalFilter}
           >
             <View style={[styles.signal, signalStyle(signalFilter)]} />
-          </Pressable>
+          </PressHighlight>
         )}
       </View>
       <FlatList
@@ -191,6 +193,7 @@ function ActiveSessionRow({
   const signalAccessibilityState = useMemo(() => ({ selected }), [selected]);
   const rowAccessibilityState = useMemo(() => ({ selected: isCurrent }), [isCurrent]);
   const open = useStableEvent(() => openSession(item.agent.serverId, item.agent.id));
+  const workingDirectory = shortenPath(item.agent.cwd);
   const pressableStyle = useStableEvent((state: Parameters<typeof rowStyle>[0]) => [
     rowStyle(state),
     compact && styles.compactRow,
@@ -204,7 +207,7 @@ function ActiveSessionRow({
       testID={`active-session-swipe-${item.agent.serverId}-${item.agent.id}`}
     >
       <View style={styles.rowContainer} onPointerEnter={enter} onPointerLeave={leave}>
-        <Pressable
+        <PressHighlight
           accessibilityRole="button"
           accessibilityState={rowAccessibilityState}
           aria-current={isCurrent ? "page" : undefined}
@@ -220,10 +223,12 @@ function ActiveSessionRow({
             </Text>
             <HistoryHealthBadge serverId={item.agent.serverId} agentId={item.agent.id} />
           </View>
-          <Text numberOfLines={1} style={styles.meta}>
-            {item.agent.serverLabel} · {item.agent.provider}
-          </Text>
-        </Pressable>
+          {workingDirectory ? (
+            <Text numberOfLines={1} ellipsizeMode="middle" style={styles.meta}>
+              {workingDirectory}
+            </Text>
+          ) : null}
+        </PressHighlight>
         {!compact && (
           <View
             style={[
@@ -256,7 +261,7 @@ function ActiveSessionRow({
         )}
         <Tooltip delayDuration={200}>
           <TooltipTrigger asChild>
-            <Pressable
+            <PressHighlight
               testID={`sidebar-signal-${item.agent.serverId}-${item.agent.id}`}
               accessibilityRole="button"
               accessibilityLabel={t("homeOverview.filterSignal", {
@@ -267,7 +272,7 @@ function ActiveSessionRow({
               style={[styles.signalSlot, compact && styles.compactSignalSlot]}
             >
               <View style={[styles.signal, signalStyle(item.state)]} />
-            </Pressable>
+            </PressHighlight>
           </TooltipTrigger>
           <TooltipContent side="right">
             <Text>{t(`homeOverview.state.${item.state}`)}</Text>

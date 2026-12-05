@@ -233,6 +233,34 @@ describe("conversation execution preparation", () => {
     ).rejects.toThrow("current turn");
     expect(commit).toHaveBeenCalledTimes(1);
   });
+  it("leaves the new executor untitled when switching providers before the first message", async () => {
+    const m: TeamMember = { ...member(), alias: "Captain" };
+    const source = makeClient("glm-api");
+    const target = makeClient("claude-api");
+    const commit = vi.fn(async () => {});
+    vi.mocked(source.fetchAgent).mockResolvedValue({
+      agent: {
+        id: m.agentId,
+        provider: "glm-api",
+        status: "idle",
+        pendingPermissions: [],
+        title: null,
+      },
+    } as never);
+
+    await prepareConversationExecutor({
+      member: m,
+      scope: { serverId: "old", workspaceId: "work", directory: "/code" },
+      provider: "claude-api",
+      model: "claude-opus-4-6",
+      operationId: randomUUID(),
+      clientFor: (id) => (id === "old" ? source : target),
+      commit,
+    });
+
+    const createCall = vi.mocked(source.createAgent).mock.calls[0]![0];
+    expect(createCall.config?.title).toBeUndefined();
+  });
 });
 
 describe("conversation history retry boundaries", () => {

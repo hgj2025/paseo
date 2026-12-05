@@ -139,3 +139,77 @@ export function selectProviderUsageEnv({
   const sanitized = filterUsageDiscoveryEnv(env);
   return Object.keys(sanitized).length > 0 ? sanitized : null;
 }
+
+const GATEWAY_USAGE_ENV_KEYS = [
+  "HOME",
+  "USERPROFILE",
+  "CLAUDE_CONFIG_DIR",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "HTTP_PROXY",
+  "http_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
+] as const;
+
+export interface GatewayUsageTarget {
+  sourceId: "zai" | "claude";
+  env: Record<string, string>;
+}
+
+function matchesHostSuffix(hostname: string, suffix: string): boolean {
+  return hostname === suffix || hostname.endsWith(`.${suffix}`);
+}
+
+/**
+ * Resolve a narrowly scoped gateway usage discovery target for Claude-derived providers that
+ * configure both a non-Anthropic `ANTHROPIC_BASE_URL` and an explicit auth credential.
+ *
+ * Dispatched ONLY to the owning built-in usage source (`zai` for BigModel/Z.ai endpoints,
+ * `claude` for AsterGate-compatible gateways), stripping unrelated secrets.
+ */
+export function selectGatewayUsageTarget({
+  provider,
+  env,
+  launch,
+}: SelectProviderUsageEnvInput): GatewayUsageTarget | null {
+  if (provider !== "claude") return null;
+  if (isWrapperLaunch(launch, "claude")) return null;
+  if (
+    isEnabledFlag(env.CLAUDE_CODE_USE_BEDROCK) ||
+    isEnabledFlag(env.CLAUDE_CODE_USE_VERTEX) ||
+    isEnabledFlag(env.CLAUDE_CODE_USE_FOUNDRY)
+  ) {
+    return null;
+  }
+  const baseUrl = env.ANTHROPIC_BASE_URL?.trim();
+  if (!baseUrl) return null;
+  if (!hasNonEmpty(env.ANTHROPIC_AUTH_TOKEN) && !hasNonEmpty(env.ANTHROPIC_API_KEY)) {
+    return null;
+  }
+  let hostname: string;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    hostname = parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (hostname === "api.anthropic.com") return null;
+
+  const filtered: Record<string, string> = {};
+  for (const key of GATEWAY_USAGE_ENV_KEYS) {
+    const value = env[key];
+    if (value !== undefined) filtered[key] = value;
+  }
+  const isGlm = matchesHostSuffix(hostname, "bigmodel.cn") || matchesHostSuffix(hostname, "z.ai");
+  return {
+    sourceId: isGlm ? "zai" : "claude",
+    env: filtered,
+  };
+}

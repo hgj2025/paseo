@@ -2936,6 +2936,7 @@ export class Session {
       this.dispatchWorkspaceLabelMessage(msg) ??
       this.dispatchWorkspaceSetupMessage(msg) ??
       this.dispatchMetadataMessage(msg) ??
+      this.dispatchCollaborationMessage(msg) ??
       this.dispatchWorkspaceAndProjectMessage(msg)
     );
   }
@@ -3691,9 +3692,7 @@ export class Session {
     }
   }
 
-  private dispatchWorkspaceAndProjectMessage(
-    msg: SessionInboundMessage,
-  ): Promise<void> | undefined {
+  private dispatchCollaborationMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     switch (msg.type) {
       case "collaboration.directory.request":
         return this.handleTeamDirectory(msg);
@@ -3708,6 +3707,15 @@ export class Session {
       }
       case "workspace.team.execute.request":
         return this.handleWorkspaceTeam(msg);
+      default:
+        return undefined;
+    }
+  }
+
+  private dispatchWorkspaceAndProjectMessage(
+    msg: SessionInboundMessage,
+  ): Promise<void> | undefined {
+    switch (msg.type) {
       case "fetch_workspaces_request":
         return this.handleFetchWorkspacesRequest(msg);
       case "project.list.request":
@@ -9666,6 +9674,50 @@ export class Session {
     }
   }
 
+  private async propagateExecutorTitle(
+    executorAgentId: string,
+    memberId: string,
+    executorTitle: string | null | undefined,
+    hasUserMessage: boolean,
+    provisionalTitle: string,
+  ): Promise<void> {
+    try {
+      const teamService = getWorkspaceTeamService({
+        paseoHome: this.paseoHome,
+        agentManager: this.agentManager,
+        agentStorage: this.agentStorage,
+        logger: this.sessionLogger,
+      });
+      const teams = await teamService.listForAgent(executorAgentId);
+      for (const team of teams) {
+        const member = team.members.find((candidate) => candidate.id === memberId);
+        if (!member) continue;
+        const root =
+          member.serverId === teamService.serverId && member.agentId !== executorAgentId
+            ? await this.agentStorage.get(member.agentId)
+            : null;
+        const rootUntitled = Boolean(root && !root.title);
+        // Older executors created before switching had a real title inherited the member alias
+        // (e.g. "Captain"). Replace that placeholder only while the conversation is still untitled.
+        if (
+          executorTitle &&
+          executorTitle.trim() === member.alias.trim() &&
+          (rootUntitled || !hasUserMessage)
+        ) {
+          await this.agentManager.setTitle(executorAgentId, provisionalTitle);
+        }
+        if (rootUntitled) {
+          await this.agentManager.setTitle(member.agentId, provisionalTitle);
+        }
+      }
+    } catch (error) {
+      this.sessionLogger.warn(
+        { err: error, agentId: executorAgentId, memberId },
+        "Failed to propagate initial title from conversation executor to root agent",
+      );
+    }
+  }
+
   private async prepareAgentMessage(agentId: string, text: string): Promise<void> {
     await ensureAgentLoaded(agentId, {
       agentManager: this.agentManager,
@@ -9673,9 +9725,21 @@ export class Session {
       logger: this.sessionLogger,
     });
     const stored = await this.agentStorage.get(agentId);
-    if (stored && !stored.title && !stored.lastUserMessageAt) {
-      const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: text });
-      if (provisionalTitle) await this.agentManager.setTitle(agentId, provisionalTitle);
+    if (!stored) return;
+    const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: text });
+    if (!provisionalTitle) return;
+    const executorMemberId = stored.labels?.["paseo.conversation.executor"];
+    if (!stored.title && !stored.lastUserMessageAt) {
+      await this.agentManager.setTitle(agentId, provisionalTitle);
+    }
+    if (executorMemberId) {
+      await this.propagateExecutorTitle(
+        agentId,
+        executorMemberId,
+        stored.title,
+        Boolean(stored.lastUserMessageAt),
+        provisionalTitle,
+      );
     }
   }
 
