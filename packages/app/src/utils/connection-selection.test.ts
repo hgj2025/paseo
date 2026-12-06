@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { HostConnection } from "@/types/host-connection";
 import {
+  isLocalDirectConnection,
   selectBestConnection,
   type ConnectionCandidate,
   type ConnectionProbeState,
@@ -121,5 +122,67 @@ describe("selectBestConnection", () => {
     });
 
     expect(selected).toBeNull();
+  });
+
+  it("prefers an available local loopback direct connection over a relay even with higher probe latency", () => {
+    const candidates: ConnectionCandidate[] = [
+      {
+        connectionId: "relay:b",
+        connection: makeRelay("relay:b", "relay.example:443"),
+      },
+      {
+        connectionId: "direct:127.0.0.1:6767",
+        connection: makeDirect("direct:127.0.0.1:6767", "127.0.0.1:6767"),
+      },
+    ];
+
+    const selected = selectBestConnection({
+      candidates,
+      probeByConnectionId: probes({
+        "relay:b": { status: "available", latencyMs: 5 },
+        "direct:127.0.0.1:6767": { status: "available", latencyMs: 20 },
+      }),
+    });
+
+    expect(selected).toBe("direct:127.0.0.1:6767");
+  });
+
+  it("falls back to relay when the local direct connection is unavailable", () => {
+    const candidates: ConnectionCandidate[] = [
+      {
+        connectionId: "direct:127.0.0.1:6767",
+        connection: makeDirect("direct:127.0.0.1:6767", "127.0.0.1:6767"),
+      },
+      {
+        connectionId: "relay:b",
+        connection: makeRelay("relay:b", "relay.example:443"),
+      },
+    ];
+
+    const selected = selectBestConnection({
+      candidates,
+      probeByConnectionId: probes({
+        "direct:127.0.0.1:6767": { status: "unavailable", latencyMs: null },
+        "relay:b": { status: "available", latencyMs: 25 },
+      }),
+    });
+
+    expect(selected).toBe("relay:b");
+  });
+});
+
+describe("isLocalDirectConnection", () => {
+  it("classifies loopback directTcp, sockets, and pipes as local direct", () => {
+    expect(isLocalDirectConnection(makeDirect("direct:127.0.0.1:6767", "127.0.0.1:6767"))).toBe(
+      true,
+    );
+    expect(isLocalDirectConnection(makeDirect("direct:localhost:6767", "localhost:6767"))).toBe(
+      true,
+    );
+    expect(
+      isLocalDirectConnection({ id: "socket:x", type: "directSocket", path: "/tmp/p.sock" }),
+    ).toBe(true);
+    expect(isLocalDirectConnection(makeDirect("direct:lan:6767", "10.0.0.5:6767"))).toBe(false);
+    expect(isLocalDirectConnection(makeRelay("relay:b", "relay.example:443"))).toBe(false);
   });
 });

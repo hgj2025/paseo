@@ -300,6 +300,7 @@ export function upsertHostConnectionInProfiles(input: {
   label?: string;
   connection: HostConnection;
   password?: string;
+  preferConnection?: boolean;
   now?: string;
 }): HostProfile[] {
   const serverId = input.serverId.trim();
@@ -351,6 +352,7 @@ export function upsertHostConnectionInProfiles(input: {
   const nextLifecycle = prev.lifecycle;
   const nextLabel = prev.label === prev.serverId ? derivedLabel : prev.label;
   const nextPreferredConnectionId =
+    !input.preferConnection &&
     prev.preferredConnectionId &&
     nextConnections.some((connection) => connection.id === prev.preferredConnectionId)
       ? prev.preferredConnectionId

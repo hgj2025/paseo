@@ -9,6 +9,7 @@ interface RecordedUpsert {
   listenAddress: string;
   serverId: string;
   hostname: string | null;
+  preferConnection?: boolean;
 }
 
 function createFakeStore(hosts: HostProfile[] = []): {
@@ -106,7 +107,12 @@ describe("DaemonStartService", () => {
       expect(await result).toEqual({ ok: true });
       expect(startDesktopDaemon).toHaveBeenCalledTimes(1);
       expect(fake.upserts).toEqual([
-        { listenAddress: "127.0.0.1:6767", serverId: "srv_desktop", hostname: "desktop" },
+        {
+          listenAddress: "127.0.0.1:6767",
+          serverId: "srv_desktop",
+          hostname: "desktop",
+          preferConnection: true,
+        },
       ]);
       expect(service.isRunning()).toBe(false);
     } finally {
@@ -168,7 +174,12 @@ describe("DaemonStartService", () => {
 
     expect(result).toEqual({ ok: true });
     expect(fake.upserts).toEqual([
-      { listenAddress: "127.0.0.1:6767", serverId: "srv_desktop", hostname: "desktop" },
+      {
+        listenAddress: "127.0.0.1:6767",
+        serverId: "srv_desktop",
+        hostname: "desktop",
+        preferConnection: true,
+      },
     ]);
     expect(service.getLastError()).toBeNull();
     expect(service.isRunning()).toBe(false);
@@ -320,6 +331,7 @@ describe("DaemonStartService", () => {
         daemonStartCount += 1;
         return makeStatus();
       },
+      shouldProbeLocalDaemon: () => false,
     });
 
     const result = await service.startIfEnabled({ shouldStart: false });
@@ -327,6 +339,47 @@ describe("DaemonStartService", () => {
     expect(result).toEqual({ ok: true });
     expect(service.isRunning()).toBe(false);
     expect(daemonStartCount).toBe(0);
+  });
+
+  it("attaches and prefers local direct connection for a matching host when management is disabled", async () => {
+    const fake = createFakeStore([makeRelayOnlyHost("srv_desktop")]);
+    let daemonStartCount = 0;
+    const service = new DaemonStartService({
+      store: fake.store,
+      startDesktopDaemon: async () => {
+        daemonStartCount += 1;
+        return makeStatus();
+      },
+      getDesktopDaemonStatus: async () => makeStatus({ desktopManaged: false }),
+      shouldProbeLocalDaemon: () => true,
+    });
+
+    const result = await service.startIfEnabled({ shouldStart: false });
+
+    expect(result).toEqual({ ok: true });
+    expect(daemonStartCount).toBe(0);
+    expect(fake.upserts).toEqual([
+      {
+        listenAddress: "127.0.0.1:6767",
+        serverId: "srv_desktop",
+        hostname: "desktop",
+        preferConnection: true,
+      },
+    ]);
+  });
+
+  it("does not register a new host when management is disabled and the running daemon is unknown", async () => {
+    const fake = createFakeStore([makeRelayOnlyHost("srv_other")]);
+    const service = new DaemonStartService({
+      store: fake.store,
+      getDesktopDaemonStatus: async () => makeStatus({ desktopManaged: false }),
+      shouldProbeLocalDaemon: () => true,
+    });
+
+    const result = await service.startIfEnabled({ shouldStart: false });
+
+    expect(result).toEqual({ ok: true });
+    expect(fake.upserts).toEqual([]);
   });
 
   it("clears the error and notifies subscribers when retry begins", async () => {
@@ -405,12 +458,41 @@ describe("upsertDesktopDaemonConnection", () => {
 
     expect(result).toEqual({ ok: true });
     expect(fake.upserts).toEqual([
-      { listenAddress: "127.0.0.1:6767", serverId: "srv_desktop", hostname: "desktop" },
+      {
+        listenAddress: "127.0.0.1:6767",
+        serverId: "srv_desktop",
+        hostname: "desktop",
+        preferConnection: true,
+      },
     ]);
   });
 
-  it("does not add localhost when desktop bootstrap finds its server id already registered", async () => {
+  it("adds and prefers localhost when desktop bootstrap finds its server id registered with relay only", async () => {
     const fake = createFakeStore([makeRelayOnlyHost("srv_desktop")]);
+
+    const result = await upsertDesktopDaemonConnection(fake.store, makeStatus());
+
+    expect(result).toEqual({ ok: true });
+    expect(fake.upserts).toEqual([
+      {
+        listenAddress: "127.0.0.1:6767",
+        serverId: "srv_desktop",
+        hostname: "desktop",
+        preferConnection: true,
+      },
+    ]);
+  });
+
+  it("skips upsert when the registered host already prefers the local direct connection", async () => {
+    const host = makeRelayOnlyHost("srv_desktop");
+    host.connections.push({
+      id: "direct:localhost:6767",
+      type: "directTcp",
+      endpoint: "localhost:6767",
+      useTls: false,
+    });
+    host.preferredConnectionId = "direct:localhost:6767";
+    const fake = createFakeStore([host]);
 
     const result = await upsertDesktopDaemonConnection(fake.store, makeStatus());
 

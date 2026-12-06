@@ -1,5 +1,6 @@
 import {
   getDesktopDaemonStatus,
+  shouldUseDesktopDaemon,
   startDesktopDaemon,
   type DesktopDaemonStatus,
 } from "@/desktop/daemon/desktop-daemon";
@@ -19,6 +20,7 @@ export interface DaemonStartServiceDeps {
   store: DaemonConnectionStore;
   startDesktopDaemon?: () => Promise<DesktopDaemonStatus>;
   getDesktopDaemonStatus?: () => Promise<DesktopDaemonStatus>;
+  shouldProbeLocalDaemon?: () => boolean;
 }
 
 export async function upsertDesktopDaemonConnection(
@@ -29,14 +31,31 @@ export async function upsertDesktopDaemonConnection(
   if (!serverId) {
     return { ok: false, error: "Desktop daemon did not return a server id." };
   }
-  if (store.getHosts().some((host) => host.serverId === serverId)) {
+  const existingHost = store.getHosts().find((host) => host.serverId === serverId);
+  const listenAddress = daemon.listen?.trim() ?? "";
+  const localConnection = listenAddress ? connectionFromListen(listenAddress) : null;
+  if (existingHost) {
+    if (!localConnection) {
+      return { ok: true };
+    }
+    const alreadyPreferredDirect =
+      existingHost.preferredConnectionId === localConnection.id &&
+      existingHost.connections.some((connection) => connection.id === localConnection.id);
+    if (alreadyPreferredDirect) {
+      return { ok: true };
+    }
+    await store.upsertConnectionFromListen({
+      listenAddress,
+      serverId,
+      hostname: daemon.hostname,
+      preferConnection: true,
+    });
     return { ok: true };
   }
-  const listenAddress = daemon.listen?.trim() ?? "";
   if (!listenAddress) {
     return { ok: false, error: "Desktop daemon did not return a listen address." };
   }
-  if (!connectionFromListen(listenAddress)) {
+  if (!localConnection) {
     return {
       ok: false,
       error: `Desktop daemon returned an unsupported listen address: ${listenAddress}`,
@@ -46,6 +65,7 @@ export async function upsertDesktopDaemonConnection(
     listenAddress,
     serverId,
     hostname: daemon.hostname,
+    preferConnection: true,
   });
   return { ok: true };
 }
@@ -54,6 +74,7 @@ export class DaemonStartService {
   private readonly store: DaemonConnectionStore;
   private readonly invokeStartDesktopDaemon: () => Promise<DesktopDaemonStatus>;
   private readonly invokeGetDesktopDaemonStatus: () => Promise<DesktopDaemonStatus>;
+  private readonly shouldProbeLocalDaemon: () => boolean;
   private readonly listeners = new Set<() => void>();
   private lastError: string | null = null;
   private inFlightCount = 0;
@@ -62,6 +83,7 @@ export class DaemonStartService {
     this.store = deps.store;
     this.invokeStartDesktopDaemon = deps.startDesktopDaemon ?? startDesktopDaemon;
     this.invokeGetDesktopDaemonStatus = deps.getDesktopDaemonStatus ?? getDesktopDaemonStatus;
+    this.shouldProbeLocalDaemon = deps.shouldProbeLocalDaemon ?? shouldUseDesktopDaemon;
   }
 
   async start(): Promise<DaemonStartResult> {
@@ -83,6 +105,7 @@ export class DaemonStartService {
       }
 
       if (!shouldStart) {
+        await this.attachRunningLocalDaemonIfRegistered();
         return { ok: true };
       }
 
@@ -107,6 +130,25 @@ export class DaemonStartService {
       return this.fail(error instanceof Error ? error.message : String(error));
     } finally {
       this.endRequest();
+    }
+  }
+
+  private async attachRunningLocalDaemonIfRegistered(): Promise<void> {
+    if (!this.shouldProbeLocalDaemon()) {
+      return;
+    }
+    try {
+      const daemon = await this.invokeGetDesktopDaemonStatus();
+      if (daemon.status !== "running") {
+        return;
+      }
+      const serverId = daemon.serverId.trim();
+      if (!serverId || !this.store.getHosts().some((host) => host.serverId === serverId)) {
+        return;
+      }
+      await upsertDesktopDaemonConnection(this.store, daemon);
+    } catch {
+      // Best-effort local direct upgrade; never block startup when local daemon status is unavailable.
     }
   }
 

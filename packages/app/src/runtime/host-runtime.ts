@@ -54,6 +54,7 @@ import { getOrCreateClientId } from "@/utils/client-id";
 import { z } from "zod";
 import { readValidatedString } from "@/storage/validated-storage";
 import {
+  isLocalDirectConnection,
   selectBestConnection,
   type ConnectionCandidate,
   type ConnectionProbeState,
@@ -555,6 +556,19 @@ function findConnectionById(host: HostProfile, connectionId: string | null): Hos
   return host.connections.find((connection) => connection.id === connectionId) ?? null;
 }
 
+function findAvailableLocalDirectConnectionId(
+  connections: readonly HostConnection[],
+  probeByConnectionId: Map<string, ConnectionProbeState>,
+): string | null {
+  const localCandidates = connections
+    .filter((connection) => isLocalDirectConnection(connection))
+    .map((connection) => ({ connectionId: connection.id, connection }));
+  if (localCandidates.length === 0) {
+    return null;
+  }
+  return selectBestConnection({ candidates: localCandidates, probeByConnectionId });
+}
+
 function probeIntervalForConnection(
   firstSeenAt: number,
   isActiveOnline: boolean,
@@ -1028,6 +1042,73 @@ export class HostRuntimeController {
     return cycle;
   }
 
+  private resolveAdaptiveSwitchTarget(input: {
+    currentActiveConnectionId: string;
+    sampledCandidates: readonly HostConnection[];
+    probeByConnectionId: Map<string, ConnectionProbeState>;
+  }): string | null {
+    const activeConnection = findConnectionById(this.host, input.currentActiveConnectionId);
+    if (activeConnection !== null && isLocalDirectConnection(activeConnection)) {
+      this.resetSwitchCandidate();
+      return null;
+    }
+    const localDirectCandidateId = findAvailableLocalDirectConnectionId(
+      input.sampledCandidates,
+      input.probeByConnectionId,
+    );
+    if (localDirectCandidateId) {
+      this.resetSwitchCandidate();
+      this.resetInactiveOnlineProbeBackoff();
+      return localDirectCandidateId;
+    }
+
+    const fastest =
+      input.sampledCandidates
+        .flatMap((connection) => {
+          const probe = input.probeByConnectionId.get(connection.id);
+          return probe?.status === "available"
+            ? [{ connectionId: connection.id, latencyMs: probe.latencyMs }]
+            : [];
+        })
+        .sort((left, right) => left.latencyMs - right.latencyMs)[0] ?? null;
+    if (!fastest) {
+      // Every candidate sampled this cycle failed: that breaks the streak and backs off.
+      this.resetSwitchCandidate();
+      this.advanceInactiveOnlineProbeBackoff();
+      return null;
+    }
+
+    const activeRttMs = this.currentActiveSocketBaselineRttMs(performance.now());
+    if (activeRttMs === null) {
+      return null;
+    }
+
+    const requiredImprovementMs = Math.max(
+      ADAPTIVE_SWITCH_THRESHOLD_MS,
+      activeRttMs * ADAPTIVE_SWITCH_MIN_IMPROVEMENT_RATIO,
+    );
+    const improvement = activeRttMs - fastest.latencyMs;
+    if (improvement < requiredImprovementMs) {
+      this.resetSwitchCandidate();
+      this.advanceInactiveOnlineProbeBackoff();
+      return null;
+    }
+
+    this.resetInactiveOnlineProbeBackoff();
+    if (this.switchCandidateConnectionId === fastest.connectionId) {
+      this.switchCandidateHitCount += 1;
+    } else {
+      this.switchCandidateConnectionId = fastest.connectionId;
+      this.switchCandidateHitCount = 1;
+    }
+
+    if (this.switchCandidateHitCount >= ADAPTIVE_SWITCH_CONSECUTIVE_PROBES) {
+      this.resetSwitchCandidate();
+      return fastest.connectionId;
+    }
+    return null;
+  }
+
   private async runProbeCycle(): Promise<void> {
     const requestVersion = ++this.probeRequestVersion;
     if (this.host.connections.length === 0) {
@@ -1182,50 +1263,15 @@ export class HostRuntimeController {
         // An active-only tick carries no evidence about any candidate.
         return;
       }
-      const fastest =
-        sampledCandidates
-          .flatMap((connection) => {
-            const probe = probeByConnectionId.get(connection.id);
-            return probe?.status === "available"
-              ? [{ connectionId: connection.id, latencyMs: probe.latencyMs }]
-              : [];
-          })
-          .sort((left, right) => left.latencyMs - right.latencyMs)[0] ?? null;
-      if (!fastest) {
-        // Every candidate sampled this cycle failed: that breaks the streak and backs off.
-        this.resetSwitchCandidate();
-        this.advanceInactiveOnlineProbeBackoff();
-        return;
-      }
 
-      const activeRttMs = this.currentActiveSocketBaselineRttMs(performance.now());
-      if (activeRttMs === null) {
-        return;
-      }
-
-      const requiredImprovementMs = Math.max(
-        ADAPTIVE_SWITCH_THRESHOLD_MS,
-        activeRttMs * ADAPTIVE_SWITCH_MIN_IMPROVEMENT_RATIO,
-      );
-      const improvement = activeRttMs - fastest.latencyMs;
-      if (improvement < requiredImprovementMs) {
-        this.resetSwitchCandidate();
-        this.advanceInactiveOnlineProbeBackoff();
-        return;
-      }
-
-      this.resetInactiveOnlineProbeBackoff();
-      if (this.switchCandidateConnectionId === fastest.connectionId) {
-        this.switchCandidateHitCount += 1;
-      } else {
-        this.switchCandidateConnectionId = fastest.connectionId;
-        this.switchCandidateHitCount = 1;
-      }
-
-      if (this.switchCandidateHitCount >= ADAPTIVE_SWITCH_CONSECUTIVE_PROBES) {
-        this.resetSwitchCandidate();
+      const switchTargetId = this.resolveAdaptiveSwitchTarget({
+        currentActiveConnectionId,
+        sampledCandidates,
+        probeByConnectionId,
+      });
+      if (switchTargetId) {
         await this.switchToConnection({
-          connectionId: fastest.connectionId,
+          connectionId: switchTargetId,
           expectedProbeVersion: requestVersion,
           keepActiveUntilConnected: true,
         });
@@ -2450,6 +2496,7 @@ export class HostRuntimeStore {
     listenAddress: string;
     serverId: string;
     hostname: string | null;
+    preferConnection?: boolean;
   }): Promise<HostProfile> {
     const normalizedListenAddress = input.listenAddress.trim();
     const serverId = input.serverId.trim();
@@ -2464,6 +2511,7 @@ export class HostRuntimeStore {
       serverId,
       label: input.hostname ?? undefined,
       connection,
+      preferConnection: input.preferConnection,
     });
   }
 
@@ -2597,6 +2645,7 @@ export class HostRuntimeStore {
     label?: string;
     password?: string;
     connection: HostConnection;
+    preferConnection?: boolean;
     existingClient?: DaemonClient;
   }): Promise<HostProfile> {
     const now = new Date().toISOString();
@@ -2606,6 +2655,7 @@ export class HostRuntimeStore {
       label: input.label,
       connection: input.connection,
       password: input.password,
+      preferConnection: input.preferConnection,
       now,
     });
     this.setHostsAndSync(next, {
