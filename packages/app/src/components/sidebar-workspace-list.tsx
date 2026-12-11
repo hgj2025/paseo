@@ -6,9 +6,16 @@ import {
 import { useWorkspaceRowPress } from "../../modules/paseo-press-feedback";
 import { PressHighlight as Pressable } from "@/components/ui/press-highlight";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
-import { normalizeWorkspaceDescriptor } from "@/stores/session-store";
+import { normalizeWorkspaceDescriptor, useSessionStore } from "@/stores/session-store";
 import { generateDraftId } from "@/stores/draft-keys";
-import { prepareSidebarConversationWorkspace } from "@/utils/sidebar-project-conversation";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import {
+  buildNewConversationPickerOptions,
+  prepareSidebarConversationWorkspace,
+  searchHostConversationDirectories,
+  type SidebarConversationHostOption,
+  type SidebarConversationTarget,
+} from "@/utils/sidebar-project-conversation";
 import {
   View,
   Text,
@@ -29,11 +36,12 @@ import {
   type ReactNode,
   type MutableRefObject,
   type Ref,
+  type RefObject,
   type ComponentProps,
   type PropsWithChildren,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { router, usePathname, type Href } from "expo-router";
+import { router, usePathname } from "expo-router";
 import {
   navigateToWorkspace,
   useActiveWorkspaceSelection,
@@ -66,7 +74,6 @@ import { useHostFeatureMap } from "@/runtime/host-features";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useProjectIcons } from "@/projects/icons";
 import {
-  buildNewWorkspaceRoute,
   buildProjectSettingsRoute,
   parseHostWorkspaceRouteFromPathname,
 } from "@/utils/host-routes";
@@ -140,7 +147,6 @@ import {
   SidebarWorkspaceTrailingContent,
   useSidebarWorkspaceTrailing,
 } from "@/components/sidebar/workspace-trailing";
-import { DensityIcon } from "@/components/ui/density-icon";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { ShortcutKey } from "@/utils/format-shortcut";
@@ -424,7 +430,9 @@ const prBadgeStyles = StyleSheet.create((theme) => ({
 
 function ProjectRowTrailingActions({
   creatingConversation,
-  conversationHosts,
+  newConversationOpen,
+  newConversationAnchorRef,
+  onNewConversationOpenChange,
   projectViewKey,
   displayName,
   worktreeTarget,
@@ -433,12 +441,13 @@ function ProjectRowTrailingActions({
   projectPath,
   isHovered,
   isMobileBreakpoint,
-  onNewConversation,
   onRemoveProject,
   removeProjectStatus,
 }: {
   creatingConversation: boolean;
-  conversationHosts: readonly SidebarProjectHostTarget[];
+  newConversationOpen: boolean;
+  newConversationAnchorRef: RefObject<View | null>;
+  onNewConversationOpenChange: (open: boolean) => void;
   emptyProject: boolean;
   projectViewKey: string;
   displayName: string;
@@ -447,7 +456,6 @@ function ProjectRowTrailingActions({
   projectPath: string;
   isHovered: boolean;
   isMobileBreakpoint: boolean;
-  onNewConversation: (target: SidebarProjectHostTarget) => void;
   onRemoveProject?: () => void;
   removeProjectStatus: "idle" | "pending" | "success";
 }) {
@@ -456,10 +464,11 @@ function ProjectRowTrailingActions({
     <View style={styles.projectTrailingActions}>
       {worktreeTarget ? (
         <NewConversationButton
-          hosts={conversationHosts}
+          anchorRef={newConversationAnchorRef}
+          open={newConversationOpen}
+          onOpenChange={onNewConversationOpenChange}
           loading={creatingConversation}
           displayName={displayName}
-          onPress={onNewConversation}
           visible={actionsVisible || emptyProject}
           testID={`sidebar-project-new-worktree-${projectViewKey}`}
         />
@@ -742,37 +751,182 @@ function WorkspaceRowRightGroup({
   );
 }
 
-function NewConversationButton({
+const EMPTY_REMOTE_DIRECTORIES: ReadonlyMap<string, readonly string[]> = new Map();
+
+function NewConversationPicker({
   hosts,
+  open,
+  onOpenChange,
+  onSelect,
+  anchorRef,
+  loading = false,
+}: {
+  hosts: readonly SidebarProjectHostTarget[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSelect: (target: SidebarConversationTarget) => void;
+  anchorRef: RefObject<View | null>;
+  loading?: boolean;
+}) {
+  const { t } = useTranslation();
+  const knownHosts = useHosts();
+  const [query, setQuery] = useState("");
+  const debouncedQuery = useDebouncedValue(query, 200);
+  const [remoteState, setRemoteState] = useState<{
+    query: string;
+    byHost: ReadonlyMap<string, readonly string[]>;
+  }>({ query: "", byHost: EMPTY_REMOTE_DIRECTORIES });
+  const [searching, setSearching] = useState(false);
+
+  const hostOptions = useMemo<SidebarConversationHostOption[]>(
+    () =>
+      hosts.map((host) => ({
+        serverId: host.serverId,
+        projectId: host.projectId,
+        iconWorkingDir: host.iconWorkingDir,
+        hostLabel: knownHosts.find((h) => h.serverId === host.serverId)?.label || host.serverId,
+      })),
+    [hosts, knownHosts],
+  );
+
+  const knownDirectoriesByHost = useMemo(() => {
+    const map = new Map<string, string[]>();
+    if (!open) return map;
+    const sessions = useSessionStore.getState().sessions;
+    for (const host of hosts) {
+      const workspaces = sessions[host.serverId]?.workspaces;
+      if (!workspaces) continue;
+      const dirs: string[] = [];
+      for (const workspace of workspaces.values()) {
+        if (!workspace.archivingAt && workspace.workspaceDirectory) {
+          dirs.push(workspace.workspaceDirectory);
+        }
+      }
+      if (dirs.length > 0) map.set(host.serverId, dirs);
+    }
+    return map;
+  }, [hosts, open]);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      setRemoteState({ query: "", byHost: EMPTY_REMOTE_DIRECTORIES });
+      setSearching(false);
+      return;
+    }
+    const trimmed = debouncedQuery.trim();
+    if (!trimmed) {
+      setRemoteState({ query: "", byHost: EMPTY_REMOTE_DIRECTORIES });
+      setSearching(false);
+      return;
+    }
+
+    let canceled = false;
+    setSearching(true);
+    void (async () => {
+      const entries = await Promise.all(
+        hosts.map(async (host) => {
+          const client = getHostRuntimeStore().getClient(host.serverId);
+          if (!client) return [host.serverId, [] as readonly string[]] as const;
+          const dirs = await searchHostConversationDirectories(client, {
+            query: trimmed,
+            baseDirectory: host.iconWorkingDir,
+            knownDirectories: knownDirectoriesByHost.get(host.serverId),
+          });
+          return [host.serverId, dirs as readonly string[]] as const;
+        }),
+      );
+      if (canceled) return;
+      setRemoteState({ query: trimmed, byHost: new Map(entries) });
+      setSearching(false);
+    })();
+
+    return () => {
+      canceled = true;
+    };
+  }, [debouncedQuery, hosts, knownDirectoriesByHost, open]);
+
+  const trimmedQuery = query.trim();
+  const activeRemoteDirectories =
+    remoteState.query === trimmedQuery ? remoteState.byHost : EMPTY_REMOTE_DIRECTORIES;
+  const isSearching = trimmedQuery.length > 0 && (searching || remoteState.query !== trimmedQuery);
+
+  const pickerModel = useMemo(
+    () =>
+      buildNewConversationPickerOptions({
+        hosts: hostOptions,
+        query,
+        knownDirectoriesByHost,
+        remoteDirectoriesByHost: activeRemoteDirectories,
+      }),
+    [activeRemoteDirectories, hostOptions, knownDirectoriesByHost, query],
+  );
+
+  const comboboxOptions = useMemo(
+    () =>
+      pickerModel.items.map(({ id, label, description, kind }) => ({
+        id,
+        label,
+        description,
+        kind,
+      })),
+    [pickerModel.items],
+  );
+
+  const awaitingOptions = isSearching && !pickerModel.items[0]?.isTypedPath;
+
+  const selectItem = useCallback(
+    (id: string) => {
+      const picked = pickerModel.items.find((item) => item.id === id);
+      if (!picked || loading) return;
+      onOpenChange(false);
+      onSelect(picked.target);
+    },
+    [loading, onOpenChange, onSelect, pickerModel.items],
+  );
+
+  return (
+    <Combobox
+      options={comboboxOptions}
+      value=""
+      open={open}
+      onOpenChange={onOpenChange}
+      onSelect={selectItem}
+      onSearchQueryChange={setQuery}
+      searchable
+      remoteSearch
+      remoteSearchPending={awaitingOptions}
+      searchPlaceholder={t("modelHostDirectory.search")}
+      emptyText={isSearching ? t("common.states.loading") : t("common.empty.noOptionsMatchSearch")}
+      anchorRef={anchorRef}
+      title={t("workspace.execution.chooseHost")}
+      desktopPlacement="bottom-start"
+      desktopMinWidth={360}
+    />
+  );
+}
+
+function NewConversationButton({
+  anchorRef,
+  open,
+  onOpenChange,
   displayName,
-  onPress,
   visible,
   loading = false,
   testID,
 }: {
-  hosts: readonly SidebarProjectHostTarget[];
+  anchorRef: RefObject<View | null>;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   displayName: string;
-  onPress: (target: SidebarProjectHostTarget) => void;
   visible: boolean;
   loading?: boolean;
   testID: string;
 }) {
   const { t } = useTranslation();
-  const knownHosts = useHosts();
-  const anchor = useRef<View>(null);
-  const [open, setOpen] = useState(false);
   const accessibilityState = useMemo(
     () => ({ expanded: open, disabled: loading }),
     [open, loading],
-  );
-  const selectHost = useCallback(
-    (serverId: string) => {
-      const target = hosts.find((host) => host.serverId === serverId);
-      if (!target || loading) return;
-      setOpen(false);
-      onPress(target);
-    },
-    [hosts, loading, onPress],
   );
 
   const pressableStyle = useCallback(
@@ -784,14 +938,17 @@ function NewConversationButton({
     [visible, open, loading],
   );
 
-  const handlePress = useCallback((event: GestureResponderEvent) => {
-    event.stopPropagation();
-    setOpen(true);
-  }, []);
+  const handlePress = useCallback(
+    (event: GestureResponderEvent) => {
+      event.stopPropagation();
+      onOpenChange(true);
+    },
+    [onOpenChange],
+  );
 
   return (
     <View
-      ref={anchor}
+      ref={anchorRef}
       collapsable={false}
       style={styles.projectTrailingControlSlot}
       pointerEvents={visible || open ? "auto" : "none"}
@@ -827,93 +984,10 @@ function NewConversationButton({
           </View>
         </TooltipContent>
       </Tooltip>
-      {open && (
-        <Combobox
-          options={hosts.map((host) => ({
-            id: host.serverId,
-            label: knownHosts.find((h) => h.serverId === host.serverId)?.label || host.serverId,
-            description: host.iconWorkingDir,
-          }))}
-          value=""
-          open={open}
-          onOpenChange={setOpen}
-          onSelect={selectHost}
-          anchorRef={anchor}
-          title={t("workspace.execution.chooseHost")}
-          desktopPlacement="bottom-start"
-          desktopMinWidth={240}
-        />
-      )}
     </View>
   );
 }
 
-function NewWorkspaceGhostRow({
-  project,
-  displayName,
-  worktreeTarget,
-  onWorkspacePress,
-}: {
-  project: SidebarProjectEntry;
-  displayName: string;
-  worktreeTarget: SidebarProjectHostTarget;
-  onWorkspacePress?: () => void;
-}) {
-  const { t } = useTranslation();
-  const handlePress = useCallback(() => {
-    onWorkspacePress?.();
-    router.navigate(
-      buildNewWorkspaceRoute({
-        serverId: worktreeTarget.serverId,
-        sourceDirectory: worktreeTarget.iconWorkingDir,
-        displayName,
-        projectId: worktreeTarget.projectId,
-      }) as Href,
-    );
-  }, [displayName, onWorkspacePress, worktreeTarget]);
-  const rowStyle = useCallback(
-    ({ hovered = false, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [
-      styles.newWorkspaceGhostRow,
-      hovered && !pressed && styles.newWorkspaceGhostRowHovered,
-    ],
-    [],
-  );
-
-  return (
-    <Pressable
-      accessibilityRole={platformIsWeb ? undefined : "button"}
-      accessibilityLabel={t("sidebar.workspace.actions.createWorkspaceFor", {
-        projectName: displayName,
-      })}
-      onPress={handlePress}
-      style={rowStyle}
-      highlightStyle={styles.newWorkspaceGhostRowPressed}
-      testID={`sidebar-project-new-workspace-row-${project.viewKey}`}
-    >
-      {({ hovered, pressed }) => (
-        <>
-          <View style={styles.newWorkspaceGhostIconSlot}>
-            <DensityIcon
-              icon={Plus}
-              size="sm"
-              color={hovered || pressed ? "foreground" : "foregroundMuted"}
-            />
-          </View>
-          <Text
-            style={
-              hovered || pressed
-                ? styles.newWorkspaceGhostTextHovered
-                : styles.newWorkspaceGhostText
-            }
-            numberOfLines={1}
-          >
-            {t("sidebar.workspace.actions.newWorkspace")}
-          </Text>
-        </>
-      )}
-    </Pressable>
-  );
-}
 function ProjectHeaderRow({
   showHostLabel,
   project,
@@ -949,18 +1023,35 @@ function ProjectHeaderRow({
   const settingsTarget = project.hosts[0] ?? null;
   const toast = useToast();
   const [creatingConversation, setCreatingConversation] = useState(false);
+  const [newConversationOpen, setNewConversationOpen] = useState(false);
+  const newConversationAnchorRef = useRef<View>(null);
+  const conversationHosts = useMemo(
+    () => project.hosts.filter((host) => host.iconWorkingDir.trim()),
+    [project.hosts],
+  );
   const handleNewConversation = useCallback(
-    async (target: SidebarProjectHostTarget) => {
+    async (target: SidebarConversationTarget) => {
       if (creatingConversation) return;
       setCreatingConversation(true);
       try {
         const client = getHostRuntimeStore().getClient(target.serverId);
         if (!client) throw new Error("Host disconnected");
-        const prepared = await prepareSidebarConversationWorkspace(
-          client,
-          target,
-          project.workspaces,
-        );
+        const sessionWorkspaces = useSessionStore.getState().sessions[target.serverId]?.workspaces;
+        const knownWorkspaces: Array<
+          Pick<SidebarWorkspacePlacement, "serverId" | "workspaceId" | "workspaceDirectory">
+        > = [...project.workspaces];
+        if (sessionWorkspaces) {
+          for (const workspace of sessionWorkspaces.values()) {
+            if (!workspace.archivingAt) {
+              knownWorkspaces.push({
+                serverId: target.serverId,
+                workspaceId: workspace.id,
+                workspaceDirectory: workspace.workspaceDirectory,
+              });
+            }
+          }
+        }
+        const prepared = await prepareSidebarConversationWorkspace(client, target, knownWorkspaces);
         if (prepared.workspace)
           getHostRuntimeStore().acceptWorkspaceSnapshots(target.serverId, [
             normalizeWorkspaceDescriptor(prepared.workspace),
@@ -1044,7 +1135,9 @@ function ProjectHeaderRow({
       </View>
       <ProjectRowTrailingActions
         creatingConversation={creatingConversation}
-        conversationHosts={project.hosts.filter((host) => host.iconWorkingDir.trim())}
+        newConversationOpen={newConversationOpen}
+        newConversationAnchorRef={newConversationAnchorRef}
+        onNewConversationOpenChange={setNewConversationOpen}
         emptyProject={project.workspaces.length === 0}
         projectViewKey={project.viewKey}
         displayName={displayName}
@@ -1053,7 +1146,6 @@ function ProjectHeaderRow({
         projectPath={projectPath}
         isHovered={isHovered}
         isMobileBreakpoint={isMobileBreakpoint}
-        onNewConversation={handleNewConversation}
         onRemoveProject={onRemoveProject}
         removeProjectStatus={removeProjectStatus}
       />
@@ -1065,29 +1157,43 @@ function ProjectHeaderRow({
     </>
   );
 
+  const newConversationPicker = newConversationOpen ? (
+    <NewConversationPicker
+      hosts={conversationHosts}
+      open={newConversationOpen}
+      onOpenChange={setNewConversationOpen}
+      onSelect={handleNewConversation}
+      anchorRef={newConversationAnchorRef}
+      loading={creatingConversation}
+    />
+  ) : null;
+
   if (!onRemoveProject) {
     return (
-      <View
-        {...dragAttributes}
-        {...dragHandleProps?.listeners}
-        ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
-        onPointerEnter={handlePointerEnter}
-        onPointerLeave={handlePointerLeave}
-      >
-        <PressHighlight
-          accessibilityRole="button"
-          style={projectRowStyle}
-          highlightStyle={styles.projectRowPressed}
-          onHighlightChange={setIsHighlighted}
-          onPressIn={interaction.handlePressIn}
-          onTouchMove={interaction.handleTouchMove}
-          onPressOut={interaction.handlePressOut}
-          onPress={handlePress}
-          testID={`sidebar-project-row-${project.viewKey}`}
+      <>
+        <View
+          {...dragAttributes}
+          {...dragHandleProps?.listeners}
+          ref={dragHandleProps?.setActivatorNodeRef as unknown as Ref<View>}
+          onPointerEnter={handlePointerEnter}
+          onPointerLeave={handlePointerLeave}
         >
-          {rowChildren}
-        </PressHighlight>
-      </View>
+          <PressHighlight
+            accessibilityRole="button"
+            style={projectRowStyle}
+            highlightStyle={styles.projectRowPressed}
+            onHighlightChange={setIsHighlighted}
+            onPressIn={interaction.handlePressIn}
+            onTouchMove={interaction.handleTouchMove}
+            onPressOut={interaction.handlePressOut}
+            onPress={handlePress}
+            testID={`sidebar-project-row-${project.viewKey}`}
+          >
+            {rowChildren}
+          </PressHighlight>
+        </View>
+        {newConversationPicker}
+      </>
     );
   }
 
@@ -1115,6 +1221,7 @@ function ProjectHeaderRow({
           {rowChildren}
         </ContextMenuTrigger>
       </View>
+      {newConversationPicker}
       <ContextMenuContent
         align="start"
         width={220}

@@ -1,4 +1,8 @@
-import { prepareSidebarConversationWorkspace } from "./sidebar-project-conversation";
+import {
+  buildNewConversationPickerOptions,
+  prepareSidebarConversationWorkspace,
+  searchHostConversationDirectories,
+} from "./sidebar-project-conversation";
 import { describe, expect, it, vi } from "vitest";
 import type {
   SidebarProjectEntry,
@@ -385,5 +389,185 @@ describe("project new conversation", () => {
       ).workspaceId,
     ).toBe("remote");
     expect(client.createWorkspace).toHaveBeenCalledTimes(1);
+  });
+  it("omits projectId when creating a workspace for a searched directory", async () => {
+    const client = {
+      createWorkspace: vi.fn().mockResolvedValue({ workspace: { id: "custom-dir-ws" } }),
+    };
+    const result = await prepareSidebarConversationWorkspace(
+      client,
+      { serverId: "sg", iconWorkingDir: "/data00/home/user/code/mock2.0/" },
+      [],
+    );
+    expect(result.workspaceId).toBe("custom-dir-ws");
+    expect(client.createWorkspace).toHaveBeenCalledWith({
+      idempotencyKey: expect.any(String),
+      source: { kind: "directory", path: "/data00/home/user/code/mock2.0" },
+    });
+  });
+  it("reuses an existing workspace even when the picked path has a trailing slash", async () => {
+    const client = { createWorkspace: vi.fn() };
+    const existing = workspace({
+      serverId: "sg",
+      workspaceId: "sg-mock",
+      workspaceDirectory: "/data00/home/user/code/mock2.0",
+    });
+    const result = await prepareSidebarConversationWorkspace(
+      client,
+      { serverId: "sg", iconWorkingDir: "/data00/home/user/code/mock2.0/" },
+      [existing],
+    );
+    expect(result).toEqual({ workspaceId: "sg-mock", workspace: null });
+    expect(client.createWorkspace).not.toHaveBeenCalled();
+  });
+});
+
+describe("searchHostConversationDirectories", () => {
+  it("lists matching directories for absolute paths via listDirectory", async () => {
+    const client = {
+      listDirectory: vi.fn().mockResolvedValue({
+        path: ".",
+        entries: [
+          { name: "mock_http", kind: "directory", path: "mock_http" },
+          { name: "mock_rpc", kind: "directory", path: "mock_rpc" },
+          { name: "mock", kind: "directory", path: "mock" },
+          { name: "README.md", kind: "file", path: "README.md" },
+        ],
+      }),
+      getDirectorySuggestions: vi.fn().mockResolvedValue({ entries: [], error: null }),
+    };
+    const results = await searchHostConversationDirectories(client, {
+      query: "/data00/home/user/code/mock2.0/mock",
+    });
+    expect(client.listDirectory).toHaveBeenCalledWith("/data00/home/user/code/mock2.0", ".");
+    expect(results).toEqual([
+      "/data00/home/user/code/mock2.0/mock",
+      "/data00/home/user/code/mock2.0/mock_http",
+      "/data00/home/user/code/mock2.0/mock_rpc",
+    ]);
+  });
+
+  it("lists child directories when an absolute path ends with a trailing slash", async () => {
+    const client = {
+      listDirectory: vi.fn().mockResolvedValue({
+        path: ".",
+        entries: [
+          { name: "mock_rpc", kind: "directory", path: "mock_rpc" },
+          { name: "mock_http", kind: "directory", path: "mock_http" },
+        ],
+      }),
+      getDirectorySuggestions: vi.fn().mockResolvedValue({ entries: [], error: null }),
+    };
+    const results = await searchHostConversationDirectories(client, {
+      query: "/data00/home/user/code/mock2.0/",
+    });
+    expect(client.listDirectory).toHaveBeenCalledWith("/data00/home/user/code/mock2.0", ".");
+    expect(results).toEqual([
+      "/data00/home/user/code/mock2.0/mock_http",
+      "/data00/home/user/code/mock2.0/mock_rpc",
+    ]);
+  });
+
+  it("searches home suggestions, baseDirectory subdirectories, known workspaces, and ancestors for keywords", async () => {
+    const client = {
+      listDirectory: vi.fn(),
+      getDirectorySuggestions: vi.fn(async ({ cwd }: { cwd?: string }) =>
+        cwd
+          ? {
+              directories: ["sub/mock_nested"],
+              entries: [{ path: "sub/mock_nested", kind: "directory" as const }],
+              error: null,
+              requestId: "req-cwd",
+            }
+          : {
+              directories: ["/data00/home/user/code/mock_other"],
+              entries: [{ path: "/data00/home/user/code/mock_other", kind: "directory" as const }],
+              error: null,
+              requestId: "req-home",
+            },
+      ),
+    };
+    const results = await searchHostConversationDirectories(client, {
+      query: "mock",
+      baseDirectory: "/data00/home/user/code/mock2.0/mock_rpc/kitex_gen/douyin/mock",
+      knownDirectories: ["/data00/home/user/ipwiki/ip_wiki"],
+    });
+    expect(results).toContain("/data00/home/user/code/mock_other");
+    expect(results).toContain(
+      "/data00/home/user/code/mock2.0/mock_rpc/kitex_gen/douyin/mock/sub/mock_nested",
+    );
+    expect(results).toContain("/data00/home/user/code/mock2.0/mock_rpc");
+    expect(results).toContain("/data00/home/user/code/mock2.0");
+  });
+});
+
+describe("buildNewConversationPickerOptions", () => {
+  const sgHost = {
+    serverId: "srv_sg",
+    projectId: "prj_mock",
+    iconWorkingDir: "/data00/home/user/code/mock2.0/mock_rpc/kitex_gen/douyin/mock",
+    hostLabel: "SG",
+  };
+
+  it("returns default project hosts with projectId when query is empty", () => {
+    const model = buildNewConversationPickerOptions({ hosts: [sgHost], query: "" });
+    expect(model.items).toHaveLength(1);
+    expect(model.items[0]).toMatchObject({
+      label: "SG",
+      description: sgHost.iconWorkingDir,
+      target: {
+        serverId: "srv_sg",
+        projectId: "prj_mock",
+        iconWorkingDir: sgHost.iconWorkingDir,
+      },
+    });
+  });
+
+  it("surfaces remote and ancestor directories without inheriting the old projectId", () => {
+    const model = buildNewConversationPickerOptions({
+      hosts: [sgHost],
+      query: "mock_http",
+      remoteDirectoriesByHost: new Map([["srv_sg", ["/data00/home/user/code/mock2.0/mock_http"]]]),
+    });
+    expect(model.items).toHaveLength(1);
+    expect(model.items[0]).toMatchObject({
+      label: "SG",
+      description: "/data00/home/user/code/mock2.0/mock_http",
+      target: {
+        serverId: "srv_sg",
+        iconWorkingDir: "/data00/home/user/code/mock2.0/mock_http",
+      },
+    });
+    expect(model.items[0]?.target.projectId).toBeUndefined();
+  });
+
+  it("ranks real host directories ahead of a partial typed path while keeping the typed path selectable", () => {
+    const model = buildNewConversationPickerOptions({
+      hosts: [sgHost],
+      query: "/data00/home/user/code/mock2.0/mock_r",
+      remoteDirectoriesByHost: new Map([["srv_sg", ["/data00/home/user/code/mock2.0/mock_rpc"]]]),
+    });
+    expect(model.items[0]?.description).toBe("/data00/home/user/code/mock2.0/mock_rpc");
+    expect(model.items.at(-1)?.description).toBe("/data00/home/user/code/mock2.0/mock_r");
+    expect(model.items.at(-1)?.isTypedPath).toBe(true);
+    expect(model.hasTypedPathOption).toBe(true);
+  });
+
+  it("puts the directory itself first when a typed path ends with a trailing slash", () => {
+    const model = buildNewConversationPickerOptions({
+      hosts: [sgHost],
+      query: "/data00/home/user/code/mock2.0/",
+      remoteDirectoriesByHost: new Map([
+        [
+          "srv_sg",
+          ["/data00/home/user/code/mock2.0/mock_http", "/data00/home/user/code/mock2.0/mock_rpc"],
+        ],
+      ]),
+    });
+    expect(model.items[0]?.description).toBe("/data00/home/user/code/mock2.0");
+    expect(model.items[0]?.isTypedPath).toBe(true);
+    expect(model.items.map((item) => item.description)).toContain(
+      "/data00/home/user/code/mock2.0/mock_http",
+    );
   });
 });
