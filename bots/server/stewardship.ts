@@ -20,6 +20,7 @@ import {
 } from "../shared/stewardship";
 import { newUuid } from "../shared/uuid";
 import { workerOrigin } from "../shared/workers";
+import { statsLine, type TurnStats } from "../shared/telemetry";
 import { pluginDataPath } from "./bot-home";
 import { atomicWrite, ensureRealDirectory, missingFile, readRegularText } from "./files";
 import type { BotsHost } from "./host";
@@ -113,6 +114,20 @@ export function stewardBlocker(bot: Bot): string | null {
   return null;
 }
 
+/** Modes in which the bot asks before acting, so the person's permission rules hold. */
+const ASKING_MODES = new Set(["default", "plan"]);
+
+/**
+ * Why updates can't go into a chat now: its live mode was switched (for example
+ * in the app's mode menu) to one that doesn't ask. The bot's saved mode is set
+ * at creation; a chat's mode can change afterwards, so it's checked on every delivery.
+ */
+export function chatModeBlocker(agent: { currentModeId?: string | null; title?: string | null }): string | null {
+  const mode = agent.currentModeId;
+  if (!mode || ASKING_MODES.has(mode)) return null;
+  return `"${agent.title?.trim() || "This chat"}" was switched to mode ${mode}, which doesn't ask before acting. Its updates are held until you switch it back to Always Ask (or Plan) in the chat's mode menu.`;
+}
+
 // ---------------------------------------------------------------- events
 
 const EventSchema = z.object({
@@ -171,7 +186,19 @@ export class StewardEvents {
     private readonly directory = join(pluginDataPath(), "steward"),
     /** A channel's latest conversation chat, for stewardships linked to a channel. */
     private readonly channelChat: (channelId: string) => Promise<string | null> = async () => null,
+    private readonly notify: (title: string, body: string) => void = () => {},
   ) {}
+
+  private readonly warned = new Set<string>();
+
+  /** Tells the person once per chat and mode why its updates are held. */
+  private warn(chatId: string, mode: string, message: string): void {
+    const key = `${chatId}:${mode}`;
+    if (this.warned.has(key)) return;
+    this.warned.add(key);
+    console.error(`paseo-bots: ${message}`);
+    this.notify("总管的消息已暂停投递", message);
+  }
 
   private exclusive<T>(id: string, work: () => Promise<T>): Promise<T> {
     const next = (this.locks.get(id) ?? Promise.resolve()).catch(() => {}).then(work);
@@ -201,7 +228,7 @@ export class StewardEvents {
     return all;
   }
 
-  async onTurn(event: TurnEvent, paseo: PaseoApi): Promise<void> {
+  async onTurn(event: TurnEvent, paseo: PaseoApi, stats: TurnStats | null = null): Promise<void> {
     if (this.stopped) return;
     const duty = (await this.store.list()).filter((entry) => entry.chatId === event.agent.id);
     if (duty.length) {
@@ -218,7 +245,11 @@ export class StewardEvents {
     const entries = event.turnId ? (page?.entries ?? []).filter((entry) => entry.turnId === event.turnId) : [];
     const reply = [...entries].reverse().find(({ item }) => item.type === "assistant_message" && item.text.trim());
     const text = reply?.item.type === "assistant_message" ? reply.item.text : "";
-    const detail = event.outcome.kind === "failed" ? `Error: ${event.outcome.error.message}${text ? `\n\nLast reply:\n${text}` : ""}` : text;
+    const outcome = event.outcome.kind === "failed" ? `Error: ${event.outcome.error.message}${text ? `\n\nLast reply:\n${text}` : ""}` : text;
+    // The turn's measured cost and failures come first, so they survive shortening.
+    const measured = stats ? statsLine(stats) : "";
+    const failed = stats?.failures.slice(0, 3).map((failure) => `✗ ${failure.tool}: ${failure.error.slice(0, 160)}`).join("\n") ?? "";
+    const detail = [measured && `【数据】${measured}`, failed, outcome].filter(Boolean).join("\n");
     const identity = event.turnId ?? `cursor:${page?.entries.at(-1)?.seqEnd ?? Date.now()}`;
     await this.capture(targets, (stewardshipId) => ({
       id: digest([stewardshipId, event.agent.id, identity, kind]),
@@ -357,6 +388,11 @@ export class StewardEvents {
     const agent = snapshot?.agent;
     if (!agent || agent.archivedAt) return null;
     if (agent.status === "running" || agent.status === "initializing" || agent.pendingPermissions?.length) return "busy";
+    const blocked = chatModeBlocker(agent);
+    if (blocked) {
+      this.warn(target, agent.currentModeId ?? "", blocked);
+      return "busy";
+    }
     return target;
   }
 

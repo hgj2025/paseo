@@ -43,7 +43,7 @@ describe("channel commands", () => {
 async function fixture(name: string) {
   const directory = join(temporary, name);
   const host = fakeHost([makeBot({ id: "lead", name: "Lead", modeId: "default" })]);
-  const agents: Record<string, { labels?: Record<string, string>; status?: string; archivedAt?: string | null; pendingPermissions?: unknown[] }> = {};
+  const agents: Record<string, { labels?: Record<string, string>; status?: string; archivedAt?: string | null; pendingPermissions?: unknown[]; currentModeId?: string | null }> = {};
   const send = vi.fn(async (_id: string, _text: string, _options?: unknown) => {});
   const replyText = { value: "Here is the answer.", turnId: "t1" };
   const paseo = { agents: { ref: (id: string) => ({
@@ -266,6 +266,19 @@ describe("routing rules", () => {
     expect(f.replies).not.toHaveBeenCalled();
     await expect(f.service.draftReply(chatId, "#deadbeef", "x", null)).rejects.toThrow("No incoming message");
     await expect(f.service.draftReply(chatId, `#${ref}`, "x", "没有这条规则")).rejects.toThrow("No enabled rule");
+    await f.service.stop();
+  });
+
+  it("holds messages for a conversation switched to a mode that doesn't ask", async () => {
+    const f = await fixture("mode");
+    await f.service.receive(f.channel.id, f.message("om_1", "first"));
+    const chatId = f.startChat.mock.calls[0]![1].agentId;
+    f.agents[chatId] = { ...f.agents[chatId], status: "idle", currentModeId: "bypassPermissions" };
+    await f.service.receive(f.channel.id, f.message("om_2", "second"));
+    expect(f.send).not.toHaveBeenCalled();
+    f.agents[chatId]!.currentModeId = "default";
+    await f.service.retry();
+    expect(f.send).toHaveBeenCalledOnce();
     await f.service.stop();
   });
 });

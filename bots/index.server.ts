@@ -30,6 +30,8 @@ import { StewardEvents, StewardshipStore, stewardBlocker } from "./server/stewar
 import { listWorkers, WorkerReports } from "./server/workers";
 import { ChannelService, ChannelStore } from "./server/channels";
 import { setDraftService } from "./server/tools/drafts";
+import { setTelemetry } from "./server/tools/stats";
+import { TurnTelemetry } from "./server/telemetry";
 import {
   commandAllowRpc,
   commandListRpc,
@@ -116,6 +118,8 @@ export default function contribute(server: PluginServerContext) {
   const scheduler = new RoutineScheduler(host, relay);
   const journal = new MemoryJournal();
   const commands = new CommandAllowlist();
+  const telemetry = new TurnTelemetry();
+  setTelemetry(telemetry);
   const stewardships = new StewardshipStore();
   const channelStore = new ChannelStore();
   const channels = new ChannelService(
@@ -130,7 +134,14 @@ export default function contribute(server: PluginServerContext) {
   );
   setDraftService(channels);
   const syncChannels = () => { void channels.sync().catch((error: unknown) => console.error("paseo-bots: couldn't start channel listeners", error)); };
-  const steward = new StewardEvents(host, stewardships, (bot, input) => startChat(host, relay, bot, input), undefined, (channelId) => channels.latestChat(channelId));
+  const steward = new StewardEvents(
+    host,
+    stewardships,
+    (bot, input) => startChat(host, relay, bot, input),
+    undefined,
+    (channelId) => channels.latestChat(channelId),
+    (title, body) => { void (server as unknown as { notifications?: { send(input: { title: string; body: string }): Promise<unknown> } }).notifications?.send({ title, body }).catch(() => {}); },
+  );
   const flushSteward = () => { void steward.flushAll().catch((error: unknown) => console.error("paseo-bots: couldn't deliver stewardship updates", error)); };
   const detachSteward = host.onAttach(flushSteward);
   const reports = new WorkerReports(host);
@@ -297,6 +308,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(uploadRpc, saveUpload);
   server.addHook("agent.turn.before", async (event, context) => {
     host.attach(context.paseo);
+    telemetry.onStart(event);
     await turnStarted(host, journal, event).catch((error: unknown) => console.error("paseo-bots: couldn't check memory before a turn", error));
   });
   // A bot's permission rules (the person's "always allow" choices) approve here instead of asking.
@@ -317,7 +329,11 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.turn.after", async (event, context) => {
     host.attach(context.paseo);
     await turnEnded(host, journal, scheduler, event).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn", error));
-    await steward.onTurn(event, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn for a steward", error));
+    const stats = await telemetry.onEnd(event, context.paseo).catch((error: unknown) => {
+      console.error("paseo-bots: couldn't measure a turn", error);
+      return null;
+    });
+    await steward.onTurn(event, context.paseo, stats).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn for a steward", error));
     // A worker's turn reports to the chat that started it; any finished turn may free a chat that has reports waiting.
     await reports.finished(event, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't report a worker's turn", error));
     await channels.onTurn(event, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't reply to a channel", error));
@@ -331,6 +347,7 @@ export default function contribute(server: PluginServerContext) {
     await reports.stop();
     detachChannels();
     setDraftService(null);
+    setTelemetry(null);
     await channels.stop();
     await steward.stop();
     oauthProxy.stop();

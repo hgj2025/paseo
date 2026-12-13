@@ -31,7 +31,7 @@ import { pluginDataPath } from "./bot-home";
 import { atomicWrite, ensureRealDirectory, missingFile, readRegularText } from "./files";
 import type { BotsHost } from "./host";
 import type { PaseoApi } from "./paseo";
-import { stewardBlocker } from "./stewardship";
+import { chatModeBlocker, stewardBlocker } from "./stewardship";
 
 const run = promisify(execFile);
 const REPLY_CHARS = 8_000;
@@ -182,6 +182,7 @@ export class ChannelService {
   private readonly listeners = new Map<string, { child: ChildProcess; signature: string }>();
   private readonly status = new Map<string, ChannelStatus>();
   private readonly backoff = new Map<string, number>();
+  private readonly modeWarned = new Set<string>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private stopped = false;
 
@@ -407,6 +408,16 @@ export class ChannelService {
     } else if (!message.newChat) {
       // A chat started by an earlier attempt (newChat with a chat) already has the message.
       if (existing.status === "running" || existing.status === "initializing" || existing.pendingPermissions?.length) return;
+      const blocked = chatModeBlocker(existing);
+      if (blocked) {
+        const key = `${chatId}:${existing.currentModeId}`;
+        if (!this.modeWarned.has(key)) {
+          this.modeWarned.add(key);
+          console.error(`paseo-bots: ${blocked}`);
+          this.notify("总管的消息已暂停投递", blocked);
+        }
+        return;
+      }
       await paseo.agents.ref(chatId).send(this.textOf(message), { messageId: `bots-channel-${message.key}`, activeTurnBehavior: "steer" });
     }
     await atomicWrite(join(inbox, `${message.key}.json`), JSON.stringify({ ...message, delivered: true }));

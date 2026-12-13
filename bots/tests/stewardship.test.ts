@@ -11,7 +11,7 @@ let temporary: string;
 beforeAll(async () => { temporary = await mkdtemp(join(tmpdir(), "paseo-bots-steward-")); });
 afterAll(async () => { await rm(temporary, { recursive: true, force: true }); });
 
-type Agent = { labels?: Record<string, string>; status?: string; archivedAt?: string | null; pendingPermissions?: { id: string }[] };
+type Agent = { labels?: Record<string, string>; status?: string; archivedAt?: string | null; pendingPermissions?: { id: string }[]; currentModeId?: string | null };
 
 async function fixture(name: string) {
   const directory = join(temporary, name);
@@ -159,5 +159,35 @@ describe("stewardship updates", () => {
     const text = f.send.mock.calls[0]![1];
     expect(text.indexOf("等你批权限")).toBeLessThan(text.indexOf("跑完一轮"));
     await f.events.stop();
+  });
+
+  it("puts the turn's measured data first in the update", async () => {
+    const f = await fixture("stats");
+    const stats = { agentId: "session", turnId: "t1", title: "Login fix", cwd: "/work/app", provider: "claude", isBot: false, outcome: "completed" as const, startedAt: 0, endedAt: 60_000, durationMs: 60_000, inputTokens: 2_000, cachedInputTokens: null, outputTokens: 300, costUsd: null, contextUsedTokens: null, contextMaxTokens: null, toolCalls: 2, tools: { Bash: 2 }, failures: [{ tool: "Bash", error: "command not found: pnpm" }], error: null };
+    await f.events.onTurn(f.turn(), f.paseo, stats);
+    await f.events.flushAll();
+    const prompt = (f.startChat.mock.calls[0]![1] as unknown as { prompt: string }).prompt;
+    expect(prompt).toContain("【数据】耗时 1m · tokens 输入 2k 输出 300 · 工具 2 次，失败 1：Bash×1");
+    expect(prompt).toContain("✗ Bash: command not found: pnpm");
+    expect(prompt.indexOf("【数据】")).toBeLessThan(prompt.indexOf("Tests pass."));
+    await f.events.stop();
+  });
+
+  it("holds updates for a chat switched to a mode that doesn't ask, tells the user once, and sends them once it's back", async () => {
+    const f = await fixture("mode");
+    f.agents.duty = { labels: { [BOT_LABEL]: "steward" }, status: "idle", currentModeId: "bypassPermissions" };
+    await f.store.recordChat(f.stewardship.id, "duty", 1);
+    const notices: string[] = [];
+    const events = new StewardEvents(f.host, f.store, f.startChat as never, join(f.directory, "steward-mode"), async () => null, (_title, body) => notices.push(body));
+    await events.onTurn(f.turn(), f.paseo);
+    await events.flushAll();
+    await events.flushAll();
+    expect(f.send).not.toHaveBeenCalled();
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("bypassPermissions");
+    f.agents.duty.currentModeId = "default";
+    await events.flushAll();
+    expect(f.send).toHaveBeenCalledOnce();
+    await events.stop();
   });
 });
