@@ -2,6 +2,8 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { BotGroupSchema, BotMcpServerSchema, BotSchema, McpServerConfigSchema, McpToolSchema, TeamFileTeamSchema } from "./bot";
 import { ProposalSchema, ProposalSkillSchema } from "./proposals";
+import { StewardshipInputSchema, StewardshipSchema } from "./stewardship";
+import { ChannelInputSchema, ChannelSchema, ChannelStatusSchema } from "./channels";
 
 const BotId = z.string().regex(/^[a-z0-9-]+$/);
 /** "MEMORY.md" or a topic file such as "projects.md" (stored under memory/). */
@@ -366,23 +368,115 @@ export const proposalDismissRpc = defineRpc({
 
 // ---------------------------------------------------------------- allowed commands
 
-const CommandRuleSchema = z.object({ id: z.string(), command: z.string(), cwd: z.string() });
+const CommandRuleSchema = z.discriminatedUnion("kind", [
+  z.object({ id: z.string(), kind: z.literal("command"), match: z.enum(["exact", "prefix"]), command: z.string(), cwd: z.string() }),
+  z.object({ id: z.string(), kind: z.literal("tool"), tool: z.string(), cwd: z.string() }),
+]);
 
-/** Commands a bot runs without asking: exact command, exact folder. */
+/** What a bot does without asking: exact commands, command prefixes and tools, each in a folder. */
 export const commandListRpc = defineRpc({
   name: "bots.commands.list",
   input: z.object({ botId: BotId }),
   output: z.object({ rules: z.array(CommandRuleSchema) }),
 });
 
+/** `command` alone saves an exact command; `match: "prefix"` a prefix; `tool` a tool (command is ignored). */
 export const commandAllowRpc = defineRpc({
   name: "bots.commands.allow",
-  input: z.object({ botId: BotId, command: z.string().min(1).max(16_384), cwd: z.string().min(1).max(4_096) }),
+  input: z.object({
+    botId: BotId,
+    command: z.string().max(16_384),
+    cwd: z.string().min(1).max(4_096),
+    match: z.enum(["exact", "prefix"]).optional(),
+    tool: z.string().min(1).max(200).optional(),
+  }),
   output: z.object({ rule: CommandRuleSchema }),
 });
 
 export const commandRemoveRpc = defineRpc({
   name: "bots.commands.remove",
   input: z.object({ botId: BotId, id: z.string() }),
+  output: z.object({ ok: z.boolean() }),
+});
+
+// ---------------------------------------------------------------- stewardship
+
+/** Stewardships of one bot, or all of them; `blocker` explains why a bot can't steward. */
+export const stewardListRpc = defineRpc({
+  name: "bots.steward.list",
+  input: z.object({ botId: BotId.optional() }),
+  output: z.object({ stewardships: z.array(StewardshipSchema), blockers: z.record(z.string(), z.string()) }),
+});
+
+export const stewardSaveRpc = defineRpc({
+  name: "bots.steward.save",
+  input: StewardshipInputSchema,
+  output: z.object({ stewardship: StewardshipSchema }),
+});
+
+export const stewardRemoveRpc = defineRpc({
+  name: "bots.steward.remove",
+  input: z.object({ id: z.string().min(1).max(100) }),
+  output: z.object({ ok: z.boolean() }),
+});
+
+// ---------------------------------------------------------------- workers
+
+const WorkerSummarySchema = z.object({
+  id: z.string(), title: z.string(), status: z.string(), waitingForPermission: z.boolean(), branch: z.string().nullable(),
+  cwd: z.string(), pullRequest: z.string().nullable(), reply: z.string(), updatedAt: z.string(), archived: z.boolean(),
+});
+
+/** A bot's recent workers: coding sessions it started in their own worktrees. */
+export const workersListRpc = defineRpc({
+  name: "bots.workers.list",
+  input: z.object({ botId: BotId }),
+  output: z.object({ workers: z.array(WorkerSummarySchema) }),
+});
+
+// ---------------------------------------------------------------- channels
+
+/** Channels (such as Feishu) of one bot, or all, with each one's listener status. */
+export const channelListRpc = defineRpc({
+  name: "bots.channels.list",
+  input: z.object({ botId: BotId.optional() }),
+  output: z.object({ channels: z.array(ChannelSchema.extend({ status: ChannelStatusSchema })) }),
+});
+
+export const channelSaveRpc = defineRpc({
+  name: "bots.channels.save",
+  input: ChannelInputSchema,
+  output: z.object({ channel: ChannelSchema }),
+});
+
+export const channelRemoveRpc = defineRpc({
+  name: "bots.channels.remove",
+  input: z.object({ id: z.string().min(1).max(100) }),
+  output: z.object({ ok: z.boolean() }),
+});
+
+// ---------------------------------------------------------------- drafts
+
+const DraftViewSchema = z.object({
+  id: z.string(), channelId: z.string(), to: z.string(), original: z.string(), text: z.string(), route: z.string().nullable(),
+  createdAt: z.number(), state: z.enum(["pending", "sent", "discarded", "failed"]), auto: z.boolean(), error: z.string().nullable().optional(),
+});
+
+/** Answers waiting for approval, and recent sent or failed ones. */
+export const draftListRpc = defineRpc({
+  name: "bots.drafts.list",
+  input: z.object({}),
+  output: z.object({ drafts: z.array(DraftViewSchema) }),
+});
+
+export const draftSendRpc = defineRpc({
+  name: "bots.drafts.send",
+  input: z.object({ channelId: z.string().min(1).max(100), id: z.string().regex(/^[a-f0-9]{64}$/), text: z.string().max(8_000).optional() }),
+  output: z.object({ draft: DraftViewSchema }),
+});
+
+export const draftDiscardRpc = defineRpc({
+  name: "bots.drafts.discard",
+  input: z.object({ channelId: z.string().min(1).max(100), id: z.string().regex(/^[a-f0-9]{64}$/) }),
   output: z.object({ ok: z.boolean() }),
 });

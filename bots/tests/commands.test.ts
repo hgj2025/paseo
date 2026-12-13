@@ -23,12 +23,12 @@ describe("allowed commands", () => {
     const rule = await commands.add("bot-a", "npm test", "/work/app");
     expect(await commands.add("bot-a", "npm test", "/work/app")).toEqual(rule);
     expect(await commands.list("bot-a")).toEqual([rule]);
-    expect(await commands.matches("bot-a", "npm test", "/work/app")).toBe(true);
-    expect(await commands.matches("bot-a", "npm test && rm -rf /", "/work/app")).toBe(false);
-    expect(await commands.matches("bot-a", "npm test", "/work/other")).toBe(false);
-    expect(await commands.matches("bot-b", "npm test", "/work/app")).toBe(false);
+    expect(await commands.approves("bot-a", { kind: "command", command: "npm test", cwd: "/work/app" })).toBe(true);
+    expect(await commands.approves("bot-a", { kind: "command", command: "npm test && rm -rf /", cwd: "/work/app" })).toBe(false);
+    expect(await commands.approves("bot-a", { kind: "command", command: "npm test", cwd: "/work/other" })).toBe(false);
+    expect(await commands.approves("bot-b", { kind: "command", command: "npm test", cwd: "/work/app" })).toBe(false);
     expect(await commands.remove("bot-a", rule.id)).toBe(true);
-    expect(await commands.matches("bot-a", "npm test", "/work/app")).toBe(false);
+    expect(await commands.approves("bot-a", { kind: "command", command: "npm test", cwd: "/work/app" })).toBe(false);
     await expect(commands.add("bot-a", "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123'", "/w")).rejects.toThrow("credentials");
     await expect(commands.add("bot-a", "ls", "relative/dir")).rejects.toThrow("absolute path");
     await expect(commands.add("bot-a", "ls", "/work/../etc")).rejects.toThrow("absolute path");

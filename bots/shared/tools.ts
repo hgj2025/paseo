@@ -321,7 +321,8 @@ export function extractTaskEntriesFromToolCall(name: string, input: unknown): Ta
 
 /** Claude's TaskCreate/TaskUpdate/TaskList calls are hidden; the track shows them (types/stream.ts). */
 export function isHiddenTaskTool(name: string, provider: string): boolean {
-  if (provider !== "claude") return false;
+  // Claude Code, including glm providers that run it with another model.
+  if (!/^(claude|glm)(\b|$)/.test(provider)) return false;
   const normalized = normalizeTaskToolName(name);
   return normalized === "taskcreate" || normalized === "taskupdate" || normalized === "tasklist";
 }

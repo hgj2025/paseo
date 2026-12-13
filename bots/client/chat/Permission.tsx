@@ -5,7 +5,7 @@ import { useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { botToolName } from "../../shared/bot-tools";
-import { shellCommand } from "../../shared/commands";
+import { commandPrefix, irreversibleReason, permissionSubject } from "../../shared/rules";
 import { commandAllowRpc } from "../../shared/rpc";
 import { humanizeToolName, type ToolCallDetail } from "../../shared/tools";
 import { errorText } from "../native";
@@ -35,7 +35,11 @@ interface PermissionCardProps {
 export function PermissionCard({ colors, permission, api, agentId, compact = false, botId, cwd }: PermissionCardProps) {
   const toast = useToast();
   const allowCommand = useRpc(commandAllowRpc);
-  const shell = botId && cwd && permission.kind === "tool" ? shellCommand(permission, cwd) : null;
+  const subject = botId && cwd && permission.kind === "tool" ? permissionSubject(permission, cwd) : null;
+  const irreversible = subject ? irreversibleReason(subject) : null;
+  const shell = subject?.kind === "command" && !irreversible ? subject : null;
+  const prefix = shell ? commandPrefix(shell.command) : null;
+  const tool = subject?.kind === "tool" && !irreversible ? subject : null;
   const [respondingId, setRespondingId] = useState<string | null>(null);
   const [responding, setResponding] = useState(false);
   const isPlan = permission.kind === "plan";
@@ -82,19 +86,26 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
     return <QuestionFormCard colors={colors} input={permission.input} compact={compact} isResponding={responding} onRespond={(response) => void respond(response)} />;
   }
 
-  // OpenMausBot's "Always allow": this exact command in this folder won't ask again for this bot.
-  const always = async () => {
-    if (!shell || !botId) return;
-    setRespondingId("always");
+  // "Always allow" saves a permission rule for this bot, then approves this request.
+  const always = async (kind: "exact" | "prefix" | "tool") => {
+    if (!botId) return;
+    const input = kind === "tool"
+      ? tool && { botId, command: "", cwd: tool.cwd, tool: tool.tool }
+      : shell && { botId, command: kind === "prefix" && prefix ? prefix : shell.command, cwd: shell.cwd, match: kind };
+    if (!input) return;
+    setRespondingId(`always-${kind}`);
     try {
-      await allowCommand({ botId, command: shell.command, cwd: shell.cwd });
+      await allowCommand(input);
     } catch (error) {
       setRespondingId(null);
-      toast.error(`Couldn't save the command: ${errorText(error)}`);
+      toast.error(`Couldn't save the rule: ${errorText(error)}`);
       return;
     }
     await respond({ behavior: "allow" });
   };
+  const alwaysButton = (kind: "exact" | "prefix" | "tool", label: string) => (
+    <CardButton key={kind} colors={colors} label={label} icon="CheckCheck" busy={responding || respondingId === `always-${kind}`} spinning={respondingId === `always-${kind}`} onPress={() => void always(kind)} />
+  );
 
   const press = (action: Action) => {
     setRespondingId(action.id);
@@ -120,8 +131,11 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
             onPress={() => press(action)}
           />
         ))}
-        {shell ? <CardButton colors={colors} label="Always allow" icon="CheckCheck" busy={responding || respondingId === "always"} spinning={respondingId === "always"} onPress={() => void always()} /> : null}
+        {shell ? alwaysButton("exact", "Always allow") : null}
+        {shell && prefix ? alwaysButton("prefix", `Always allow ${prefix.length > 28 ? `${prefix.slice(0, 27)}…` : prefix} …`) : null}
+        {tool ? alwaysButton("tool", "Always allow this tool here") : null}
       </View>
+      {irreversible ? <Text style={{ fontSize: ui(13), color: colors.foregroundMuted }}>{`Always asks: this looks irreversible (${irreversible}).`}</Text> : null}
     </>
   );
 

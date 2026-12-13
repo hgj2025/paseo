@@ -12,6 +12,11 @@ import type { PanelProps } from "./BotPanel";
 import { AdvancedToggle, CardNote, DrillRow, InputField, SectionMeta, StatusBadge, TextAreaField } from "./controls";
 import { AppsPicker } from "./AppsPicker";
 import { LibraryPicker } from "./LibraryPicker";
+import { StewardshipSection } from "./StewardshipSection";
+import { ChannelsSection } from "./ChannelsSection";
+import { DraftsSection } from "./DraftsSection";
+import { RoutesSection } from "./RoutesSection";
+import { useBotSettings } from "../useBotSettings";
 
 const MANAGED = "__managed__";
 /** Shown by a select whose value isn't one of its options (SettingsSelect displays the raw value). */
@@ -255,6 +260,8 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
 
 export function PermissionsSection({ colors, bot, localHost, onPatch }: PanelProps) {
   const host = useBotHost(bot.hostId, localHost);
+  const { settings } = useBotSettings();
+  const allBots = settings.status === "ready" ? settings.values.bots : [bot];
   const providers = useProviders(host);
   const provider = providers.data?.find((entry) => entry.provider === bot.provider);
   const modes = provider?.modes ?? [];
@@ -291,11 +298,15 @@ export function PermissionsSection({ colors, bot, localHost, onPatch }: PanelPro
         </SettingsSection>
       ) : null}
       {host.isLocal ? <AllowedCommands colors={colors} bot={bot} /> : null}
+      {host.isLocal ? <ChannelsSection colors={colors} bot={bot} /> : null}
+      {host.isLocal ? <RoutesSection colors={colors} bot={bot} bots={allBots} /> : null}
+      {host.isLocal ? <DraftsSection colors={colors} /> : null}
+      {host.isLocal ? <StewardshipSection colors={colors} bot={bot} /> : null}
     </>
   );
 }
 
-/** OpenMausBot's saved commands: each is one exact command in one folder, added from its approval card. */
+/** The bot's permission rules, each added from an approval card's Always allow. */
 function AllowedCommands({ colors, bot }: Pick<PanelProps, "colors" | "bot">) {
   const list = useRpc(commandListRpc);
   const remove = useRpc(commandRemoveRpc);
@@ -305,22 +316,22 @@ function AllowedCommands({ colors, bot }: Pick<PanelProps, "colors" | "bot">) {
   const key = ["paseo-bots", "commands", bot.id];
   const rules = useQuery({ queryKey: key, queryFn: () => list({ botId: bot.id }) });
   const items = rules.data?.rules ?? [];
-  const info = "Commands this bot runs without asking you: the exact command, in the exact folder. Add one with Always allow on the command's approval card.";
+  const info = "What this bot does without asking you: an exact command in a folder, commands starting with a prefix, or a tool, in a folder and below. Add one with Always allow on an approval card. Irreversible operations, such as force pushes, merges, deploys and deletes, always ask.";
   return (
-    <SettingsSection title="Commands" info={info}>
+    <SettingsSection title="Allowed without asking" info={info}>
       <SettingsCard>
-        <DrillRow colors={colors} label="Allowed commands" hint={rules.isLoading ? "Loading..." : items.length ? `${items.length} ${items.length === 1 ? "command" : "commands"}` : "None yet"} onPress={() => setOpen(true)} />
+        <DrillRow colors={colors} label="Permission rules" hint={rules.isLoading ? "Loading..." : items.length ? `${items.length} ${items.length === 1 ? "rule" : "rules"}` : "None yet"} onPress={() => setOpen(true)} />
       </SettingsCard>
       {open ? (
-        <Modal title="Allowed commands" open onOpenChange={(next) => !next && setOpen(false)}>
+        <Modal title="Permission rules" open onOpenChange={(next) => !next && setOpen(false)}>
           <Modal.Content>
             <SettingsCard>
-              {items.length === 0 ? <CardNote colors={colors} text="None yet. Add one with Always allow on a command's approval card." /> : null}
+              {items.length === 0 ? <CardNote colors={colors} text="None yet. Add one with Always allow on an approval card." /> : null}
               {items.map((rule) => (
                 <SettingsAction
                   key={rule.id}
-                  label={rule.command}
-                  hint={rule.cwd}
+                  label={rule.kind === "tool" ? `Tool: ${rule.tool}` : rule.match === "prefix" ? `${rule.command} …` : rule.command}
+                  hint={rule.kind === "command" && rule.match === "exact" ? rule.cwd : `${rule.cwd} and below`}
                   actionLabel="Remove"
                   onPress={() =>
                     void remove({ botId: bot.id, id: rule.id })

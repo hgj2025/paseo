@@ -12,6 +12,7 @@ import { IdentitySection } from "./IdentitySection";
 import { MemorySection, PlaybooksSection, SkillsSection, SoulSection } from "./KnowledgeSections";
 import { HistorySection, OverviewSection, UsageSection } from "./OverviewSections";
 import { RoutinesSection } from "./RoutinesSection";
+import { WorkersSection } from "./WorkersSection";
 import { tooltip } from "../ui/Tooltip";
 
 type Colors = PluginTheme["colors"];
@@ -90,6 +91,8 @@ export interface PanelProps {
   onSetup(): void;
   /** Shows one of the bot's chats (a routine run). */
   onOpenChat(chatId: string): void;
+  /** Opens a session (a worker) in Paseo, when Paseo can navigate there. */
+  onOpenAgent?(agentId: string): void;
 }
 
 interface BotPanelProps extends PanelProps {
@@ -190,7 +193,12 @@ function renderSection(id: SectionId, props: PanelProps): ReactNode {
     case "memory":
       return <MemorySection {...props} />;
     case "routines":
-      return <RoutinesSection {...props} />;
+      return (
+        <>
+          <RoutinesSection {...props} />
+          <WorkersSection {...props} />
+        </>
+      );
     case "access":
       return <AccessSection {...props} />;
     case "model":

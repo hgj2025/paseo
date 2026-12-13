@@ -24,7 +24,12 @@ import { acceptProposal, dismissProposal, getProposal, prepareProposal, register
 import { BOT_TOOLS } from "./server/tools";
 import { saveUpload } from "./server/uploads";
 import { botSettings, EMPTY_LIBRARY } from "./shared/bot";
-import { shellCommand } from "./shared/commands";
+import { permissionSubject } from "./shared/rules";
+import { startChat } from "./server/chats";
+import { StewardEvents, StewardshipStore, stewardBlocker } from "./server/stewardship";
+import { listWorkers, WorkerReports } from "./server/workers";
+import { ChannelService, ChannelStore } from "./server/channels";
+import { setDraftService } from "./server/tools/drafts";
 import {
   commandAllowRpc,
   commandListRpc,
@@ -68,7 +73,17 @@ import {
   skillImportRpc,
   skillReadRpc,
   skillWriteRpc,
+  stewardListRpc,
+  stewardRemoveRpc,
+  stewardSaveRpc,
+  channelListRpc,
+  channelRemoveRpc,
+  channelSaveRpc,
+  draftDiscardRpc,
+  draftListRpc,
+  draftSendRpc,
   systemPromptRpc,
+  workersListRpc,
   uploadRpc,
 } from "./shared/rpc";
 
@@ -101,6 +116,42 @@ export default function contribute(server: PluginServerContext) {
   const scheduler = new RoutineScheduler(host, relay);
   const journal = new MemoryJournal();
   const commands = new CommandAllowlist();
+  const stewardships = new StewardshipStore();
+  const channelStore = new ChannelStore();
+  const channels = new ChannelService(
+    host,
+    channelStore,
+    (bot, input) => startChat(host, relay, bot, input),
+    undefined,
+    undefined,
+    // Notifications came in Paseo 0.18; the plugin's SDK types (0.16) predate them, so it's optional here.
+    (title, body) => { void (server as unknown as { notifications?: { send(input: { title: string; body: string }): Promise<unknown> } }).notifications?.send({ title, body }).catch(() => {}); },
+    async (botId) => (await host.bot(botId))?.name ?? null,
+  );
+  setDraftService(channels);
+  const syncChannels = () => { void channels.sync().catch((error: unknown) => console.error("paseo-bots: couldn't start channel listeners", error)); };
+  const steward = new StewardEvents(host, stewardships, (bot, input) => startChat(host, relay, bot, input), undefined, (channelId) => channels.latestChat(channelId));
+  const flushSteward = () => { void steward.flushAll().catch((error: unknown) => console.error("paseo-bots: couldn't deliver stewardship updates", error)); };
+  const detachSteward = host.onAttach(flushSteward);
+  const reports = new WorkerReports(host);
+  let lastReportRetry = 0;
+  const retryReports = (force = false) => {
+    if (!force && Date.now() - lastReportRetry < 5_000) return;
+    lastReportRetry = Date.now();
+    void reports.retry().catch((error: unknown) => console.error("paseo-bots: couldn't deliver worker reports", error));
+  };
+  const detachReports = host.onAttach(() => retryReports(true));
+  const detachChannels = host.onAttach(() => {
+    syncChannels();
+    void channels.retry().catch((error: unknown) => console.error("paseo-bots: couldn't retry channel messages", error));
+  });
+  const stewardTimer = setInterval(() => {
+    flushSteward();
+    retryReports(true);
+    syncChannels();
+    void channels.retry().catch((error: unknown) => console.error("paseo-bots: couldn't retry channel messages", error));
+  }, 30_000);
+  stewardTimer.unref();
   // Every handler and hook receives the plugin's Paseo API; features that start chats need it.
   const attach = ({ paseo }: PluginHandlerContext) => host.attach(paseo);
 
@@ -181,7 +232,63 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(routineWebhookRpc, ({ routineId, rotate }) => scheduler.webhookUrl(routineId, rotate));
   server.handle(commandListRpc, async ({ botId }) => ({ rules: await commands.list(botId) }));
-  server.handle(commandAllowRpc, async ({ botId, command, cwd }) => ({ rule: await commands.add(botId, command, cwd) }));
+  server.handle(commandAllowRpc, async ({ botId, command, cwd, match, tool }) => ({
+    rule: await commands.addRule(botId, tool ? { kind: "tool", tool, cwd } : { kind: "command", match: match ?? "exact", command, cwd }),
+  }));
+  server.handle(stewardListRpc, async ({ botId }) => {
+    const bots = await host.bots();
+    const blockers: Record<string, string> = {};
+    for (const bot of bots) {
+      const blocker = stewardBlocker(bot);
+      if (blocker) blockers[bot.id] = blocker;
+    }
+    return { stewardships: (await stewardships.list()).filter((entry) => !botId || entry.botId === botId), blockers };
+  });
+  server.handle(stewardSaveRpc, async (input, context) => {
+    attach(context);
+    const bot = await host.bot(input.botId);
+    if (!bot) throw new Error("That bot no longer exists.");
+    const blocker = input.enabled ? stewardBlocker(bot) : null;
+    if (blocker) throw new Error(blocker);
+    const stewardship = await stewardships.save(input);
+    flushSteward();
+    return { stewardship };
+  });
+  server.handle(channelListRpc, async ({ botId }) => ({
+    channels: (await channelStore.list()).filter((channel) => !botId || channel.botId === botId).map((channel) => ({ ...channel, status: channels.statusOf(channel.id) })),
+  }));
+  server.handle(channelSaveRpc, async (input, context) => {
+    attach(context);
+    const bot = await host.bot(input.botId);
+    if (!bot) throw new Error("That bot no longer exists.");
+    const blocker = input.enabled ? stewardBlocker(bot) : null;
+    if (blocker) throw new Error(blocker);
+    const channel = await channelStore.save(input);
+    syncChannels();
+    return { channel };
+  });
+  server.handle(channelRemoveRpc, async ({ id }) => {
+    const ok = await channelStore.remove(id);
+    syncChannels();
+    return { ok };
+  });
+  server.handle(draftListRpc, async () => ({
+    drafts: (await channels.drafts()).filter((draft) => draft.state === "pending" || draft.state === "failed" || draft.createdAt > Date.now() - 3 * 86_400_000).slice(0, 100),
+  }));
+  server.handle(draftSendRpc, async ({ channelId, id, text }) => ({ draft: await channels.sendDraft(channelId, id, false, text) }));
+  server.handle(draftDiscardRpc, async ({ channelId, id }) => {
+    await channels.discardDraft(channelId, id);
+    return { ok: true };
+  });
+  server.handle(workersListRpc, async ({ botId }, context) => {
+    attach(context);
+    return { workers: await listWorkers(context.paseo, botId) };
+  });
+  server.handle(stewardRemoveRpc, async ({ id }) => {
+    const ok = await stewardships.remove(id);
+    await steward.forget(id);
+    return { ok };
+  });
   server.handle(commandRemoveRpc, async ({ botId, id }) => ({ ok: await commands.remove(botId, id) }));
   server.handle(exportBotRpc, async (input) => exportBot(input, await library()));
   server.handle(importBotRpc, importBot);
@@ -192,24 +299,40 @@ export default function contribute(server: PluginServerContext) {
     host.attach(context.paseo);
     await turnStarted(host, journal, event).catch((error: unknown) => console.error("paseo-bots: couldn't check memory before a turn", error));
   });
-  // A bot's saved commands (exact command, exact folder) are approved here instead of asking.
+  // A bot's permission rules (the person's "always allow" choices) approve here instead of asking.
+  // Irreversible requests never match a rule, so they always reach the person.
   server.addHook("agent.permission.before", async ({ agent, request }, context) => {
     host.attach(context.paseo);
-    const shell = shellCommand(request, agent.cwd);
-    if (!shell) return;
+    await steward.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't record a permission request for a steward", error));
+    await channels.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't tell a channel about a permission request", error));
+    const subject = permissionSubject(request, agent.cwd);
+    if (!subject) return;
     const chat = await host.chatOf(agent.id);
-    if (!chat || !(await commands.matches(chat.botId, shell.command, shell.cwd))) return;
+    if (!chat || !(await commands.approves(chat.botId, subject))) return;
     await context.paseo.agents
       .ref(agent.id)
       .respondToPermission({ requestId: request.id, response: { behavior: "allow" } })
-      .catch((error: unknown) => console.error("paseo-bots: couldn't approve an allowed command", error));
+      .catch((error: unknown) => console.error("paseo-bots: couldn't approve an allowed request", error));
   });
   server.addHook("agent.turn.after", async (event, context) => {
     host.attach(context.paseo);
     await turnEnded(host, journal, scheduler, event).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn", error));
+    await steward.onTurn(event, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn for a steward", error));
+    // A worker's turn reports to the chat that started it; any finished turn may free a chat that has reports waiting.
+    await reports.finished(event, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't report a worker's turn", error));
+    await channels.onTurn(event, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't reply to a channel", error));
+    retryReports();
   });
 
   return async () => {
+    clearInterval(stewardTimer);
+    detachSteward();
+    detachReports();
+    await reports.stop();
+    detachChannels();
+    setDraftService(null);
+    await channels.stop();
+    await steward.stop();
     oauthProxy.stop();
     await oauth.stop();
     cancelLogin();

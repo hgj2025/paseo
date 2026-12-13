@@ -1,0 +1,157 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { checkWorkerTool, messageWorkerTool } from "../server/tools/workers";
+import { startWorker, WorkerReports } from "../server/workers";
+import { BOT_LABEL } from "../shared/bot";
+import { protectedBranch, pullRequestUrl, validBranch, WORKER_LABEL, WORKER_METADATA, workerBranch, workerPrompt } from "../shared/workers";
+import { fakeHost, makeBot } from "./helpers";
+
+let temporary: string;
+let repo: string;
+beforeAll(async () => {
+  temporary = await realpath(await mkdtemp(join(tmpdir(), "paseo-bots-workers-")));
+  repo = join(temporary, "repo");
+  execFileSync("git", ["init", "-q", repo]);
+});
+afterAll(async () => { await rm(temporary, { recursive: true, force: true }); });
+
+describe("worker branches and results", () => {
+  it("accepts branch names git accepts and that can't be read as options", () => {
+    expect(validBranch("bots/scout/fix-login-3f2a")).toBe(true);
+    expect(validBranch("feature/a.b_c")).toBe(true);
+    for (const bad of ["--force", "-f", "a..b", "a b", "a~1", "a:b", "a@{1}", "/a", "a/", "a.lock", "a//b", ".hidden", "a/.b", ""]) expect(validBranch(bad)).toBe(false);
+  });
+
+  it("keeps workers off main and release branches", () => {
+    for (const name of ["main", "master", "trunk", "develop", "release/1.2", "production"]) expect(protectedBranch(name)).toBe(true);
+    expect(protectedBranch("bots/scout/fix")).toBe(false);
+  });
+
+  it("names a branch after the bot and task", () => {
+    expect(workerBranch("Scout", "Fix the Safari checkout click!\nmore", "3f2a")).toBe("bots/scout/fix-the-safari-checkout-click-3f2a");
+    expect(validBranch(workerBranch("测试", "修复", "abcd"))).toBe(true);
+  });
+
+  it("finds the last pull request link", () => {
+    expect(pullRequestUrl("Opened https://github.com/acme/web/pull/1287.")).toBe("https://github.com/acme/web/pull/1287");
+    expect(pullRequestUrl("See https://gitlab.com/a/b/-/merge_requests/9 then https://github.com/a/b/pull/2")).toBe("https://github.com/a/b/pull/2");
+    expect(pullRequestUrl("No link here")).toBeNull();
+  });
+
+  it("tells the worker to push only its branch and report the link", () => {
+    const prompt = workerPrompt({ botName: "Scout", task: "Fix it", repo: "/r", branch: "bots/scout/x" });
+    expect(prompt.startsWith("Fix it")).toBe(true);
+    expect(prompt).toContain("push only the branch bots/scout/x");
+    expect(prompt).toContain("never merge");
+  });
+});
+
+describe("starting a worker", () => {
+  function paseoFake() {
+    const agentCreate = vi.fn(async (_options: Record<string, unknown>) => ({ id: "worker-1" }));
+    const workspaceCreate = vi.fn(async (_options: Record<string, unknown>) => ({ id: "wks_1", agents: { create: agentCreate } }));
+    const paseo = { workspaces: { create: workspaceCreate }, providers: { snapshot: async () => ({ entries: [{ provider: "claude", models: [{ id: "sonnet", isDefault: true }] }] }) } } as never;
+    return { paseo, agentCreate, workspaceCreate };
+  }
+
+  it("cuts a worktree on a new branch and starts the worker there, labeled for the bot", async () => {
+    const f = paseoFake();
+    const bot = makeBot({ id: "scout", name: "Scout", model: "opus" });
+    const started = await startWorker(f.paseo, bot, "chat-1", { repo, task: "Fix the login bug" });
+    expect(started).toEqual({ workerId: "worker-1", workspaceId: "wks_1", branch: expect.stringMatching(/^bots\/scout\/fix-the-login-bug-[a-f0-9]{6}$/), repo });
+    expect(f.workspaceCreate).toHaveBeenCalledWith(expect.objectContaining({
+      source: { kind: "worktree", cwd: repo, action: "branch-off", branchName: started.branch },
+      idempotencyKey: expect.stringMatching(/^bots-worker-/),
+    }));
+    const agent = f.agentCreate.mock.calls[0]![0];
+    expect(agent.config).toEqual({ provider: "claude/opus" });
+    expect(agent.labels).toEqual({ [WORKER_LABEL]: "scout" });
+    expect(agent.metadata).toEqual({ [WORKER_METADATA]: { botId: "scout", chatId: "chat-1", branch: started.branch, repo } });
+    expect(agent.prompt).toContain("Fix the login bug");
+    // The same chat asking again gets the same branch and creation key.
+    await startWorker(f.paseo, bot, "chat-1", { repo, task: "Fix the login bug" });
+    expect(f.workspaceCreate.mock.calls[1]![0]).toEqual(f.workspaceCreate.mock.calls[0]![0]);
+  });
+
+  it("refuses non-repositories, protected branches and option-like names", async () => {
+    const f = paseoFake();
+    const bot = makeBot();
+    await expect(startWorker(f.paseo, bot, "c", { repo: temporary, task: "x" })).rejects.toThrow("isn't a git repository");
+    await expect(startWorker(f.paseo, bot, "c", { repo: "relative", task: "x" })).rejects.toThrow("absolute path");
+    await expect(startWorker(f.paseo, bot, "c", { repo, task: "x", branch: "main" })).rejects.toThrow("own branch");
+    await expect(startWorker(f.paseo, bot, "c", { repo, task: "x", branch: "--force" })).rejects.toThrow("starts with");
+    await expect(startWorker(f.paseo, bot, "c", { repo, task: "x", base: "-x" })).rejects.toThrow("base branch");
+    expect(f.workspaceCreate).not.toHaveBeenCalled();
+  });
+});
+
+describe("worker reports", () => {
+  function fixture(name: string) {
+    const host = fakeHost([makeBot({ id: "scout", name: "Scout" })]);
+    const agents: Record<string, { labels?: Record<string, string>; status?: string; archivedAt?: string | null; pendingPermissions?: unknown[]; metadata?: Record<string, unknown> }> = {
+      chat: { labels: { [BOT_LABEL]: "scout" }, status: "running" },
+      worker: { labels: { [WORKER_LABEL]: "scout" }, status: "idle" },
+      stranger: { labels: { [WORKER_LABEL]: "other" }, status: "idle" },
+    };
+    const send = vi.fn(async (_id: string, _text: string, _options?: unknown) => {});
+    const paseo = { agents: { ref: (id: string) => ({
+      refresh: async () => (agents[id] ? { agent: { id, title: id, cwd: "/w", updatedAt: "now", pendingPermissions: [], metadata: {}, ...agents[id] } } : null),
+      send: (text: string, options?: unknown) => send(id, text, options),
+      timeline: { refetch: async () => ({ entries: [
+        { turnId: "t0", item: { type: "assistant_message", text: "old" } },
+        { turnId: "t1", item: { type: "assistant_message", text: "Done. Tests pass. https://github.com/acme/web/pull/7" } },
+      ] }) },
+    }) } } as never;
+    host.attach(paseo);
+    const reports = new WorkerReports(host, join(temporary, name));
+    const origin = { botId: "scout", chatId: "chat", branch: "bots/scout/x", repo: "/r" };
+    const event = { agent: { id: "worker", title: "Fix login", metadata: { [WORKER_METADATA]: origin } }, turnId: "t1", outcome: { kind: "completed" as const } };
+    return { host, agents, send, paseo, reports, event };
+  }
+
+  it("waits for the asking chat to be idle, then reports once with the pull request", async () => {
+    const f = fixture("idle");
+    await f.reports.finished(f.event, f.paseo);
+    expect(f.send).not.toHaveBeenCalled();
+    f.agents.chat!.status = "idle";
+    await f.reports.retry();
+    await f.reports.retry();
+    await f.reports.finished(f.event, f.paseo);
+    expect(f.send).toHaveBeenCalledOnce();
+    const [target, text, options] = f.send.mock.calls[0]!;
+    expect(target).toBe("chat");
+    expect(text).toContain('Your worker "Fix login" (worker, branch bots/scout/x of /r) finished a turn.');
+    expect(text).toContain("Pull request: https://github.com/acme/web/pull/7");
+    expect(text).not.toContain("old");
+    expect(options).toEqual({ sourceAgentId: "worker", messageId: expect.stringMatching(/^bots-worker-[a-f0-9]{64}$/), activeTurnBehavior: "steer" });
+    await f.reports.stop();
+  });
+
+  it("drops reports for chats that aren't the bot's anymore, and ignores other sessions and canceled turns", async () => {
+    const f = fixture("foreign");
+    f.agents.chat = { labels: { [BOT_LABEL]: "someone-else" }, status: "idle" };
+    await f.reports.finished(f.event, f.paseo);
+    await f.reports.finished({ ...f.event, agent: { id: "plain", title: "x", metadata: {} } }, f.paseo);
+    await f.reports.finished({ ...f.event, turnId: "t2", outcome: { kind: "canceled", reason: "user" } }, f.paseo);
+    await f.reports.retry();
+    expect(f.send).not.toHaveBeenCalled();
+    await f.reports.stop();
+  });
+
+  it("lets a bot check and message only its own idle workers", async () => {
+    const f = fixture("tools");
+    const caller = { bot: makeBot({ id: "scout" }), agentId: "chat", host: f.host, relay: null as never };
+    expect(await checkWorkerTool.run({ worker_id: "worker" }, caller)).toContain("Pull request: https://github.com/acme/web/pull/7");
+    await expect(checkWorkerTool.run({ worker_id: "stranger" }, caller)).rejects.toThrow("isn't one of your workers");
+    await expect(messageWorkerTool.run({ worker_id: "stranger", message: "hi" }, caller)).rejects.toThrow("isn't one of your workers");
+    f.agents.worker!.status = "running";
+    await expect(messageWorkerTool.run({ worker_id: "worker", message: "hi" }, caller)).rejects.toThrow("still working");
+    f.agents.worker!.status = "idle";
+    await messageWorkerTool.run({ worker_id: "worker", message: "Please add a test." }, caller);
+    expect(f.send).toHaveBeenCalledWith("worker", "Please add a test.", undefined);
+    await f.reports.stop();
+  });
+});

@@ -11,7 +11,7 @@ import type { Relay } from "./relay";
  * prompt, its folder, and the plugin's tools and connected apps. Routines and
  * requests from other bots start chats with it.
  */
-export async function startChat(host: BotsHost, relay: Relay, bot: Bot, input: { prompt: string; title: string; labels: Record<string, string>; agentId?: string }): Promise<string> {
+export async function startChat(host: BotsHost, relay: Relay, bot: Bot, input: { prompt: string; title: string; labels: Record<string, string>; agentId?: string; instructions?: string }): Promise<string> {
   const paseo = host.requirePaseo();
   if (bot.hostId) throw new Error(`${bot.name} runs on another host, so its chats can't be started from here.`);
   const library = await host.library();
@@ -25,7 +25,8 @@ export async function startChat(host: BotsHost, relay: Relay, bot: Bot, input: {
     plugin: { tools: await relay.mountTools(bot.id, agentId), apps: bot.apps.length ? await relay.mountApps(bot.id) : null },
     placement: bot.cwd ? { path: bot.cwd, projectRoot: null } : { path: home.path, projectRoot: home.root },
     prompt: input.prompt,
-    systemPrompt: system,
+    // Standing rules of the conversation (such as a channel's) live in the system prompt, not in each message.
+    systemPrompt: input.instructions ? `${system}\n\n${input.instructions}` : system,
     title: input.title,
     labels: input.labels,
   });
