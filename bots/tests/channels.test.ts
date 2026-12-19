@@ -53,7 +53,7 @@ async function fixture(name: string) {
   }) } } as never;
   host.attach(paseo);
   const store = new ChannelStore(() => join(directory, "channels.json"));
-  const startChat = vi.fn(async (_bot: unknown, input: { agentId: string; labels: Record<string, string>; prompt: string; instructions: string }) => {
+  const startChat = vi.fn(async (_bot: unknown, input: { agentId: string; labels: Record<string, string>; prompt: string; instructions: string; title?: string }) => {
     agents[input.agentId] = { labels: { [BOT_LABEL]: "lead", ...input.labels }, status: "running" };
     return input.agentId;
   });
@@ -277,6 +277,84 @@ describe("routing rules", () => {
     await f.service.receive(f.channel.id, f.message("om_2", "second"));
     expect(f.send).not.toHaveBeenCalled();
     f.agents[chatId]!.currentModeId = "default";
+    await f.service.retry();
+    expect(f.send).toHaveBeenCalledOnce();
+    await f.service.stop();
+  });
+
+  it("keeps a /ai follow-up from a group in its own chat, never answers in the group, and notifies the user", async () => {
+    const f = await fixture("followup");
+    const notices: string[] = [];
+    const service = new ChannelService(f.host, f.store, f.startChat as never, join(temporary, "followup", "data2"), f.replies, (title, body) => notices.push(`${title}|${body}`));
+    await f.store.save({ ...f.channel, observe: true });
+    const ask = { id: "om_g1", thread: "oc_group", sender: "ou_me", chatName: "发布群", text: "【发布群 · 跟进】\n帮我看下这个告警", kind: "followup" as const };
+    await service.receive(f.channel.id, ask);
+    const input = f.startChat.mock.calls[0]![1];
+    expect(input.title).toBe("跟进 · 发布群");
+    expect(input.prompt).toBe("【发布群 · 跟进】\n帮我看下这个告警");
+    vi.spyOn(f.host, "chatOf").mockResolvedValue({ botId: "lead", title: "跟进 · 发布群", routineId: null, labels: { [CHANNEL_LABEL]: f.channel.id } });
+    f.agents[input.agentId]!.status = "idle";
+    await service.onTurn({ agent: { id: input.agentId }, turnId: "t1", outcome: { kind: "completed" } }, f.paseo);
+    expect(f.replies).not.toHaveBeenCalled();
+    expect(notices).toEqual(["跟进 · 发布群|Here is the answer."]);
+    // A second /ai in the same group continues that chat.
+    await service.receive(f.channel.id, { ...ask, id: "om_g2", text: "【发布群 · 跟进】\n有进展吗" });
+    expect(f.startChat).toHaveBeenCalledOnce();
+    expect(f.send).toHaveBeenCalledWith(input.agentId, "【发布群 · 跟进】\n有进展吗", expect.anything());
+    await service.stop();
+  });
+
+  it("excludes group follow-up chats from latestChat and sends owner alerts only for non-[no-reply] text", async () => {
+    const f = await fixture("notify-owner");
+    const notices: string[] = [];
+    const service = new ChannelService(f.host, f.store, f.startChat as never, join(temporary, "notify-owner", "data2"), f.replies, (title, body) => notices.push(`${title}|${body}`));
+    await f.store.save({ ...f.channel, observe: true });
+
+    // Before the owner has a command thread, notifyOwner falls back to a desktop notification and ignores [no-reply].
+    expect(await service.notifyOwner(f.channel.id, "[no-reply]", "k0")).toBe(false);
+    expect(notices).toEqual([]);
+    expect(await service.notifyOwner(f.channel.id, "构建挂了，请看一下", "k1")).toBe(false);
+    expect(notices).toEqual(["Feishu|构建挂了，请看一下"]);
+
+    // Once the owner writes a command, latestChat prefers it even after a newer group follow-up arrives.
+    await service.receive(f.channel.id, f.message("om_cmd", "ping"));
+    const ownerChatId = f.startChat.mock.calls[0]![1].agentId;
+    await service.receive(f.channel.id, { id: "om_fu", thread: "oc_group", sender: "ou_me", chatName: "发布群", text: "【发布群 · 跟进】\n看下告警", kind: "followup" });
+    expect(await service.latestChat(f.channel.id)).toBe(ownerChatId);
+
+    // Alerts go straight to the owner's command thread, never to the group follow-up.
+    expect(await service.notifyOwner(f.channel.id, "会话卡在权限确认", "k2")).toBe(true);
+    expect(f.replies).toHaveBeenCalledOnce();
+    const argv = f.replies.mock.calls[0]![0];
+    expect(argv[argv.indexOf("--message-id") + 1]).toBe("om_cmd");
+    expect(argv[argv.indexOf("--markdown") + 1]).toBe("会话卡在权限确认");
+    await service.stop();
+  });
+
+  it("hands messages from others over together in one update, and sets aside ones that waited too long", async () => {
+    const f = await fixture("batch");
+    await f.store.save({ ...f.channel, observe: true });
+    await f.service.receive(f.channel.id, f.message("om_1", "hi"));
+    const chatId = f.startChat.mock.calls[0]![1].agentId;
+    const from = (id: string, text: string) => ({ id, thread: `oc_${id}`, sender: `u_${id}`, senderName: id, chatName: id, text, kind: "incoming" as const });
+    // Three arrive while the bot works.
+    for (const id of ["a", "b", "c"]) await f.service.receive(f.channel.id, from(id, `message ${id}`));
+    // One of them waited far too long.
+    const { readdir, readFile, writeFile } = await import("node:fs/promises");
+    const inbox = join(temporary, "batch", "data", f.channel.id, "inbox");
+    for (const name of await readdir(inbox)) {
+      const record = JSON.parse(await readFile(join(inbox, name), "utf8"));
+      if (record.text === "message a") await writeFile(join(inbox, name), JSON.stringify({ ...record, at: Date.now() - 5 * 3_600_000 }));
+    }
+    f.agents[chatId]!.status = "idle";
+    await f.service.onTurn({ agent: { id: chatId }, turnId: "t1", outcome: { kind: "completed" } }, f.paseo);
+    expect(f.send).toHaveBeenCalledOnce();
+    const text = f.send.mock.calls[0]![1];
+    expect(text).toMatch(/^【2 条新消息】/);
+    expect(text).toContain("message b");
+    expect(text).toContain("message c");
+    expect(text).not.toContain("message a");
+    f.agents[chatId]!.status = "idle";
     await f.service.retry();
     expect(f.send).toHaveBeenCalledOnce();
     await f.service.stop();

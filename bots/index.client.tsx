@@ -21,7 +21,8 @@ import { installTooltips } from "./client/ui/Tooltip";
 import { appSignIns } from "./shared/apps";
 import { BOT_LABEL } from "./shared/bot";
 import { proposalIdOf } from "./shared/proposals";
-import { APP_SIGN_IN_CARD, AppSignInSchema, helloRpc, ROUTINE_RUN_CARD, RoutineRunCardSchema } from "./shared/rpc";
+import { APP_SIGN_IN_CARD, AppSignInSchema, handoffSessionRpc, helloRpc, ROUTINE_RUN_CARD, RoutineRunCardSchema } from "./shared/rpc";
+import { chatScreen } from "./client/screen-navigation";
 import { LEARN_COMMAND, learnPrompt } from "./shared/skills";
 
 /** The plugin's screen, under the id of the sidebar item it replaced so saved links still open it. */
@@ -89,6 +90,19 @@ export default function contribute(client: PluginClientContext) {
     async onSubmit({ agent, args, paseo }) {
       if (!agent.labels[BOT_LABEL]) throw new Error("/learn works in bot chats.");
       await paseo.agents.ref(agent.id).send(learnPrompt(args));
+    },
+  });
+  // Orca hands work to a bot by mentioning it; here, /bot in any session hands that session over.
+  client.addSlashCommand({
+    name: "bot",
+    description: "Hand this session to a bot to follow up",
+    argumentHint: "<bot name> [goal]",
+    context: "agent",
+    async onSubmit({ agent, args, rpc, openScreen }) {
+      const [name = "", ...rest] = args.trim().split(/\s+/);
+      const result = await rpc(handoffSessionRpc, { agentId: agent.id, bot: name, goal: rest.join(" ") });
+      // The bot's home lists it under 跟进中 at once, which is the confirmation.
+      openScreen(chatScreen({ botId: result.botId, chatId: null, home: true }, result.botName));
     },
   });
   client.addTimelineTransformer({

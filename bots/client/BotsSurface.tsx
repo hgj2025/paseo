@@ -19,6 +19,7 @@ import { AvatarTheme } from "./Avatar";
 import { botMenuEntries, chatMenuEntries, ExportDialog, NewBotDialog, RenameDialog } from "./BotDialogs";
 import { BotSidebar, type ChatMenuContext, type MenuSource, type Selection } from "./BotSidebar";
 import { ChatPane, type OutgoingMessage } from "./ChatPane";
+import { BotHome } from "./BotHome";
 import { useBotHost, useChatInvalidation, useHostResolver, useProviders, type LocalHost } from "./data";
 import { takeIntent } from "./intent";
 import { LibraryView } from "./library/LibraryView";
@@ -90,7 +91,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const importTeam = useRpc(importTeamRpc);
 
   const routed = layout.compact && !!openScreen;
-  const initialSelection = (): Selection | null => params.botId ? { botId: params.botId, chatId: params.chatId || startedChat(host.id, params.draftId), ...(params.prompt ? { prompt: params.prompt, title: params.chatTitle } : {}) } : null;
+  const initialSelection = (): Selection | null =>
+    params.botId
+      ? params.home === "1"
+        ? { botId: params.botId, chatId: null, home: true }
+        : { botId: params.botId, chatId: params.chatId || startedChat(host.id, params.draftId), ...(params.prompt ? { prompt: params.prompt, title: params.chatTitle } : {}) }
+      : null;
   const initialPanel = () => ({ open: screen === "bot-settings" || screen === "bot-section" || (!layout.compact && params.panel === "open"), section: botSectionTitle(params.section) ? params.section as SectionId : null });
   const [selection, setSelection] = useState<Selection | null>(initialSelection);
   const selectionKey = chatSelectionKey(host.id, selection, params.draftId);
@@ -587,7 +593,21 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     ? { colors, tabs, openTab, onTab: (tab: string) => updateUi((current) => ({ ...current, tab })), onTeamMenu: openTeamMenu, onNewTeam: () => setEditingTeam("new" as const) }
     : null;
 
-  const selectedChat = () => selectedBot && selection ? (
+  const selectedChat = () => selectedBot && selection?.home ? (
+    <BotHome
+      key={`home:${selectedBot.id}`}
+      colors={colors}
+      bot={selectedBot}
+      localHost={localHost}
+      bottomInset={bottomInset}
+      onOpenChat={(chatId) => select({ botId: selectedBot.id, chatId })}
+      onOpenAgent={(() => {
+        const openAgent = navigation?.openAgent;
+        const botHost = resolveHost(selectedBot.hostId);
+        return openAgent && botHost.online ? (agentId: string) => openAgent({ agentId, serverId: botHost.key }) : undefined;
+      })()}
+    />
+  ) : selectedBot && selection ? (
     <SelectedChat
       key={`${selectedBot.hostId ?? host.id}:${selectedBot.id}:${selection.chatId ?? "new"}`}
       colors={colors}

@@ -16,6 +16,7 @@ and never replies by itself: the Bots channel decides what is sent.
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -27,6 +28,10 @@ from larkx.client import LarkClient
 
 POLL_SECONDS = 1.0
 P2P = 1
+# "/ai" or "/AI" at the very start, then a space, colon or the end.
+FOLLOWUP = re.compile(r"^/ai(?=[\s:：]|$)[\s:：]*", re.IGNORECASE)
+ACK_REACTION = "OK"
+CONTEXT_MESSAGES = 15
 
 
 def bridge_dir(account):
@@ -145,6 +150,27 @@ def listen(account):
                 chat_id = str(row["chat_id"])
                 if not text:
                     pass
+                elif own and FOLLOWUP.match(text) and row["chat_type"] != P2P:
+                    # "/ai ..." in a group: acknowledge on the message, hand it over with the group's recent talk.
+                    try:
+                        client.add_reaction(str(row["msg_id"]), ACK_REACTION)
+                    except Exception as error:
+                        print(f"[bridge] couldn't react to a /ai message: {error!r}", file=sys.stderr, flush=True)
+                    chat_name = row["chat_name"] or chat_id
+                    ask = FOLLOWUP.sub("", text, count=1).strip() or "跟进这里在说的事"
+                    recent = conn.execute(
+                        "SELECT sender_name, content FROM messages WHERE chat_id = ? AND id < ? AND content != '' ORDER BY id DESC LIMIT ?",
+                        (chat_id, row["id"], CONTEXT_MESSAGES),
+                    ).fetchall()
+                    context = "\n".join(f"- {r['sender_name'] or '?'}: {(r['content'] or '').strip()[:300]}" for r in reversed(recent))
+                    emit({
+                        "kind": "followup",
+                        "message_id": str(row["msg_id"]),
+                        "chat_id": chat_id,
+                        "sender_id": user_id,
+                        "chat_name": chat_name,
+                        "text": f"【{chat_name} · 跟进】\n{ask}" + (f"\n\n群里最近的消息：\n{context}" if context else ""),
+                    })
                 elif own:
                     if row["chat_type"] == P2P and str(row["msg_id"]) not in ours and is_self_chat(chat_id):
                         # A send records its id right after the server confirms it; give it a moment so our own reply isn't read as a command.

@@ -115,3 +115,103 @@ export function moveKey(keys: readonly string[], key: string, delta: -1 | 1): st
   next[target] = key;
   return next;
 }
+
+// ------------------------------------------------------------------ sections
+
+/** A bot's chats sorted into what they are, so the list reads like Orca's bot home: what needs you first. */
+export type ChatSection = "needs" | "followups" | "chats" | "channels" | "routines" | "system";
+
+export const SECTION_ORDER: readonly ChatSection[] = ["needs", "followups", "chats", "channels", "routines", "system"];
+
+export const SECTION_LABELS: Record<ChatSection, string> = {
+  needs: "需要你",
+  followups: "跟进",
+  chats: "对话",
+  channels: "渠道",
+  routines: "自动任务",
+  system: "系统",
+};
+
+/** Short status words, shown on rows instead of colour alone. */
+export const BUCKET_WORDS: Record<ChatBucket, string | null> = {
+  needs_input: "需要你",
+  failed: "出错",
+  running: "进行中",
+  attention: "待查看",
+  done: null,
+};
+
+export interface SectionChat extends ChatBucketInput {
+  id: string;
+  title?: string | null;
+  labels?: Record<string, string> | null;
+  updatedAt?: string;
+}
+
+const FOLLOWUP_PREFIX = "跟进 · ";
+
+/**
+ * Sorts chats into sections. A chat that needs the person (permission, error)
+ * goes to "needs" whatever it is. A routine shows once, as its latest run; its
+ * older runs stay under the routine. Stewardship chats, and runs of routines
+ * that no longer exist, go to "system".
+ */
+export function sectionChats<T extends SectionChat>(chats: readonly T[], routineIds: ReadonlySet<string>): Record<ChatSection, T[]> {
+  const sections: Record<ChatSection, T[]> = { needs: [], followups: [], chats: [], channels: [], routines: [], system: [] };
+  const latestRun = new Map<string, T>();
+  for (const chat of chats) {
+    const labels = chat.labels ?? {};
+    const bucket = chatBucket(chat);
+    if (bucket === "needs_input" || bucket === "failed") { sections.needs.push(chat); continue; }
+    const routine = labels["paseo-bots.routine"];
+    if (routine) {
+      if (!routineIds.has(routine)) { sections.system.push(chat); continue; }
+      const seen = latestRun.get(routine);
+      if (!seen || (chat.updatedAt ?? "") > (seen.updatedAt ?? "")) latestRun.set(routine, chat);
+      continue;
+    }
+    if (labels["paseo-bots.steward"]) sections.system.push(chat);
+    else if (labels["paseo-bots.channel"]) (chat.title?.startsWith(FOLLOWUP_PREFIX) ? sections.followups : sections.channels).push(chat);
+    else sections.chats.push(chat);
+  }
+  sections.routines = [...latestRun.values()];
+  return sections;
+}
+
+/** Long titles made of member names ("跟进 · 甲, 乙, 丙, 丁") keep the first two. */
+export function sidebarTitle(title: string): string {
+  if (!title.startsWith(FOLLOWUP_PREFIX)) return title;
+  const names = title.slice(FOLLOWUP_PREFIX.length).split(/[,，、]\s*/).filter(Boolean);
+  return names.length > 2 ? `${FOLLOWUP_PREFIX}${names.slice(0, 2).join("、")} 等 ${names.length} 人` : title;
+}
+
+/** What a chat is, for its icon: a needs/failed chat keeps its kind; the row's status shows urgency. */
+export function chatKind(chat: SectionChat, routineIds: ReadonlySet<string>): Exclude<ChatSection, "needs"> {
+  const labels = chat.labels ?? {};
+  const routine = labels["paseo-bots.routine"];
+  if (routine) return routineIds.has(routine) ? "routines" : "system";
+  if (labels["paseo-bots.steward"]) return "system";
+  if (labels["paseo-bots.channel"]) return chat.title?.startsWith(FOLLOWUP_PREFIX) ? "followups" : "channels";
+  return "chats";
+}
+
+/** "刚刚", "5 分钟", "3 小时", "2 天". */
+export function relativeTime(at: string | undefined, now = Date.now()): string {
+  const ms = at ? now - Date.parse(at) : NaN;
+  if (!Number.isFinite(ms) || ms < 60_000) return "刚刚";
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时`;
+  return `${Math.floor(hours / 24)} 天`;
+}
+
+/** The chats a bot shows under it: what needs the person first, then the rest by recent activity; system chats stay in its home. */
+export function sidebarChats<T extends SectionChat & { activityAt?: string }>(chats: readonly T[], routineIds: ReadonlySet<string>): T[] {
+  const sections = sectionChats(chats, routineIds);
+  const recent = (a: T, b: T) => (b.activityAt ?? b.updatedAt ?? "").localeCompare(a.activityAt ?? a.updatedAt ?? "");
+  return [...sections.needs, ...[...sections.followups, ...sections.chats, ...sections.channels, ...sections.routines].sort(recent)];
+}
+
+/** Rows shown before "更多". */
+export const SIDEBAR_RECENT_LIMIT = 5;

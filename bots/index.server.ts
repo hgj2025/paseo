@@ -31,7 +31,10 @@ import { listWorkers, WorkerReports } from "./server/workers";
 import { ChannelService, ChannelStore } from "./server/channels";
 import { setDraftService } from "./server/tools/drafts";
 import { setTelemetry } from "./server/tools/stats";
+import { setSessionReports } from "./server/tools/projects";
 import { TurnTelemetry } from "./server/telemetry";
+import { restoreBotModes } from "./server/mode-guard";
+import { summarize } from "./shared/telemetry";
 import {
   commandAllowRpc,
   commandListRpc,
@@ -84,6 +87,8 @@ import {
   draftDiscardRpc,
   draftListRpc,
   draftSendRpc,
+  statsTodayRpc,
+  handoffSessionRpc,
   systemPromptRpc,
   workersListRpc,
   uploadRpc,
@@ -139,12 +144,14 @@ export default function contribute(server: PluginServerContext) {
     stewardships,
     (bot, input) => startChat(host, relay, bot, input),
     undefined,
-    (channelId) => channels.latestChat(channelId),
+    (channelId, text, key) => channels.notifyOwner(channelId, text, key),
     (title, body) => { void (server as unknown as { notifications?: { send(input: { title: string; body: string }): Promise<unknown> } }).notifications?.send({ title, body }).catch(() => {}); },
+    (agentId) => reports.watchedBy(agentId),
   );
   const flushSteward = () => { void steward.flushAll().catch((error: unknown) => console.error("paseo-bots: couldn't deliver stewardship updates", error)); };
   const detachSteward = host.onAttach(flushSteward);
   const reports = new WorkerReports(host);
+  setSessionReports(reports);
   let lastReportRetry = 0;
   const retryReports = (force = false) => {
     if (!force && Date.now() - lastReportRetry < 5_000) return;
@@ -156,7 +163,24 @@ export default function contribute(server: PluginServerContext) {
     syncChannels();
     void channels.retry().catch((error: unknown) => console.error("paseo-bots: couldn't retry channel messages", error));
   });
+  let restoring = false;
+  const restoreModes = () => {
+    const paseo = host.paseo;
+    if (!paseo || restoring) return;
+    restoring = true;
+    void restoreBotModes(host, paseo)
+      .then((restored) => {
+        if (!restored.length) return;
+        console.log(`paseo-bots: put ${restored.length} bot chat(s) back on their asking mode: ${restored.join(", ")}`);
+        flushSteward();
+        void channels.retry().catch(() => {});
+      })
+      .catch((error: unknown) => console.error("paseo-bots: couldn't check bot chat modes", error))
+      .finally(() => { restoring = false; });
+  };
+  const detachModes = host.onAttach(restoreModes);
   const stewardTimer = setInterval(() => {
+    restoreModes();
     flushSteward();
     retryReports(true);
     syncChannels();
@@ -283,6 +307,35 @@ export default function contribute(server: PluginServerContext) {
     syncChannels();
     return { ok };
   });
+  server.handle(handoffSessionRpc, async ({ agentId, bot: name, goal }, context) => {
+    attach(context);
+    const bots = (await host.bots()).filter((entry) => !entry.archived);
+    const wanted = name.trim().toLowerCase();
+    const bot = wanted
+      ? bots.find((entry) => entry.name.toLowerCase() === wanted) ?? bots.find((entry) => entry.name.toLowerCase().includes(wanted))
+      : bots.find((entry) => !stewardBlocker(entry));
+    if (!bot) throw new Error(wanted ? `No bot named "${name}". Bots: ${bots.map((entry) => entry.name).join(", ")}` : "No bot can follow sessions yet.");
+    const blocker = stewardBlocker(bot);
+    if (blocker) throw new Error(blocker);
+    if (await host.botIdOf(agentId)) throw new Error("This is a bot chat; hand over one of your own sessions.");
+    const existing = (await stewardships.list()).find((entry) => entry.botId === bot.id && entry.scope.kind === "agents" && entry.scope.agentIds.length === 1 && entry.scope.agentIds[0] === agentId);
+    const stewardship = await stewardships.save({
+      ...(existing ? { id: existing.id } : {}),
+      botId: bot.id,
+      scope: { kind: "agents", agentIds: [agentId] },
+      instructions: goal.trim() || "跟进这个会话，推进到完成；需要我决定的告诉我。",
+      events: { finished: true, failed: true, permission: true },
+      enabled: true,
+      channelId: null,
+    });
+    flushSteward();
+    return { botId: bot.id, botName: bot.name, stewardshipId: stewardship.id };
+  });
+  server.handle(statsTodayRpc, async () => {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    return summarize(await telemetry.read(start.getTime()), start.getTime());
+  });
   server.handle(draftListRpc, async () => ({
     drafts: (await channels.drafts()).filter((draft) => draft.state === "pending" || draft.state === "failed" || draft.createdAt > Date.now() - 3 * 86_400_000).slice(0, 100),
   }));
@@ -344,10 +397,12 @@ export default function contribute(server: PluginServerContext) {
     clearInterval(stewardTimer);
     detachSteward();
     detachReports();
+    detachModes();
     await reports.stop();
     detachChannels();
     setDraftService(null);
     setTelemetry(null);
+    setSessionReports(null);
     await channels.stop();
     await steward.stop();
     oauthProxy.stop();

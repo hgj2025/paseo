@@ -27,10 +27,12 @@ export const startWorkerTool = defineTool({
     branch: z.string().max(200).optional().describe("New branch name. Leave out to have one made from the task."),
     base: z.string().max(200).optional().describe("Branch to start from. Defaults to the repository's base branch."),
     provider: z.string().max(100).optional().describe("Agent provider for the worker, such as claude or codex. Defaults to yours."),
+    mode: z.enum(["branch", "in_place"]).optional().describe("branch (default): a fresh worktree on a new branch, for code changes. in_place: the project's own folder, to investigate and report without changing anything."),
   }),
   available: local,
   async run(args, { bot, agentId, host }) {
     const started = await startWorker(host.requirePaseo(), bot, agentId, args);
+    if (args.mode === "in_place") return `Started worker ${started.workerId} in ${started.repo}. Its findings will come to this chat when it finishes a turn.`;
     return `Started worker ${started.workerId} on branch ${started.branch} of ${started.repo}. Its result will come to this chat when it finishes a turn; you don't need to wait for it. The user can open it in Paseo to follow along.`;
   },
 });

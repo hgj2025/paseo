@@ -132,3 +132,49 @@ export function aggregate(rows: readonly TurnStats[], query: StatsQuery): string
   }
   return lines.join("\n");
 }
+
+export interface DaySummary {
+  sessions: number;
+  turns: number;
+  failedTurns: number;
+  runningMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  toolCalls: number;
+  toolFailures: number;
+  slowest: { agentId: string; title: string; ms: number }[];
+  topFailures: { tool: string; error: string; count: number }[];
+}
+
+/** The numbers a bot's home shows for a period, people's sessions only. */
+export function summarize(rows: readonly TurnStats[], sinceMs: number): DaySummary {
+  const picked = rows.filter((row) => row.endedAt >= sinceMs && !row.isBot);
+  const perSession = new Map<string, { title: string; ms: number }>();
+  const failures = new Map<string, { tool: string; error: string; count: number }>();
+  const summary: DaySummary = { sessions: 0, turns: picked.length, failedTurns: 0, runningMs: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, toolCalls: 0, toolFailures: 0, slowest: [], topFailures: [] };
+  for (const row of picked) {
+    if (row.outcome === "failed") summary.failedTurns++;
+    summary.runningMs += row.durationMs ?? 0;
+    summary.inputTokens += row.inputTokens ?? 0;
+    summary.outputTokens += row.outputTokens ?? 0;
+    summary.costUsd += row.costUsd ?? 0;
+    summary.toolCalls += row.toolCalls;
+    summary.toolFailures += row.failures.length;
+    const session = perSession.get(row.agentId) ?? { title: row.title, ms: 0 };
+    session.title = row.title;
+    session.ms += row.durationMs ?? 0;
+    perSession.set(row.agentId, session);
+    for (const failure of row.failures) {
+      const key = `${failure.tool}\n${failure.error.slice(0, 80)}`;
+      const seen = failures.get(key) ?? { tool: failure.tool, error: failure.error.slice(0, 160), count: 0 };
+      seen.count++;
+      failures.set(key, seen);
+    }
+  }
+  summary.sessions = perSession.size;
+  summary.slowest = [...perSession.entries()].map(([agentId, value]) => ({ agentId, title: value.title, ms: value.ms })).sort((a, b) => b.ms - a.ms).slice(0, 3);
+  summary.topFailures = [...failures.values()].sort((a, b) => b.count - a.count).slice(0, 3);
+  summary.costUsd = Math.round(summary.costUsd * 100) / 100;
+  return summary;
+}

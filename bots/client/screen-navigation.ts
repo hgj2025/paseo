@@ -15,18 +15,18 @@ export const BOT_SCREENS: { id: BotScreen; title: string }[] = [
 ];
 
 /** Layout changes rebuild selection objects but must not invalidate the same in-flight draft. */
-export function chatSelectionKey(hostId: string, selection: { botId: string; chatId: string | null } | null, draftId?: string): string {
-  return JSON.stringify([hostId, selection?.botId ?? null, selection?.chatId ?? null, draftId ?? null]);
+export function chatSelectionKey(hostId: string, selection: { botId: string; chatId: string | null; home?: boolean } | null, draftId?: string): string {
+  return JSON.stringify([hostId, selection?.botId ?? null, selection?.chatId ?? null, draftId ?? null, selection?.home ? "home" : null]);
 }
 
 /** Persist chat selection at every width; a desktop settings panel can travel with it. */
-export function chatScreen(selection: { botId: string; chatId: string | null; prompt?: string; title?: string }, title: string, panel?: { open: boolean; section: string | null }): PluginOpenScreenInput {
+export function chatScreen(selection: { botId: string; chatId: string | null; prompt?: string; title?: string; home?: boolean }, title: string, panel?: { open: boolean; section: string | null }): PluginOpenScreenInput {
   return {
     screenId: "bot-chat",
     params: {
       botId: selection.botId,
       title,
-      ...(selection.chatId ? { chatId: selection.chatId } : { draftId: newUuid() }),
+      ...(selection.home ? { home: "1" } : selection.chatId ? { chatId: selection.chatId } : { draftId: newUuid() }),
       ...(selection.prompt ? { prompt: selection.prompt, chatTitle: selection.title ?? "" } : {}),
       ...(panel?.open ? { panel: "open", ...(panel.section ? { section: panel.section } : {}) } : {}),
     },

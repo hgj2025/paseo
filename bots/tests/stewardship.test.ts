@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { StewardEvents, StewardshipStore, stewardBlocker } from "../server/stewardship";
 import { BOT_LABEL } from "../shared/bot";
+import { CHANNEL_LABEL } from "../shared/channels";
 import { batchText, inScope, STEWARD_LABEL, STEWARD_RULES } from "../shared/stewardship";
 import { fakeHost, makeBot } from "./helpers";
 
@@ -76,8 +77,9 @@ describe("stewardship updates", () => {
     await Promise.all([f.events.onTurn(f.turn(), f.paseo), f.events.onTurn(f.turn(), f.paseo)]);
     await f.events.flushAll();
     expect(f.startChat).toHaveBeenCalledOnce();
-    const first = f.startChat.mock.calls[0]![1] as unknown as { prompt: string; labels: Record<string, string>; instructions: string };
+    const first = f.startChat.mock.calls[0]![1] as unknown as { prompt: string; labels: Record<string, string>; instructions: string; background?: boolean };
     expect(first.labels).toEqual({ [STEWARD_LABEL]: f.stewardship.id });
+    expect(first.background).toBe(true);
     expect(first.instructions).toBe(STEWARD_RULES);
     expect(first.prompt).toContain("1. 「Login fix」跑完一轮 · /work/app · session");
     expect(first.prompt).toContain("Tests pass.");
@@ -183,11 +185,96 @@ describe("stewardship updates", () => {
     await events.flushAll();
     await events.flushAll();
     expect(f.send).not.toHaveBeenCalled();
-    expect(notices).toHaveLength(1);
-    expect(notices[0]).toContain("bypassPermissions");
+    // Mode switches are put right automatically, so they don't notify the person.
+    expect(notices).toHaveLength(0);
     f.agents.duty.currentModeId = "default";
     await events.flushAll();
     expect(f.send).toHaveBeenCalledOnce();
+    await events.stop();
+  });
+
+  it("reports a session handed to the bot by name once, under that handoff, not again under the wider stewardship", async () => {
+    const f = await fixture("handoff");
+    const named = await f.store.save({ botId: "steward", scope: { kind: "agents", agentIds: ["session"] }, instructions: "推到 PR", events: { finished: true, failed: true, permission: true }, enabled: true, channelId: null });
+    await f.events.onTurn(f.turn(), f.paseo);
+    await f.events.flushAll();
+    expect(f.startChat).toHaveBeenCalledOnce();
+    expect((f.startChat.mock.calls[0]![1] as unknown as { labels: Record<string, string> }).labels).toEqual({ [STEWARD_LABEL]: named.id });
+    expect((f.startChat.mock.calls[0]![1] as unknown as { prompt: string }).prompt).toContain("（推到 PR）");
+    await f.events.stop();
+  });
+
+  it("leaves a session the bot is waiting on through continue_session to that report", async () => {
+    const f = await fixture("watched");
+    const events = new StewardEvents(f.host, f.store, f.startChat as never, join(f.directory, "steward-watched"), async () => {}, () => {}, async (id) => (id === "session" ? "steward" : null));
+    await events.onTurn(f.turn(), f.paseo);
+    await events.flushAll();
+    expect(f.startChat).not.toHaveBeenCalled();
+    await events.stop();
+  });
+
+  it("keeps linked stewardship updates in a dedicated duty chat and only forwards non-[no-reply] alerts to the channel", async () => {
+    const f = await fixture("channel-alerts");
+    // Legacy state where chatId pointed at a channel/followup chat must rotate to a dedicated duty chat.
+    f.agents.legacy = { labels: { [BOT_LABEL]: "steward", [CHANNEL_LABEL]: "ch-1" }, status: "idle" };
+    await f.store.save({ ...f.stewardship, channelId: "ch-1" });
+    await f.store.recordChat(f.stewardship.id, "legacy", 3);
+
+    const forwarded: Array<{ channelId: string; text: string; key: string }> = [];
+    const dutyReply = { text: "[no-reply]", turnId: "d1" };
+    const timeline = vi.fn(async (id: string) => ({
+      entries: id === "session"
+        ? [{ seqEnd: 1, turnId: "t1", item: { type: "assistant_message", text: "All tests pass." } }]
+        : [{ seqEnd: 1, turnId: dutyReply.turnId, item: { type: "assistant_message", text: dutyReply.text } }],
+    }));
+    const paseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: () => f.refresh(id),
+          send: (text: string, options: unknown) => f.send(id, text, options),
+          timeline: { refetch: () => timeline(id) },
+        }),
+      },
+    } as never;
+    f.host.attach(paseo);
+
+    const events = new StewardEvents(
+      f.host,
+      f.store,
+      f.startChat as never,
+      join(f.directory, "steward-channel"),
+      async (channelId, text, key) => { forwarded.push({ channelId, text, key }); },
+    );
+
+    await events.onTurn(f.turn(), paseo);
+    await events.flushAll();
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.startChat).toHaveBeenCalledOnce();
+    const dutyId = (await f.store.get(f.stewardship.id))!.chatId!;
+    expect(dutyId).not.toBe("legacy");
+    expect(f.agents[dutyId]?.labels).toEqual({ [BOT_LABEL]: "steward", [STEWARD_LABEL]: f.stewardship.id });
+
+    // A [no-reply] turn stays completely silent on the linked channel.
+    f.agents[dutyId]!.status = "idle";
+    await events.onTurn({ agent: { id: dutyId, cwd: "/bots" }, turnId: "d1", outcome: { kind: "completed" } }, paseo);
+    expect(forwarded).toEqual([]);
+
+    // A real alert is forwarded to the linked channel.
+    dutyReply.text = "Login fix 卡在迁移确认，建议回滚。";
+    dutyReply.turnId = "d2";
+    await events.onTurn({ agent: { id: dutyId, cwd: "/bots" }, turnId: "d2", outcome: { kind: "completed" } }, paseo);
+    expect(forwarded).toEqual([
+      { channelId: "ch-1", text: "Login fix 卡在迁移确认，建议回滚。", key: `${dutyId}:d2` },
+    ]);
+
+    // Permission requests on the duty chat itself also reach the linked channel.
+    await events.onPermission({ agent: { id: dutyId, cwd: "/bots" }, request: { id: "perm-1", title: "Run git push" } });
+    expect(forwarded).toHaveLength(2);
+    expect(forwarded[1]).toEqual({
+      channelId: "ch-1",
+      text: "Waiting for your approval in Paseo: Run git push.",
+      key: `permission:${dutyId}:perm-1`,
+    });
     await events.stop();
   });
 });

@@ -98,3 +98,21 @@ describe("turn data", () => {
     expect(next!.costUsd).toBe(0.75);
   });
 });
+
+describe("home summary", () => {
+  it("totals people's sessions for the day, with the slowest sessions and most common failures", async () => {
+    const { summarize } = await import("../shared/telemetry");
+    const base = { turnId: "t", cwd: "/w", provider: "claude", isBot: false, outcome: "completed" as const, startedAt: 0, cachedInputTokens: null, contextUsedTokens: null, contextMaxTokens: null, error: null, tools: {} };
+    const rows = [
+      { ...base, agentId: "a", title: "A", endedAt: 10, durationMs: 60_000, inputTokens: 1000, outputTokens: 100, costUsd: 0.5, toolCalls: 4, failures: [{ tool: "Bash", error: "timeout" }] },
+      { ...base, agentId: "b", title: "B", endedAt: 20, durationMs: 600_000, inputTokens: 5000, outputTokens: 500, costUsd: null, toolCalls: 9, failures: [{ tool: "Bash", error: "timeout" }], outcome: "failed" as const },
+      { ...base, agentId: "c", title: "Bot", endedAt: 20, durationMs: 1, inputTokens: 1, outputTokens: 1, costUsd: 9, toolCalls: 0, failures: [], isBot: true },
+      { ...base, agentId: "d", title: "Old", endedAt: 1, durationMs: 1, inputTokens: 1, outputTokens: 1, costUsd: null, toolCalls: 0, failures: [] },
+    ];
+    expect(summarize(rows, 5)).toEqual({
+      sessions: 2, turns: 2, failedTurns: 1, runningMs: 660_000, inputTokens: 6000, outputTokens: 600, costUsd: 0.5, toolCalls: 13, toolFailures: 2,
+      slowest: [{ agentId: "b", title: "B", ms: 600_000 }, { agentId: "a", title: "A", ms: 60_000 }],
+      topFailures: [{ tool: "Bash", error: "timeout", count: 2 }],
+    });
+  });
+});

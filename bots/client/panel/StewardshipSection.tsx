@@ -153,9 +153,9 @@ function StewardshipEditor({ colors, botId, stewardship, onCancel, onSubmit, onR
               placeholder="What should the bot do with these sessions?"
             />
             <SettingsSelect
-              label="Send updates to"
+              label="Report alerts to"
               value={channelId}
-              options={[{ label: "A stewardship chat in Bots", value: "" }, ...(channels.data?.channels ?? []).map((channel) => ({ label: `${channel.name} (latest conversation)`, value: channel.id }))]}
+              options={[{ label: "Only in Bots", value: "" }, ...(channels.data?.channels ?? []).map((channel) => ({ label: `${channel.name} (alerts only)`, value: channel.id }))]}
               onValueChange={setChannelId}
             />
             {toggle("On", enabled, setEnabled)}

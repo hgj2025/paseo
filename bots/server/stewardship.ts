@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { redactSecrets } from "../shared/activity";
 import type { Bot } from "../shared/bot";
+import { CHANNEL_LABEL, NO_REPLY } from "../shared/channels";
 import {
   batchText,
   inScope,
@@ -125,7 +126,7 @@ const ASKING_MODES = new Set(["default", "plan"]);
 export function chatModeBlocker(agent: { currentModeId?: string | null; title?: string | null }): string | null {
   const mode = agent.currentModeId;
   if (!mode || ASKING_MODES.has(mode)) return null;
-  return `"${agent.title?.trim() || "This chat"}" was switched to mode ${mode}, which doesn't ask before acting. Its updates are held until you switch it back to Always Ask (or Plan) in the chat's mode menu.`;
+  return `"${agent.title?.trim() || "This chat"}" was switched to mode ${mode}, which doesn't ask before acting. Its updates are held while it's put back on its bot's mode, within a minute.`;
 }
 
 // ---------------------------------------------------------------- events
@@ -158,7 +159,7 @@ interface HookAgent { id: string; cwd: string; title?: string | null; background
 interface TurnEvent { agent: HookAgent; turnId: string | null; outcome: { kind: "completed" } | { kind: "failed"; error: { message: string } } | { kind: "canceled"; reason: string } }
 interface PermissionEvent { agent: HookAgent; request: { id: string; kind?: string; name?: string; title?: string; description?: string; input?: unknown } }
 
-export type StartDutyChat = (bot: Bot, input: { prompt: string; title: string; labels: Record<string, string>; agentId: string; instructions: string }) => Promise<string>;
+export type StartDutyChat = (bot: Bot, input: { prompt: string; title: string; labels: Record<string, string>; agentId: string; instructions: string; background?: boolean }) => Promise<string>;
 
 function shorten(text: string): string {
   const clean = redactSecrets(text).trim();
@@ -184,9 +185,11 @@ export class StewardEvents {
     private readonly store: StewardshipStore,
     private readonly startChat: StartDutyChat,
     private readonly directory = join(pluginDataPath(), "steward"),
-    /** A channel's latest conversation chat, for stewardships linked to a channel. */
-    private readonly channelChat: (channelId: string) => Promise<string | null> = async () => null,
+    /** Forwards non-[no-reply] alerts from a duty chat to its linked channel. */
+    private readonly sendToChannel: (channelId: string, text: string, key: string) => Promise<unknown> = async () => {},
     private readonly notify: (title: string, body: string) => void = () => {},
+    /** The bot waiting for this session's next turn through continue_session, which reports it itself. */
+    private readonly watchedBy: (agentId: string) => Promise<string | null> = async () => null,
   ) {}
 
   private readonly warned = new Set<string>();
@@ -197,7 +200,6 @@ export class StewardEvents {
     if (this.warned.has(key)) return;
     this.warned.add(key);
     console.error(`paseo-bots: ${message}`);
-    this.notify("总管的消息已暂停投递", message);
   }
 
   private exclusive<T>(id: string, work: () => Promise<T>): Promise<T> {
@@ -221,7 +223,11 @@ export class StewardEvents {
     if (agent.background) return [];
     // A bot's own workers report to it directly; its stewardship would only repeat them.
     const worker = workerOrigin(agent.metadata);
-    const all = (await this.store.list()).filter((entry) => entry.enabled && entry.events[kind] && inScope(entry.scope, agent) && worker?.botId !== entry.botId);
+    const matched = (await this.store.list()).filter((entry) => entry.enabled && entry.events[kind] && inScope(entry.scope, agent) && worker?.botId !== entry.botId);
+    // A session handed to a bot by name is reported once, under that handoff, not again under the bot's wider stewardship.
+    const named = new Set(matched.filter((entry) => entry.scope.kind === "agents").map((entry) => entry.botId));
+    const watcher = matched.length ? await this.watchedBy(agent.id).catch(() => null) : null;
+    const all = matched.filter((entry) => (entry.scope.kind === "agents" || !named.has(entry.botId)) && entry.botId !== watcher);
     if (!all.length) return [];
     // Bot chats, including duty chats, are never stewarded: bots would wake each other.
     if (await this.host.botIdOf(agent.id)) return [];
@@ -232,7 +238,25 @@ export class StewardEvents {
     if (this.stopped) return;
     const duty = (await this.store.list()).filter((entry) => entry.chatId === event.agent.id);
     if (duty.length) {
-      // A duty chat finished its turn: queued updates can go now.
+      // A duty chat finished its turn: forward any non-[no-reply] alert to its linked channel, then flush waiting updates.
+      const linked = event.outcome.kind === "canceled" ? [] : duty.filter((entry) => entry.channelId);
+      if (linked.length) {
+        const page = await paseo.agents.ref(event.agent.id).timeline.refetch({ direction: "tail", projection: "projected", limit: 1, wholeTurns: true }).catch(() => null);
+        const entries = event.turnId ? (page?.entries ?? []).filter((entry) => entry.turnId === event.turnId) : (page?.entries ?? []);
+        const reply = [...entries].reverse().find(({ item }) => item.type === "assistant_message" && item.text.trim());
+        let text = reply?.item.type === "assistant_message" ? reply.item.text.trim() : "";
+        if (event.outcome.kind === "failed") text = text || "Something went wrong on my side. Check the chat in Paseo.";
+        if (text && !text.startsWith(NO_REPLY)) {
+          const key = `${event.agent.id}:${event.turnId ?? Date.now()}`;
+          await Promise.all(
+            linked.map((entry) =>
+              this.sendToChannel(entry.channelId!, text, key).catch((error: unknown) =>
+                console.error("paseo-bots: couldn't forward a stewardship alert", error),
+              ),
+            ),
+          );
+        }
+      }
       await Promise.all(duty.map((entry) => this.flush(entry.id)));
       return;
     }
@@ -265,6 +289,19 @@ export class StewardEvents {
 
   async onPermission(event: PermissionEvent): Promise<void> {
     if (this.stopped) return;
+    const duty = (await this.store.list()).filter((entry) => entry.chatId === event.agent.id && entry.channelId);
+    if (duty.length) {
+      const what = event.request.title || event.request.name || "a tool";
+      const key = `permission:${event.agent.id}:${event.request.id}`;
+      await Promise.all(
+        duty.map((entry) =>
+          this.sendToChannel(entry.channelId!, `Waiting for your approval in Paseo: ${what}.`, key).catch((error: unknown) =>
+            console.error("paseo-bots: couldn't forward a stewardship permission request", error),
+          ),
+        ),
+      );
+      return;
+    }
     const targets = await this.matching(event.agent, "permission");
     if (!targets.length) return;
     const { request } = event;
@@ -380,13 +417,12 @@ export class StewardEvents {
 
   /** The duty chat to append to, "busy" if it can't take an update now, or null to start a new one. */
   private async dutyChat(paseo: PaseoApi, stewardship: Stewardship): Promise<string | "busy" | null> {
-    // Linked to a channel: updates go into the user's conversation there, whatever its length.
-    const linked = stewardship.channelId ? await this.channelChat(stewardship.channelId).catch(() => null) : null;
-    const target = linked ?? stewardship.chatId;
-    if (!target || (!linked && stewardship.chatBatches >= MAX_BATCHES_PER_CHAT)) return null;
+    const target = stewardship.chatId;
+    if (!target || stewardship.chatBatches >= MAX_BATCHES_PER_CHAT) return null;
     const snapshot = await paseo.agents.ref(target).refresh().catch(() => null);
     const agent = snapshot?.agent;
-    if (!agent || agent.archivedAt) return null;
+    // Never append session updates into a channel or group follow-up chat; start a dedicated duty chat instead.
+    if (!agent || agent.archivedAt || agent.labels?.[CHANNEL_LABEL]) return null;
     if (agent.status === "running" || agent.status === "initializing" || agent.pendingPermissions?.length) return "busy";
     const blocked = chatModeBlocker(agent);
     if (blocked) {
@@ -408,7 +444,7 @@ export class StewardEvents {
       // The chat id was picked and saved first, so a retry finds a chat that was created.
       const existing = await paseo.agents.ref(batch.chatId).refresh().catch(() => null);
       if (!existing) {
-        await this.startChat(bot, { prompt: batch.text, title: `${bot.name} · 会话更新`, labels: { [STEWARD_LABEL]: stewardship.id }, agentId: batch.chatId, instructions: STEWARD_RULES });
+        await this.startChat(bot, { prompt: batch.text, title: `${bot.name} · 工作台`, labels: { [STEWARD_LABEL]: stewardship.id }, agentId: batch.chatId, instructions: STEWARD_RULES, background: true });
       }
     } else {
       const chat = await this.dutyChat(paseo, { ...stewardship, channelId: null, chatId: batch.chatId, chatBatches: 0 });

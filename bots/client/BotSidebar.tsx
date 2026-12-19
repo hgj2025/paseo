@@ -6,7 +6,7 @@ import { Animated, Easing, Platform, Pressable, Text, View, type LayoutRectangle
 import type { Bot, BotGroup, BotListUi } from "../shared/bot";
 import { displayTitle } from "../shared/chat";
 import type { TeamTab } from "../shared/groups";
-import { aggregateBuckets, BUCKET_LABELS, chatBucket, orderChats, SIDEBAR_GROUP_LIMIT, type ChatBucket } from "../shared/sidebar";
+import { aggregateBuckets, BUCKET_LABELS, chatBucket, chatKind, orderChats, relativeTime, SIDEBAR_GROUP_LIMIT, SIDEBAR_RECENT_LIMIT, sidebarChats, sidebarTitle, type ChatBucket, type ChatSection } from "../shared/sidebar";
 import { Avatar } from "./Avatar";
 import { useBotChats, useBotHost, type LocalHost } from "./data";
 import { useOpenLibrary } from "./navigation";
@@ -31,6 +31,8 @@ export interface Selection {
   prompt?: string;
   /** Title for the chat that `prompt` starts; Paseo derives one from the prompt otherwise. */
   title?: string;
+  /** The bot's home (what needs the person, in progress, today) instead of a chat. */
+  home?: boolean;
 }
 
 export type MenuSource = "kebab" | "context";
@@ -330,23 +332,29 @@ function BotGroup(props: GroupProps) {
   const [expanded, setExpanded] = useState(false);
   const isOpen = !listUi.collapsed.includes(bot.id);
   const botSelected = selection?.botId === bot.id;
-  const draftSelected = botSelected && selection?.chatId === null;
+  const draftSelected = botSelected && selection?.chatId === null && !selection?.home;
 
   const unpinned = (chats.data ?? []).filter((chat) => !pinnedIds.has(chat.id));
-  const ordered = orderChats(unpinned, listUi.chatSort, listUi.chatOrder[bot.id]);
-  const siblings = ordered.map((chat) => chat.id);
-  const visible = expanded ? ordered : ordered.slice(0, SIDEBAR_GROUP_LIMIT);
+  const routineIds = new Set(bot.routines.map((routine) => routine.id));
+  // Like Orca's sidebar: what needs you first, then recent work; system chats live in the bot's home.
+  const listed = sidebarChats(orderChats(unpinned, listUi.chatSort, listUi.chatOrder[bot.id]), routineIds);
+  const siblings = listed.map((chat) => chat.id);
+  const visible = expanded ? listed : listed.slice(0, SIDEBAR_RECENT_LIMIT);
   const loading = !!host.api && chats.isLoading;
-  // Collapsed rows carry their chats' most urgent status; open ones leave it to the rows.
   const aggregate = isOpen ? null : aggregateBuckets(unpinned.map(chatBucket));
+  const needs = unpinned.filter((chat) => { const bucket = chatBucket(chat); return bucket === "needs_input" || bucket === "failed"; }).length;
+  const working = unpinned.filter((chat) => chatBucket(chat) === "running").length;
+  const latest = listed[0] ?? null;
+  const summary = { needs, working, preview: latest ? `${sidebarTitle(displayTitle(latest.title))} · ${relativeTime(latest.activityAt ?? latest.updatedAt)}` : host.api && !loading ? "还没有对话" : null };
 
   let children: ReactNode = null;
   if (isOpen) {
     if (loading) children = <SkeletonRows colors={colors} />;
-    else if (ordered.length > 0 || draftSelected) {
+    else if (listed.length > 0 || draftSelected) {
       children = (
-        <>
-          {draftSelected && ordered.length > 0 ? <NewChatGhostRow colors={colors} tokens={tokens} selected onPress={() => onSelect({ botId: bot.id, chatId: null })} /> : null}
+        <View style={{ marginLeft: 15, paddingLeft: 7, borderLeftWidth: 1, borderLeftColor: colors.border }}>
+          <HomeRow colors={colors} tokens={tokens} selected={botSelected && selection?.home === true} needs={needs} onPress={() => onSelect({ botId: bot.id, chatId: null, home: true })} />
+          {draftSelected ? <NewChatGhostRow colors={colors} tokens={tokens} selected onPress={() => onSelect({ botId: bot.id, chatId: null })} /> : null}
           {visible.map((chat) => (
             <ChatRow
               key={chat.id}
@@ -354,30 +362,30 @@ function BotGroup(props: GroupProps) {
               tokens={tokens}
               chat={chat}
               bot={bot}
+              kind={chatKind(chat, routineIds)}
               touch={touch}
               selected={botSelected && selection?.chatId === chat.id}
               onPress={() => onSelect({ botId: bot.id, chatId: chat.id })}
               onMenu={(anchor, source) => onChatMenu(bot, chat, anchor, source, { siblings, pinned: false })}
             />
           ))}
-          {ordered.length > SIDEBAR_GROUP_LIMIT ? <ShowMoreRow colors={colors} expanded={expanded} onPress={() => setExpanded(!expanded)} /> : null}
-          {ordered.length === 0 ? <NewChatGhostRow colors={colors} tokens={tokens} selected onPress={() => onSelect({ botId: bot.id, chatId: null })} /> : null}
-        </>
+          {listed.length > SIDEBAR_RECENT_LIMIT ? <ShowMoreRow colors={colors} expanded={expanded} onPress={() => setExpanded(!expanded)} /> : null}
+        </View>
       );
-    } else if (host.api) {
-      children = <NewChatGhostRow colors={colors} tokens={tokens} selected={false} onPress={() => onSelect({ botId: bot.id, chatId: null })} />;
     }
   }
 
   return (
-    <View testID={`bot-group-${bot.id}`} role="group" accessibilityLabel={bot.name} style={{ paddingBottom: children ? 12 : 0 }}>
-      <BotRow {...props} isOpen={isOpen} aggregate={aggregate} hostLabel={host.online ? null : host.label} />
+    <View testID={`bot-group-${bot.id}`} role="group" accessibilityLabel={bot.name} style={{ paddingBottom: 8 }}>
+      <BotRow {...props} isOpen={isOpen} aggregate={aggregate} hostLabel={host.online ? null : host.label} summary={summary} showPreview={!isOpen || listed.length === 0} />
       {children}
     </View>
   );
 }
 
-function BotRow({ colors, tokens, bot, lead, touch, isOpen, aggregate, hostLabel, onToggle, onSelect, onBotMenu }: GroupProps & { isOpen: boolean; aggregate: ChatBucket | null; hostLabel: string | null }) {
+interface BotSummary { needs: number; working: number; preview: string | null }
+
+function BotRow({ colors, tokens, bot, lead, touch, isOpen, aggregate, hostLabel, summary, showPreview, onToggle, onSelect, onBotMenu }: GroupProps & { isOpen: boolean; aggregate: ChatBucket | null; hostLabel: string | null; summary?: BotSummary; showPreview?: boolean }) {
   const [hovered, setHovered] = useState(false);
   const kebabRef = useRef<View>(null);
   const plus = useHover();
@@ -425,11 +433,25 @@ function BotRow({ colors, tokens, bot, lead, touch, isOpen, aggregate, hostLabel
             </View>
           )}
         </View>
-        <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: ui(14), color: colors.foregroundMuted, opacity: bot.archived ? 0.6 : 1 }}>
-          {bot.name}
-          {hostLabel ? ` · ${hostLabel} offline` : ""}
-        </Text>
-        {lead ? <Icon name="Crown" size={12} color={colors.foregroundMuted} /> : null}
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: ui(14), fontWeight: "600", color: colors.foreground, opacity: bot.archived ? 0.6 : 1 }}>
+              {bot.name}
+              {hostLabel ? ` · ${hostLabel} offline` : ""}
+            </Text>
+            {lead ? <Icon name="Crown" size={12} color={colors.foregroundMuted} /> : null}
+            {summary && !actionsVisible ? (
+              <Text numberOfLines={1} style={{ marginLeft: "auto", flexShrink: 0, fontSize: ui(12) }}>
+                {summary.needs ? <Text style={{ color: colors.statusDanger }}>{`${summary.needs} 需要你`}</Text> : null}
+                {summary.needs && summary.working ? <Text style={{ color: colors.foregroundMuted }}> · </Text> : null}
+                {summary.working ? <Text style={{ color: colors.foregroundMuted }}>{`${summary.working} 进行中`}</Text> : null}
+              </Text>
+            ) : null}
+          </View>
+          {showPreview && summary?.preview ? (
+            <Text numberOfLines={1} style={{ fontSize: ui(12), lineHeight: 16, marginTop: 2, color: colors.foregroundMuted }}>{summary.preview}</Text>
+          ) : null}
+        </View>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0, marginRight: -6 }}>
         <View style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center", flexShrink: 0, opacity: actionsVisible ? 1 : 0 }} pointerEvents={actionsVisible ? "auto" : "none"}>
@@ -477,16 +499,19 @@ interface ChatRowProps {
   touch: boolean;
   /** Pinned rows sit outside their bot, so they lead with its avatar and name it underneath. */
   hoisted?: boolean;
+  /** What the chat is, shown as its icon while nothing needs attention. */
+  kind?: Exclude<ChatSection, "needs">;
   onPress(): void;
   onMenu(anchor: LayoutRectangle, source: MenuSource): void;
 }
 
 /** Paseo's workspace row (sidebar-workspace-list.tsx workspaceRow + sidebar-workspace-row-content.tsx). */
-const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, selected, touch, hoisted, onPress, onMenu }: ChatRowProps) {
+const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, kind, selected, touch, hoisted, onPress, onMenu }: ChatRowProps) {
   const [hovered, setHovered] = useState(false);
   const kebabRef = useRef<View>(null);
   const bucket = chatBucket(chat);
-  const title = displayTitle(chat.title);
+  const title = sidebarTitle(displayTitle(chat.title));
+  const when = hoisted ? null : relativeTime((chat as { activityAt?: string }).activityAt ?? chat.updatedAt);
   const showKebab = hovered || touch;
   const background = selected ? tokens.surfaceSidebarSelected : hovered ? colors.surface1 : "transparent";
   // As in BotRow: the press target sits behind the content and the ⋮ is its sibling, so a
@@ -528,13 +553,24 @@ const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, selected, tou
             </View>
           </View>
         ) : (
-          <ChatStatusSlot colors={colors} tokens={tokens} bucket={bucket} />
+          bucket === "done" && kind ? (
+            <View style={{ width: 16, height: 20, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
+              <Icon name={KIND_ICONS[kind]} size={14} color={colors.foregroundMuted} />
+            </View>
+          ) : (
+            <ChatStatusSlot colors={colors} tokens={tokens} bucket={bucket} />
+          )
         )}
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
             <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: ui(14), fontWeight: "400", lineHeight: 20, color: colors.foreground, opacity: hovered ? 1 : 0.76 }}>
               {title}
             </Text>
+            {when && !showKebab ? (
+              <Text numberOfLines={1} style={{ flexShrink: 0, fontSize: ui(12), lineHeight: 20, color: bucket === "needs_input" || bucket === "failed" ? colors.statusDanger : colors.foregroundMuted }}>
+                {bucket === "needs_input" ? "需要你" : bucket === "failed" ? "出错" : when}
+              </Text>
+            ) : null}
             {/* On touch the kebab stays, so its space is reserved; on desktop it overlays the title's tail. */}
             {touch ? <View style={{ width: 18, height: 20 }} /> : null}
           </View>
@@ -559,6 +595,36 @@ const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, selected, tou
 });
 
 /** Paseo's NewWorkspaceGhostRow: the one row indented 16 so it reads as belonging to its bot. */
+const KIND_ICONS: Record<Exclude<ChatSection, "needs">, string> = {
+  followups: "Users",
+  chats: "MessageSquare",
+  channels: "MessagesSquare",
+  routines: "Clock",
+  system: "Settings2",
+};
+
+/** The bot's home entry, first under the bot, with how many things need the person. */
+function HomeRow({ colors, tokens, selected, needs, onPress }: { colors: Colors; tokens: NativeTokens; selected: boolean; needs: number; onPress(): void }) {
+  const { hovered, hoverProps } = useHover();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={needs ? `主页，${needs} 件需要你` : "主页"}
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      {...hoverProps}
+      style={({ pressed }) => ({
+        flexDirection: "row", alignItems: "center", gap: 8, minHeight: 36, marginBottom: 2, paddingVertical: 8, paddingLeft: 8, paddingRight: 12, borderRadius: 8,
+        backgroundColor: selected ? tokens.surfaceSidebarSelected : pressed ? colors.surface2 : hovered ? colors.surface1 : "transparent",
+      })}
+    >
+      <Icon name="House" size={14} color={colors.foregroundMuted} />
+      <Text style={{ flex: 1, fontSize: ui(14), color: colors.foreground, opacity: hovered || selected ? 1 : 0.76 }}>主页</Text>
+      {needs ? <Text style={{ fontSize: ui(12), color: colors.statusDanger }}>{`${needs} 件需要你`}</Text> : null}
+    </Pressable>
+  );
+}
+
 function NewChatGhostRow({ colors, tokens, selected, onPress }: { colors: Colors; tokens: NativeTokens; selected: boolean; onPress(): void }) {
   const { hovered, hoverProps } = useHover();
   return (

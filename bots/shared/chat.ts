@@ -127,6 +127,8 @@ export interface StartChatInput {
   images?: { data: string; mimeType: string }[];
   attachments?: WireAttachment[];
   clientMessageId?: string;
+  /** Keeps system chats (stewardship, routines) out of Paseo's default coding-session lists and notifications. */
+  background?: boolean;
 }
 
 /**
@@ -137,7 +139,7 @@ export async function startBotChat(api: ChatApi, input: StartChatInput): Promise
   const { bot } = input;
   const model = bot.model ?? (await resolveDefaultModel(api, bot.provider));
   const workspace = await ensureBotWorkspace(api, bot, input.placement);
-  const agent = await workspace.agents.create({
+  const createOptions = {
     ...(input.agentId ? { agentId: input.agentId } : {}),
     config: buildAgentConfig(bot, input.library, model, input.systemPrompt, input.plugin),
     labels: { [BOT_LABEL]: bot.id, ...input.labels },
@@ -146,7 +148,9 @@ export async function startBotChat(api: ChatApi, input: StartChatInput): Promise
     ...(input.images?.length ? { images: input.images } : {}),
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
-  });
+    ...(input.background ? { background: true } : {}),
+  };
+  const agent = await workspace.agents.create(createOptions);
   return agent.id;
 }
 

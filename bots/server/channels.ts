@@ -110,7 +110,7 @@ const MessageSchema = z.object({
   newChat: z.boolean(),
   delivered: z.boolean(),
   /** "incoming": someone else wrote to the owner; it goes to the owner's conversation and is never answered in place. */
-  kind: z.enum(["command", "incoming"]).optional(),
+  kind: z.enum(["command", "incoming", "followup"]).optional(),
   sender: z.string().optional(),
   senderName: z.string().optional(),
   chatName: z.string().optional(),
@@ -118,11 +118,21 @@ const MessageSchema = z.object({
   origin: z.string().optional(),
   /** The rule that matched it in code, if any. */
   route: z.string().optional(),
+  /** Set aside as too old to deliver. */
+  skipped: z.boolean().optional(),
 });
 type Message = z.infer<typeof MessageSchema>;
 
+/** Messages from others older than this when they'd be delivered are set aside. */
+const STALE_INCOMING_MS = 2 * 3_600_000;
+/** Messages from others handed over in one update. */
+const INCOMING_BATCH = 20;
+
 /** Incoming messages wait under this thread until they go to the owner's latest conversation. */
 const OWNER = "~owner";
+/** Follow-ups from a group live in their own thread, reported to the owner and never answered in the group. */
+const FOLLOWUP = "fu:";
+const quiet = (thread: string) => thread === OWNER || thread.startsWith(FOLLOWUP);
 
 const ThreadsSchema = z.record(z.string(), z.object({ chatId: z.string(), lastMessageId: z.string(), updatedAt: z.number() }));
 type Threads = z.infer<typeof ThreadsSchema>;
@@ -165,7 +175,7 @@ interface HookAgent { id: string; title?: string | null }
 interface TurnEvent { agent: HookAgent; turnId: string | null; outcome: { kind: string } }
 interface PermissionEvent { agent: HookAgent; request: { id: string; title?: string; name?: string; description?: string } }
 
-export type StartChannelChat = (bot: Bot, input: { prompt: string; title: string; labels: Record<string, string>; agentId: string; instructions: string }) => Promise<string>;
+export type StartChannelChat = (bot: Bot, input: { prompt: string; title: string; labels: Record<string, string>; agentId: string; instructions: string; background?: boolean }) => Promise<string>;
 export type RunReply = (argv: string[], env: Record<string, string>) => Promise<void>;
 
 const defaultRunReply: RunReply = async ([command, ...args], env) => {
@@ -332,11 +342,12 @@ export class ChannelService {
       if ((await readRegularText(path, 256 * 1024)) !== null) return;
       fresh = true;
       const saved: Message = {
-        key, channelId, id: message.id, thread: incoming ? OWNER : message.thread, text: message.text.slice(0, 20_000), at: Date.now(),
+        key, channelId, id: message.id, thread: incoming ? OWNER : message.kind === "followup" ? `${FOLLOWUP}${message.thread}` : message.thread, text: message.text.slice(0, 20_000), at: Date.now(),
         chatId: null, newChat: false,
         // Rules handled in code never reach the bot.
         delivered: route !== null && route.action !== "bot",
         ...(incoming ? { kind: "incoming" as const, sender: message.sender, senderName: message.senderName, chatName: message.chatName, origin: message.thread } : {}),
+        ...(message.kind === "followup" ? { kind: "followup" as const, chatName: message.chatName, origin: message.thread } : {}),
         ...(route ? { route: route.name } : {}),
       };
       await atomicWrite(path, JSON.stringify(saved));
@@ -350,7 +361,7 @@ export class ChannelService {
       return;
     }
     // Without a conversation of the owner's yet, incoming messages get their own inbox chat in Bots.
-    const target = incoming ? ((await this.ownerThread(channelId)) ?? OWNER) : message.thread;
+    const target = incoming ? ((await this.ownerThread(channelId)) ?? OWNER) : message.kind === "followup" ? `${FOLLOWUP}${message.thread}` : message.thread;
     await this.flushThread(channelId, target);
   }
 
@@ -375,8 +386,18 @@ export class ChannelService {
       if (message.thread === thread || (message.thread === OWNER && thread === owner)) waiting.push(message);
     }
     waiting.sort((a, b) => a.at - b.at);
-    const next = waiting[0];
+    // Messages from others that waited too long (the bot was held or away) are old news: set aside, not delivered.
+    const cutoff = Date.now() - STALE_INCOMING_MS;
+    const stale = waiting.filter((message) => message.kind === "incoming" && message.at < cutoff);
+    if (stale.length) {
+      await Promise.all(stale.map((message) => atomicWrite(join(inbox, `${message.key}.json`), JSON.stringify({ ...message, delivered: true, skipped: true }))));
+      console.error(`paseo-bots: set aside ${stale.length} message(s) from others that waited more than ${STALE_INCOMING_MS / 3_600_000}h`);
+    }
+    const fresh = waiting.filter((message) => !stale.includes(message));
+    const next = fresh[0];
     if (!next) return;
+    // Messages from others go over together, one update per idle turn, not one turn each.
+    const batch = next.kind === "incoming" ? fresh.filter((message) => message.kind === "incoming").slice(0, INCOMING_BATCH) : [next];
     const threads = await this.threads(channelId);
     const known = threads[thread];
     let message = next;
@@ -390,12 +411,13 @@ export class ChannelService {
     const existing = (await paseo.agents.ref(chatId).refresh().catch(() => null))?.agent;
     if (!existing && message.newChat) {
       await this.startChat(bot, {
-        prompt: this.textOf(message),
+        prompt: this.batchText(batch, message),
         instructions: await this.instructionsOf(channel),
         // The channel's name is the conversation's name; rename the channel to rename new ones.
-        title: message.kind === "incoming" ? channel.name : `${channel.name}: ${message.text.split("\n")[0]!.slice(0, 60)}`,
+        title: message.kind === "incoming" ? channel.name : message.kind === "followup" ? `跟进 · ${message.chatName ?? "群聊"}` : `${channel.name} · 指令`,
         labels: { [CHANNEL_LABEL]: channelId },
         agentId: chatId,
+        background: true,
       });
     } else if (!existing || existing.archivedAt) {
       // The chat went away after it was picked: pick again, which starts a new one.
@@ -414,16 +436,23 @@ export class ChannelService {
         if (!this.modeWarned.has(key)) {
           this.modeWarned.add(key);
           console.error(`paseo-bots: ${blocked}`);
-          this.notify("总管的消息已暂停投递", blocked);
         }
         return;
       }
-      await paseo.agents.ref(chatId).send(this.textOf(message), { messageId: `bots-channel-${message.key}`, activeTurnBehavior: "steer" });
+      const messageId = batch.length > 1 ? `bots-channel-${hash(batch.map((entry) => entry.key))}` : `bots-channel-${message.key}`;
+      await paseo.agents.ref(chatId).send(this.batchText(batch, message), { messageId, activeTurnBehavior: "steer" });
     }
     await atomicWrite(join(inbox, `${message.key}.json`), JSON.stringify({ ...message, delivered: true }));
+    await Promise.all(batch.filter((entry) => entry.key !== message.key).map((entry) => atomicWrite(join(inbox, `${entry.key}.json`), JSON.stringify({ ...entry, delivered: true }))));
     // Replies answer the owner's own last message, never someone else's.
     threads[thread] = { chatId, lastMessageId: message.kind === "incoming" ? (known?.lastMessageId ?? message.id) : message.id, updatedAt: Date.now() };
     await this.saveThreads(channelId, threads);
+  }
+
+  /** One update for a batch: each message under its own header. The first carries the chat choice. */
+  private batchText(batch: readonly Message[], first: Message): string {
+    if (batch.length <= 1) return this.textOf(first);
+    return [`【${batch.length} 条新消息】`, ...batch.map((entry) => this.textOf(entry))].join("\n\n");
   }
 
   private textOf(message: Message): string {
@@ -535,16 +564,37 @@ export class ChannelService {
 
   /** The owner's most recent conversation, where incoming messages are reported. */
   private async ownerThread(channelId: string): Promise<string | null> {
-    const entries = Object.entries(await this.threads(channelId)).filter(([thread]) => thread !== OWNER);
+    const entries = Object.entries(await this.threads(channelId)).filter(([thread]) => !quiet(thread));
     entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
     return entries[0]?.[0] ?? null;
   }
 
-  /** The chat of a channel's most recent conversation, for stewardship updates to land in. */
+  /** The chat of a channel's most recent owner conversation (never a group follow-up). */
   async latestChat(channelId: string): Promise<string | null> {
-    const threads = Object.values(await this.threads(channelId));
-    threads.sort((a, b) => b.updatedAt - a.updatedAt);
-    return threads[0]?.chatId ?? null;
+    const entries = Object.entries(await this.threads(channelId)).filter(([thread]) => !thread.startsWith(FOLLOWUP));
+    const owner = entries.filter(([thread]) => !quiet(thread));
+    const pool = owner.length ? owner : entries;
+    pool.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    return pool[0]?.[1].chatId ?? null;
+  }
+
+  /** Sends a proactive alert (such as a stewardship report) to the owner's channel conversation; ignores [no-reply]. */
+  async notifyOwner(channelId: string, text: string, key: string): Promise<boolean> {
+    if (this.stopped) return false;
+    const channel = await this.store.get(channelId);
+    if (!channel?.enabled) return false;
+    let body = text.trim();
+    if (!body || body.startsWith(NO_REPLY)) return false;
+    body = redactSecrets(body);
+    if (body.length > REPLY_CHARS) body = `${body.slice(0, REPLY_CHARS)}\n\n…(shortened, the full reply is in Paseo)`;
+    const owner = await this.ownerThread(channelId);
+    const entry = owner ? (await this.threads(channelId))[owner] : undefined;
+    if (!owner || !entry) {
+      this.notify(channel.name, body.replace(/\s+/g, " ").slice(0, 200));
+      return false;
+    }
+    await this.queueReply(channel.id, owner, entry.lastMessageId, body, hash(["alert", channel.id, key]));
+    return true;
   }
 
   private async conversationOf(agentId: string): Promise<{ channel: Channel; thread: string; lastMessageId: string } | null> {
@@ -569,7 +619,12 @@ export class ChannelService {
     let text = reply?.item.type === "assistant_message" ? reply.item.text.trim() : "";
     if (event.outcome.kind === "failed") text = text || "Something went wrong on my side. Check the chat in Paseo.";
     // The inbox chat has nowhere to send to: its answers stay in Bots.
-    if (thread !== OWNER && text && !text.startsWith(NO_REPLY)) {
+    if (thread.startsWith(FOLLOWUP) && text && !text.startsWith(NO_REPLY)) {
+      // A group follow-up's answer stays in Bots; the user hears about it as a notification.
+      const chat = await this.host.chatOf(event.agent.id).catch(() => null);
+      this.notify(chat?.title ?? "跟进", redactSecrets(text).replace(/\s+/g, " ").slice(0, 200));
+    }
+    if (!quiet(thread) && text && !text.startsWith(NO_REPLY)) {
       text = redactSecrets(text);
       if (text.length > REPLY_CHARS) text = `${text.slice(0, REPLY_CHARS)}\n\n…(shortened, the full reply is in Paseo)`;
       await this.queueReply(channel.id, thread, lastMessageId, text, hash([event.agent.id, event.turnId ?? Date.now()]));
@@ -581,7 +636,7 @@ export class ChannelService {
   async onPermission(event: PermissionEvent): Promise<void> {
     if (this.stopped) return;
     const conversation = await this.conversationOf(event.agent.id);
-    if (!conversation || conversation.thread === OWNER) return;
+    if (!conversation || quiet(conversation.thread)) return;
     const what = event.request.title || event.request.name || "a tool";
     await this.queueReply(conversation.channel.id, conversation.thread, conversation.lastMessageId, `Waiting for your approval in Paseo: ${what}.`, hash(["permission", event.agent.id, event.request.id]));
   }

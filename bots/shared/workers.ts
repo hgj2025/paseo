@@ -69,3 +69,15 @@ export function workerPrompt(input: { botName: string; task: string; repo: strin
     "Never push to main or any other branch, never force-push, and never merge. If you need a decision, ask it and stop.",
   ].join("\n");
 }
+
+/** The prompt for a worker that works in the project's own folder: look, run and report, without changing the person's checkout. */
+export function inPlacePrompt(input: { botName: string; task: string; repo: string }): string {
+  return [
+    input.task.trim(),
+    "",
+    "---",
+    `You're a worker for the bot "${input.botName}", working in ${input.repo}, the user's own checkout.`,
+    "Investigate, run read-only commands and checks, and answer. Don't edit, commit, switch branches or push here; if the work needs code changes, say what they are so a branch can be started for them.",
+    "End your reply with a short summary: what you found, the evidence (files and lines, command output), and what you'd do next.",
+  ].join("\n");
+}

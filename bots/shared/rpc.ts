@@ -480,3 +480,24 @@ export const draftDiscardRpc = defineRpc({
   input: z.object({ channelId: z.string().min(1).max(100), id: z.string().regex(/^[a-f0-9]{64}$/) }),
   output: z.object({ ok: z.boolean() }),
 });
+
+// ---------------------------------------------------------------- home
+
+/** Today's numbers for people's sessions on this host, for a bot's home. */
+export const statsTodayRpc = defineRpc({
+  name: "bots.stats.today",
+  input: z.object({}),
+  output: z.object({
+    sessions: z.number(), turns: z.number(), failedTurns: z.number(), runningMs: z.number(), inputTokens: z.number(), outputTokens: z.number(),
+    costUsd: z.number(), toolCalls: z.number(), toolFailures: z.number(),
+    slowest: z.array(z.object({ agentId: z.string(), title: z.string(), ms: z.number() })),
+    topFailures: z.array(z.object({ tool: z.string(), error: z.string(), count: z.number() })),
+  }),
+});
+
+/** Hands one session to a bot by name: a stewardship over just that session, with the goal as its instructions. */
+export const handoffSessionRpc = defineRpc({
+  name: "bots.sessions.handoff",
+  input: z.object({ agentId: z.string().min(1).max(200), bot: z.string().max(100), goal: z.string().max(4_000) }),
+  output: z.object({ botId: z.string(), botName: z.string(), stewardshipId: z.string() }),
+});

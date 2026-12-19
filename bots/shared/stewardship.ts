@@ -25,7 +25,7 @@ export const StewardshipSchema = z.object({
   instructions: z.string().max(4_000),
   events: StewardEventsSchema,
   enabled: z.boolean(),
-  /** Send updates to this channel's latest conversation, so they reach the user there. */
+  /** Forward non-[no-reply] alerts from the duty chat to this channel's owner conversation. */
   channelId: z.string().min(1).max(100).nullable().optional(),
   /** The current duty chat; a new one starts when it's gone or full. */
   chatId: z.string().nullable(),

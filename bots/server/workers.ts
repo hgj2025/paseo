@@ -16,6 +16,7 @@ import {
   workerBranch,
   workerOrigin,
   workerPrompt,
+  inPlacePrompt,
   type WorkerOrigin,
 } from "../shared/workers";
 import { pluginDataPath } from "./bot-home";
@@ -29,6 +30,8 @@ const REPLY_CHARS = 4_000;
 export interface StartWorkerInput {
   repo: string;
   task: string;
+  /** "branch" (default): a fresh worktree on a new branch, for changes. "in_place": the project's own folder, to look and report. */
+  mode?: "branch" | "in_place";
   branch?: string;
   base?: string;
   provider?: string;
@@ -59,6 +62,7 @@ async function repositoryRoot(path: string): Promise<string> {
 export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, input: StartWorkerInput): Promise<StartedWorker> {
   const task = input.task.trim();
   if (!task) throw new Error("Describe the task for the worker.");
+  if (input.mode === "in_place") return startInPlace(paseo, bot, chatId, { ...input, task });
   const repo = await repositoryRoot(input.repo);
   const suffix = createHash("sha256").update(JSON.stringify([chatId, repo, task])).digest("hex").slice(0, 6);
   const branch = input.branch?.trim() || workerBranch(bot.name, task, suffix);
@@ -84,6 +88,26 @@ export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, inp
     title,
   });
   return { workerId: agent.id, workspaceId: workspace.id, branch, repo };
+}
+
+/** A worker in the project's folder itself: no worktree, no branch; it reports back like any worker. */
+async function startInPlace(paseo: PaseoApi, bot: Bot, chatId: string, input: StartWorkerInput): Promise<StartedWorker> {
+  if (!isAbsolute(input.repo) || input.repo.split(/[\\/]/).includes("..")) throw new Error("repo must be an absolute path on this host.");
+  const provider = input.provider?.trim() || bot.provider;
+  const model = provider === bot.provider && bot.model ? bot.model : await resolveDefaultModel(paseo, provider);
+  const title = `${bot.name}: ${input.task.split("\n")[0]!.slice(0, 80)}`;
+  const idempotencyKey = `bots-look-${createHash("sha256").update(JSON.stringify([chatId, input.repo, input.task])).digest("hex")}`;
+  const workspace = await paseo.workspaces.open(input.repo);
+  const origin: WorkerOrigin = { botId: bot.id, chatId, branch: "（原目录）", repo: input.repo };
+  const agent = await workspace.agents.create({
+    idempotencyKey,
+    config: { provider: `${provider}/${model}` },
+    labels: { [WORKER_LABEL]: bot.id },
+    metadata: { [WORKER_METADATA]: origin },
+    prompt: inPlacePrompt({ botName: bot.name, task: input.task, repo: input.repo }),
+    title,
+  });
+  return { workerId: agent.id, workspaceId: workspace.id, branch: origin.branch, repo: input.repo };
 }
 
 export interface WorkerSummary {
@@ -196,9 +220,42 @@ export class WorkerReports {
     return text === null ? null : ReportSchema.parse(JSON.parse(text));
   }
 
+  /** A session the bot sent work to with continue_session: its next turn reports to that chat, once. */
+  private watchesPath(): string { return join(this.directory, "watches.json"); }
+
+  private async watches(): Promise<Record<string, WorkerOrigin & { at: number }>> {
+    const text = await readRegularText(this.watchesPath(), 256 * 1024).catch(() => null);
+    return text ? (JSON.parse(text) as Record<string, WorkerOrigin & { at: number }>) : {};
+  }
+
+  async watch(agentId: string, origin: WorkerOrigin): Promise<void> {
+    await this.ensure();
+    await this.exclusive("watches", async () => {
+      const all = await this.watches();
+      all[agentId] = { ...origin, at: Date.now() };
+      await atomicWrite(this.watchesPath(), JSON.stringify(all));
+    });
+  }
+
+  /** Whether a bot is waiting for this session's next turn (so a wider stewardship doesn't report it too). */
+  async watchedBy(agentId: string): Promise<string | null> {
+    return (await this.watches())[agentId]?.botId ?? null;
+  }
+
+  private async takeWatch(agentId: string): Promise<WorkerOrigin | null> {
+    return this.exclusive("watches", async () => {
+      const all = await this.watches();
+      const found = all[agentId];
+      if (!found) return null;
+      delete all[agentId];
+      await atomicWrite(this.watchesPath(), JSON.stringify(all));
+      return found;
+    });
+  }
+
   async finished(event: TurnEvent, paseo: PaseoApi): Promise<void> {
     if (this.stopped || event.outcome.kind === "canceled") return;
-    const origin = workerOrigin(event.agent.metadata);
+    const origin = workerOrigin(event.agent.metadata) ?? (await this.takeWatch(event.agent.id));
     if (!origin) return;
     const reply = redactSecrets(await lastReply(paseo, event.agent.id, event.turnId));
     const identity = event.turnId ?? `at:${Date.now()}`;
