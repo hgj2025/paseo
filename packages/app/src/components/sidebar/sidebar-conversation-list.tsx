@@ -98,12 +98,18 @@ export function useSidebarConversations(
             )
               return null;
             const title = agent?.title;
+            const agentCreatedAt = agent?.createdAt.getTime();
+            const createdAt =
+              typeof agentCreatedAt === "number" && Number.isFinite(agentCreatedAt)
+                ? agentCreatedAt
+                : entry.createdAt;
             return {
               id: entry.id,
               agentId: target?.kind === "agent" ? target.agentId : undefined,
               serverId: rootServerId,
               title: title || t("conversation.untitled", { number: index + 1 }),
               ended: Boolean(entry.endedAt),
+              createdAt,
             };
           })
           .filter((row) => row !== null),

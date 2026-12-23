@@ -511,6 +511,120 @@ describe("host-created sidebar conversations", () => {
       store.clearSession(serverId);
     }
   });
+
+  it("orders sidebar conversations by createdAt newest first across saved and standalone sessions", async () => {
+    const { useSidebarConversations } = await import("./sidebar/sidebar-conversation-list");
+    const { normalizeAgentSnapshot } = await import("@/utils/agent-snapshots");
+    const { useWorkspaceLayoutStore } = await import("@/stores/workspace-layout-store");
+    const serverId = "sort-order-server";
+    const workspaceId = "sort-order-workspace";
+    const workspaceKey = `${serverId}:${workspaceId}`;
+    const store = useSessionStore.getState();
+    store.initializeSession(serverId, null as unknown as DaemonClient);
+    const makeAgent = (id: string, title: string, createdAt: string) =>
+      normalizeAgentSnapshot(
+        {
+          id,
+          provider: "claude",
+          cwd: "/home/research/code/mock2.0",
+          workspaceId,
+          title,
+          status: "idle",
+          createdAt,
+          updatedAt: createdAt,
+          lastUserMessageAt: null,
+          model: null,
+          currentModeId: null,
+          availableModes: [],
+          persistence: null,
+          capabilities: {
+            supportsStreaming: true,
+            supportsSessionPersistence: true,
+            supportsDynamicModes: false,
+            supportsMcpServers: false,
+            supportsReasoningStream: false,
+            supportsToolInvocations: true,
+          },
+          pendingPermissions: [],
+          labels: {},
+        } as Parameters<typeof normalizeAgentSnapshot>[0],
+        serverId,
+      );
+
+    const oldestAgent = makeAgent("agent-oldest", "Oldest session", "2026-11-01T10:00:00.000Z");
+    const middleAgent = makeAgent("agent-middle", "Middle session", "2026-11-02T10:00:00.000Z");
+    const newestAgent = makeAgent("agent-newest", "Newest session", "2026-11-03T10:00:00.000Z");
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    let renderedTitles: string[] = [];
+    function Conversations() {
+      const rows = useSidebarConversations(serverId, workspaceId, "/home/research/code/mock2.0");
+      renderedTitles = rows.map((row) => row.title);
+      return (
+        <div>
+          {rows.map((row) => (
+            <div key={row.id}>{row.title}</div>
+          ))}
+        </div>
+      );
+    }
+
+    const originalNow = Date.now;
+    try {
+      act(() =>
+        store.setAgents(
+          serverId,
+          new Map([
+            [oldestAgent.id, oldestAgent],
+            [middleAgent.id, middleAgent],
+            [newestAgent.id, newestAgent],
+          ]),
+        ),
+      );
+      // Opening an older agent creates a saved conversation entry with a newer client timestamp,
+      // but it must still sort by the agent's creation time.
+      Date.now = () => Date.parse("2026-11-04T10:00:00.000Z");
+      act(() => {
+        useWorkspaceLayoutStore
+          .getState()
+          .newConversation(workspaceKey, { kind: "agent", agentId: oldestAgent.id });
+      });
+      // A brand-new unsent draft uses its conversation entry createdAt and sits at the very top.
+      Date.now = () => Date.parse("2026-11-05T10:00:00.000Z");
+      act(() => {
+        useWorkspaceLayoutStore.getState().newConversation(workspaceKey);
+      });
+
+      act(() => root.render(<Conversations />));
+      expect(renderedTitles).toEqual([
+        expect.any(String),
+        "Newest session",
+        "Middle session",
+        "Oldest session",
+      ]);
+      expect(renderedTitles[0]).not.toBe("Oldest session");
+    } finally {
+      Date.now = originalNow;
+      act(() => root.unmount());
+      container.remove();
+      store.clearSession(serverId);
+      useWorkspaceLayoutStore.setState((state) => {
+        const nextConversations = { ...state.conversationsByWorkspace };
+        const nextActive = { ...state.activeConversationByWorkspace };
+        const nextLayouts = { ...state.layoutByWorkspace };
+        delete nextConversations[workspaceKey];
+        delete nextActive[workspaceKey];
+        delete nextLayouts[workspaceKey];
+        return {
+          conversationsByWorkspace: nextConversations,
+          activeConversationByWorkspace: nextActive,
+          layoutByWorkspace: nextLayouts,
+        };
+      });
+    }
+  });
 });
 
 describe("sidebar group visibility", () => {

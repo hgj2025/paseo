@@ -49,10 +49,14 @@ export function homeSessionState(agent: AggregatedAgent, fresh: boolean): HomeSt
   if (agent.requiresAttention) return "attention";
   return "idle";
 }
+const BOT_LABEL = "paseo-bots.bot";
+const EMPTY_BACKGROUND_WORKSPACES: ReadonlySet<string> = new Set();
+
 export function buildHomeSessions(
   agents: readonly AggregatedAgent[],
   hosts: readonly HomeHost[],
   groups: readonly ConversationGroup[] = [],
+  backgroundWorkspaces: ReadonlySet<string> = EMPTY_BACKGROUND_WORKSPACES,
 ): HomeSession[] {
   const hostById = new Map(hosts.map((host) => [host.serverId, host]));
   const unique = new Map<string, HomeSession>();
@@ -60,7 +64,17 @@ export function buildHomeSessions(
     const host = hostById.get(agent.serverId);
     // Executors belong to an existing conversation anchor; preparing/retrying a
     // host change must not manufacture extra user-visible sessions.
-    if (!host || agent.archivedAt || agent.labels["paseo.conversation.executor"]) continue;
+    // Bot chats live in their own Bots surface, and background workspaces stay out
+    // of the main coding session list.
+    if (
+      !host ||
+      agent.archivedAt ||
+      agent.labels["paseo.conversation.executor"] ||
+      agent.labels[BOT_LABEL] ||
+      (agent.workspaceId !== undefined &&
+        backgroundWorkspaces.has(JSON.stringify([agent.serverId, agent.workspaceId])))
+    )
+      continue;
     const state = homeSessionState(agent, host.fresh);
     const active =
       state === "unknown"

@@ -2,9 +2,12 @@ import { describe, expect, test } from "vitest";
 
 import {
   canAutoCreateTeamDraft,
+  PREFERRED_NEW_CONVERSATION_DEFAULT,
+  resolveTeamDraftSelection,
   shouldAllowEmptyDraftText,
   validateDraftSubmission,
 } from "./workspace-tab-core";
+import type { ProviderSelectorProvider } from "@/provider-selection/provider-selection";
 
 const baseComposerState = {
   providerDefinitions: [{ id: "codewhale" }],
@@ -122,5 +125,189 @@ describe("team draft host readiness", () => {
         providers: [{ id: "claude" }],
       }),
     ).toBe(true);
+  });
+});
+
+function makeProvider(
+  id: string,
+  models: Array<{ id: string; isDefault?: boolean }>,
+): ProviderSelectorProvider {
+  return {
+    id,
+    label: id,
+    modelSelection: {
+      kind: "models",
+      rows: models.map((model) => ({
+        favoriteKey: `${id}:${model.id}`,
+        provider: id,
+        providerLabel: id,
+        modelId: model.id,
+        modelLabel: model.id,
+        isDefault: model.isDefault,
+      })),
+    },
+  };
+}
+
+describe("resolveTeamDraftSelection", () => {
+  const codexProvider = makeProvider("codex", [{ id: "gpt-6.1-sol", isDefault: true }]);
+  const antigravityProvider = makeProvider("antigravity", [
+    { id: "gemini-4-neon", isDefault: true },
+    { id: "gemini-4-carbon", isDefault: false },
+  ]);
+
+  test("prefers antigravity gemini-4-neon over a previously selected codex provider", () => {
+    expect(
+      resolveTeamDraftSelection({
+        hydrated: true,
+        loading: false,
+        selectedProvider: "codex",
+        effectiveModelId: "gpt-6.1-sol",
+        providers: [codexProvider, antigravityProvider],
+        providerEntries: [
+          { provider: "codex", enabled: true, status: "ready" },
+          { provider: "antigravity", enabled: true, status: "ready" },
+        ],
+      }),
+    ).toEqual({
+      kind: "select",
+      provider: PREFERRED_NEW_CONVERSATION_DEFAULT.provider,
+      modelId: PREFERRED_NEW_CONVERSATION_DEFAULT.modelId,
+    });
+  });
+
+  test("switches to gemini-4-neon when antigravity is selected with another model", () => {
+    expect(
+      resolveTeamDraftSelection({
+        hydrated: true,
+        loading: false,
+        selectedProvider: "antigravity",
+        effectiveModelId: "gemini-4-carbon",
+        providers: [codexProvider, antigravityProvider],
+        providerEntries: [
+          { provider: "codex", enabled: true, status: "ready" },
+          { provider: "antigravity", enabled: true, status: "ready" },
+        ],
+      }),
+    ).toEqual({
+      kind: "select",
+      provider: "antigravity",
+      modelId: "gemini-4-neon",
+    });
+  });
+
+  test("reports ready once antigravity gemini-4-neon is selected", () => {
+    expect(
+      resolveTeamDraftSelection({
+        hydrated: true,
+        loading: false,
+        selectedProvider: "antigravity",
+        effectiveModelId: "gemini-4-neon",
+        providers: [codexProvider, antigravityProvider],
+        providerEntries: [
+          { provider: "codex", enabled: true, status: "ready" },
+          { provider: "antigravity", enabled: true, status: "ready" },
+        ],
+      }),
+    ).toEqual({ kind: "ready" });
+  });
+
+  test("waits while antigravity is still loading instead of falling back to codex", () => {
+    expect(
+      resolveTeamDraftSelection({
+        hydrated: true,
+        loading: false,
+        selectedProvider: "codex",
+        effectiveModelId: "gpt-6.1-sol",
+        providers: [
+          codexProvider,
+          { id: "antigravity", label: "Antigravity", modelSelection: { kind: "loading" } },
+        ],
+        providerEntries: [
+          { provider: "codex", enabled: true, status: "ready" },
+          { provider: "antigravity", enabled: true, status: "loading" },
+        ],
+      }),
+    ).toEqual({ kind: "wait" });
+  });
+
+  test("falls back to available host providers when antigravity is unavailable or errored", () => {
+    expect(
+      resolveTeamDraftSelection({
+        hydrated: true,
+        loading: false,
+        selectedProvider: null,
+        effectiveModelId: "",
+        providers: [codexProvider],
+        providerEntries: [
+          { provider: "codex", enabled: true, status: "ready" },
+          { provider: "antigravity", enabled: false, status: "unavailable" },
+        ],
+      }),
+    ).toEqual({
+      kind: "select",
+      provider: "codex",
+      modelId: "gpt-6.1-sol",
+    });
+
+    expect(
+      resolveTeamDraftSelection({
+        hydrated: true,
+        loading: false,
+        selectedProvider: "codex",
+        effectiveModelId: "gpt-6.1-sol",
+        providers: [
+          codexProvider,
+          {
+            id: "antigravity",
+            label: "Antigravity",
+            modelSelection: { kind: "error", message: "probe failed" },
+          },
+        ],
+        providerEntries: [
+          { provider: "codex", enabled: true, status: "ready" },
+          { provider: "antigravity", enabled: true, status: "error" },
+        ],
+      }),
+    ).toEqual({ kind: "ready" });
+  });
+
+  test("preserves explicit draft setup such as fork or cross-host template", () => {
+    expect(
+      resolveTeamDraftSelection({
+        hydrated: true,
+        loading: false,
+        selectedProvider: "codex",
+        effectiveModelId: "gpt-6.1-sol",
+        providers: [codexProvider, antigravityProvider],
+        providerEntries: [
+          { provider: "codex", enabled: true, status: "ready" },
+          { provider: "antigravity", enabled: true, status: "ready" },
+        ],
+        hasExplicitSetup: true,
+      }),
+    ).toEqual({ kind: "ready" });
+  });
+
+  test("waits while draft hydration or form model loading is in progress", () => {
+    expect(
+      resolveTeamDraftSelection({
+        hydrated: false,
+        loading: false,
+        selectedProvider: "antigravity",
+        effectiveModelId: "gemini-4-neon",
+        providers: [antigravityProvider],
+      }),
+    ).toEqual({ kind: "wait" });
+
+    expect(
+      resolveTeamDraftSelection({
+        hydrated: true,
+        loading: true,
+        selectedProvider: "antigravity",
+        effectiveModelId: "gemini-4-neon",
+        providers: [antigravityProvider],
+      }),
+    ).toEqual({ kind: "wait" });
   });
 });

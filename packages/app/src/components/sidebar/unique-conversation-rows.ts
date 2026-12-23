@@ -29,6 +29,7 @@ export interface SidebarConversationRow {
   ended: boolean;
   standalone?: boolean;
   agentWorkspaceId?: string;
+  createdAt?: number;
 }
 
 interface WorkspaceAgentRow {
@@ -38,9 +39,19 @@ interface WorkspaceAgentRow {
   workspaceId?: string;
   title: string | null;
   provider: string;
+  createdAt?: Date | null;
   archivedAt?: Date | null;
   parentAgentId: string | null;
   labels: Record<string, string>;
+}
+
+function createdAtMs(value: Date | number | null | undefined): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  if (value instanceof Date) {
+    const time = value.getTime();
+    return Number.isFinite(time) ? time : 0;
+  }
+  return 0;
 }
 
 /** Host-created sessions have no client layout until they are first opened. */
@@ -68,6 +79,7 @@ export function appendWorkspaceAgentRows(
     )
       continue;
     seen.add(key);
+    const createdAt = agent.createdAt instanceof Date ? agent.createdAt.getTime() : undefined;
     result.push({
       id: `agent:${agent.id}`,
       serverId,
@@ -76,7 +88,8 @@ export function appendWorkspaceAgentRows(
       ended: false,
       standalone: true,
       agentWorkspaceId: agent.workspaceId,
+      ...(createdAt !== undefined && Number.isFinite(createdAt) ? { createdAt } : {}),
     });
   }
-  return result;
+  return result.sort((a, b) => createdAtMs(b.createdAt) - createdAtMs(a.createdAt));
 }

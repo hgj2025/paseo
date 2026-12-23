@@ -104,3 +104,52 @@ it("uses directory fallback only for agents without a workspace identity", () =>
   );
   expect(appendWorkspaceAgentRows([], [agent], "sg", "work", new Set(), "/code/other")).toEqual([]);
 });
+
+it("sorts saved conversations and standalone host sessions by createdAt descending", () => {
+  const saved = [
+    {
+      id: "conv-oldest",
+      serverId: "devbox",
+      agentId: "a1",
+      title: "Oldest saved",
+      ended: false,
+      createdAt: 1_000,
+    },
+    {
+      id: "conv-draft",
+      serverId: "devbox",
+      title: "Newest draft",
+      ended: false,
+      createdAt: 4_000,
+    },
+  ];
+  const agents = [
+    {
+      id: "a2",
+      serverId: "devbox",
+      workspaceId: "ip",
+      title: "Middle standalone",
+      provider: "claude",
+      createdAt: new Date(2_000),
+      parentAgentId: null,
+      labels: {},
+    },
+    {
+      id: "a3",
+      serverId: "devbox",
+      workspaceId: "ip",
+      title: "Newer standalone",
+      provider: "claude",
+      createdAt: new Date(3_000),
+      parentAgentId: null,
+      labels: {},
+    },
+  ];
+  const rows = appendWorkspaceAgentRows(saved, agents, "devbox", "ip", new Set());
+  expect(rows.map((row) => row.title)).toEqual([
+    "Newest draft",
+    "Newer standalone",
+    "Middle standalone",
+    "Oldest saved",
+  ]);
+});

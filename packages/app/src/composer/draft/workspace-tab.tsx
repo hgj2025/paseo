@@ -28,6 +28,7 @@ import { uploadImageAttachments } from "@/attachments/service";
 import { shouldAutoFocusWorkspaceDraftComposer } from "@/screens/workspace/workspace-draft-pane-focus";
 import {
   resolveDraftWorkingDirectory,
+  resolveTeamDraftSelection,
   shouldAllowEmptyDraftText,
   validateDraftSubmission,
   canAutoCreateTeamDraft,
@@ -522,19 +523,38 @@ export function WorkspaceDraftComposer({
         onCreated(result);
       },
     });
+  const teamDraftSelection = useMemo(
+    () =>
+      teamDraft && !pendingAutoSubmit
+        ? resolveTeamDraftSelection({
+            hydrated: draftInput.isHydrated,
+            loading: composerState.isModelLoading,
+            selectedProvider: draftProvider,
+            effectiveModelId: composerState.effectiveModelId,
+            providers: composerState.modelSelectorProviders,
+            providerEntries: composerState.allProviderEntries,
+            hasExplicitSetup: Boolean(draftSetup),
+          })
+        : null,
+    [
+      teamDraft,
+      pendingAutoSubmit,
+      draftInput.isHydrated,
+      composerState.isModelLoading,
+      draftProvider,
+      composerState.effectiveModelId,
+      composerState.modelSelectorProviders,
+      composerState.allProviderEntries,
+      draftSetup,
+    ],
+  );
   useEffect(() => {
-    if (!teamDraft || !draftInput.isHydrated) return;
-    const available = composerState.modelSelectorProviders.filter(
-      (p) => p.modelSelection.kind === "models" && p.modelSelection.rows.length > 0,
+    if (teamDraftSelection?.kind !== "select") return;
+    composerState.setProviderAndModelFromUser(
+      teamDraftSelection.provider,
+      teamDraftSelection.modelId,
     );
-    const selected = available.find((p) => p.id === draftProvider);
-    if (selected && composerState.effectiveModelId) return;
-    const provider = selected ?? available[0];
-    if (provider?.modelSelection.kind !== "models") return;
-    const rows = provider.modelSelection.rows;
-    const model = rows.find((row) => row.isDefault) ?? rows[0];
-    if (model) composerState.setProviderAndModelFromUser(provider.id, model.modelId);
-  }, [teamDraft, draftInput.isHydrated, composerState, draftProvider]);
+  }, [teamDraftSelection, composerState]);
   const teamCreationStarted = useRef(false);
   useEffect(() => {
     teamCreationStarted.current = false;
@@ -542,6 +562,7 @@ export function WorkspaceDraftComposer({
   useEffect(() => {
     if (
       !teamDraft ||
+      teamDraftSelection?.kind !== "ready" ||
       !canAutoCreateTeamDraft({
         hydrated: draftInput.isHydrated,
         loading: composerState.isModelLoading,
@@ -571,6 +592,7 @@ export function WorkspaceDraftComposer({
     );
   }, [
     teamDraft,
+    teamDraftSelection,
     draftInput.isHydrated,
     draftProvider,
     pendingAutoSubmit,

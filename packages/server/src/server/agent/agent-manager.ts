@@ -498,6 +498,13 @@ function raisesAttention(agent: Pick<ManagedAgent, "internal" | "background">): 
   return !agent.internal && !agent.background;
 }
 
+const SILENT_REPLY_PREFIX = "[no-reply]";
+
+/** Bots reply with `[no-reply]` when a completed turn needs no user attention. */
+function isSilentReply(text: string | null | undefined): boolean {
+  return Boolean(text?.trim().startsWith(SILENT_REPLY_PREFIX));
+}
+
 /** The attention a read agent gets back when marked unread; null while it is still working. */
 function unreadAttentionReason(status: AgentLifecycleStatus): "finished" | "error" | null {
   if (status === "idle" || status === "closed") return "finished";
@@ -971,6 +978,7 @@ export class AgentManager {
   private readonly registry?: AgentStorage;
   private readonly durableTimelineStore?: AgentTimelineStore;
   private readonly previousStatuses = new Map<string, AgentLifecycleStatus>();
+  private readonly lastTurnIds = new Map<string, string>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly agentRegistrationTasks = new Set<Promise<void>>();
   private readonly inFlightAgentCloses = new Map<string, Promise<void>>();
@@ -3846,6 +3854,7 @@ export class AgentManager {
   private openActiveTurn(agent: ActiveManagedAgent, turnId: string, startedAt: Date): void {
     agent.activeTurnId = turnId;
     agent.activeTurnStartedAt = startedAt;
+    this.lastTurnIds.set(agent.id, turnId);
   }
 
   private applyActiveTurnTerminal(
@@ -4584,6 +4593,32 @@ export class AgentManager {
     return await this.getLastAssistantMessageFromStores(agentId);
   }
 
+  private getLatestTurnAssistantMessage(agentId: string): string | null {
+    if (!this.timelineStore.has(agentId)) {
+      return null;
+    }
+    const latestTurnId = this.lastTurnIds.get(agentId);
+    const rows = this.timelineStore.getRows(agentId);
+    const chunks: string[] = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (row.item.type === "user_message") {
+        break;
+      }
+      if (latestTurnId && row.turnId && row.turnId !== latestTurnId) {
+        break;
+      }
+      if (chunks.length > 0 && !continuesAssistantMessage(row, rows[i + 1])) {
+        break;
+      }
+      if (row.item.type !== "assistant_message") {
+        continue;
+      }
+      chunks.push(row.item.text);
+    }
+    return chunks.length > 0 ? chunks.toReversed().join("") : null;
+  }
+
   private getLastAssistantMessageFromTimeline(
     timeline: readonly AgentTimelineItem[],
   ): string | null {
@@ -5119,6 +5154,7 @@ export class AgentManager {
     this.agentStreamCoalescer.flushAndDiscard(agent.id);
     this.agents.delete(agent.id);
     this.previousStatuses.delete(agent.id);
+    this.lastTurnIds.delete(agent.id);
     if (agent.unsubscribeSession) {
       agent.unsubscribeSession();
       agent.unsubscribeSession = null;
@@ -6446,6 +6482,9 @@ export class AgentManager {
     }
 
     const finished = previousStatus === "running" && currentStatus === "idle";
+    if (finished && isSilentReply(this.getLatestTurnAssistantMessage(agent.id))) {
+      return;
+    }
     if (agent.attention.requiresAttention) {
       // The unread finish stays the same; the notifier knows whether the user was told about it.
       if (finished && agent.attention.attentionReason === "finished") {

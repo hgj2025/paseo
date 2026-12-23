@@ -1,12 +1,32 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { useAggregatedAgents } from "@/hooks/use-aggregated-agents";
 import { getHostRuntimeStore, useHosts } from "@/runtime/host-runtime";
+import { useSessionStore } from "@/stores/session-store";
+import { useSidebarViewStore } from "@/stores/sidebar-view-store";
 import { buildHomeSessions } from "./model";
 import { useConversationGroups } from "./use-conversation-groups";
 
 /** Shared directory demand only; never acquire timeline demand for overview rows. */
 export function useHomeOverview() {
   const directory = useAggregatedAgents({ includeArchived: false });
+  const showBackground = useSidebarViewStore((state) => state.showBackground);
+  const backgroundWorkspaceKeyList = useSessionStore((state) => {
+    if (showBackground) return "[]";
+    const keys: string[] = [];
+    for (const [serverId, session] of Object.entries(state.sessions)) {
+      for (const workspace of session.workspaces.values()) {
+        if (workspace.background === true) {
+          keys.push(JSON.stringify([serverId, workspace.id]));
+        }
+      }
+    }
+    keys.sort();
+    return JSON.stringify(keys);
+  });
+  const backgroundWorkspaces = useMemo(
+    () => new Set(JSON.parse(backgroundWorkspaceKeyList) as string[]),
+    [backgroundWorkspaceKeyList],
+  );
   const profiles = useHosts();
   const runtime = getHostRuntimeStore();
   // Subscribe to the values themselves: React Compiler can eliminate a version
@@ -37,8 +57,8 @@ export function useHomeOverview() {
   }, [profiles, freshness]);
   const groups = useConversationGroups(directory.agents, hosts);
   const sessions = useMemo(
-    () => buildHomeSessions(directory.agents, hosts, groups),
-    [directory.agents, hosts, groups],
+    () => buildHomeSessions(directory.agents, hosts, groups, backgroundWorkspaces),
+    [directory.agents, hosts, groups, backgroundWorkspaces],
   );
   const attentionCount = sessions.filter(
     (row) =>

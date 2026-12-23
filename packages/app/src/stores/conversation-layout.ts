@@ -16,7 +16,12 @@ import {
   type WorkspaceLayout,
 } from "./workspace-layout-actions";
 import { buildDeterministicWorkspaceTabId } from "@/workspace-tabs/identity";
-import type { WorkspaceTab, WorkspaceTabTarget, WorkspaceScope } from "@/workspace-tabs/model";
+import type {
+  WorkspaceDraftTabSetup,
+  WorkspaceTab,
+  WorkspaceTabTarget,
+  WorkspaceScope,
+} from "@/workspace-tabs/model";
 import { generateDraftId } from "./draft-keys";
 
 export interface ConversationLayout {
@@ -40,6 +45,7 @@ export interface ConversationState {
     team: WorkspaceTeam,
     paneId: string,
     scope: WorkspaceScope,
+    setup?: WorkspaceDraftTabSetup,
   ): string | null;
   addConversationMember(
     key: string,
@@ -69,19 +75,26 @@ export function selectMemberDraftTemplate<
         b.updatedAt.getTime() - a.updatedAt.getTime(),
     )[0];
 }
-function memberDraft(key: string, scope?: WorkspaceScope): WorkspaceTabTarget {
+function memberDraft(
+  key: string,
+  scope?: WorkspaceScope,
+  setup?: WorkspaceDraftTabSetup,
+): WorkspaceTabTarget {
   const separator = key.indexOf(":");
-  const serverId = scope?.serverId ?? key.slice(0, separator),
+  const ownerServerId = key.slice(0, separator);
+  const serverId = scope?.serverId ?? ownerServerId,
     workspaceId = scope?.workspaceId ?? key.slice(separator + 1);
-  const session = useSessionStore.getState().sessions[serverId];
-  const template = selectMemberDraftTemplate(
-    Array.from(session?.agents.values() ?? []),
-    workspaceId,
-  );
+  const isCrossHostScope = Boolean(scope && scope.serverId !== ownerServerId);
+  const session =
+    !setup && isCrossHostScope ? useSessionStore.getState().sessions[serverId] : undefined;
+  const template = session
+    ? selectMemberDraftTemplate(Array.from(session.agents.values()), workspaceId)
+    : undefined;
   const target = {
     kind: "draft" as const,
     draftId: generateDraftId(),
-    ...(template
+    ...(setup ? { setup } : {}),
+    ...(!setup && template
       ? {
           setup: {
             provider: template.provider,
@@ -425,7 +438,7 @@ export function conversationActions(
       });
       select(key, nextId);
     },
-    resetConversationMemberScope(key, team, paneId, scope) {
+    resetConversationMemberScope(key, team, paneId, scope, setup) {
       const state = get();
       const conversation = activeConversation(state, key);
       if (
@@ -457,7 +470,7 @@ export function conversationActions(
       const result = replaceTabTargetInLayout({
         layout,
         tabId: tab.tabId,
-        target: memberDraft(key, scope),
+        target: memberDraft(key, scope, setup),
         createTabId: () => uuid(),
       });
       if (!result) return null;

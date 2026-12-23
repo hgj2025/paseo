@@ -9851,6 +9851,93 @@ test("onAgentAttention is not called for internal agents", async () => {
   expect(attentionCalls).toHaveLength(0);
 });
 
+test("onAgentAttention is suppressed when a completed turn replies [no-reply]", async () => {
+  const agentId = "00000000-0000-4000-8000-000000000119";
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+  const replies = [
+    "[no-reply]",
+    "[no-reply] nothing needs attention",
+    null,
+    "Needs your decision.",
+  ];
+  let replyIndex = 0;
+
+  class ScriptedReplyClient extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      return new (class extends TestAgentSession {
+        override async startTurn(): Promise<{ turnId: string }> {
+          const turnId = `turn-silent-${replyIndex + 1}`;
+          const text = replies[replyIndex++] ?? null;
+          setTimeout(() => {
+            this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+            if (text !== null) {
+              this.pushEvent({
+                type: "timeline",
+                provider: this.provider,
+                turnId,
+                item: { type: "assistant_message", text },
+              });
+            }
+            this.pushEvent({ type: "turn_completed", provider: this.provider, turnId });
+          }, 0);
+          return { turnId };
+        }
+      })(config);
+    }
+  }
+
+  const attentionReasons: Array<"finished" | "error" | "permission"> = [];
+  const manager = new AgentManager({
+    clients: { codex: new ScriptedReplyClient() },
+    registry: storage,
+    logger,
+    idFactory: () => agentId,
+    onAgentAttention: ({ reason }) => {
+      attentionReasons.push(reason);
+    },
+  });
+
+  const agent = await manager.createAgent(
+    { provider: "codex", cwd: workdir, title: "Silent Reply Agent" },
+    undefined,
+    { workspaceId: undefined },
+  );
+
+  // Exact [no-reply] stays completely silent.
+  await manager.runAgent(agent.id, "update 1");
+  await manager.flush();
+  expect(manager.getAgent(agent.id)?.attention).toEqual({ requiresAttention: false });
+  expect(attentionReasons).toEqual([]);
+
+  // [no-reply] with trailing note stays silent too.
+  await manager.runAgent(agent.id, "update 2");
+  await manager.flush();
+  expect(manager.getAgent(agent.id)?.attention).toEqual({ requiresAttention: false });
+  expect(attentionReasons).toEqual([]);
+
+  // A subsequent turn with no assistant text does NOT inherit an earlier turn's [no-reply].
+  await manager.runAgent(agent.id, "update 3");
+  await manager.flush();
+  expect(manager.getAgent(agent.id)?.attention).toMatchObject({
+    requiresAttention: true,
+    attentionReason: "finished",
+  });
+  expect(attentionReasons).toEqual(["finished"]);
+
+  await manager.clearAgentAttention(agent.id);
+
+  // A normal reply raises attention as usual.
+  await manager.runAgent(agent.id, "update 4");
+  await manager.flush();
+  expect(manager.getAgent(agent.id)?.attention).toMatchObject({
+    requiresAttention: true,
+    attentionReason: "finished",
+  });
+  expect(attentionReasons).toEqual(["finished", "finished"]);
+});
+
 test("onAgentAttention is not called for delegated child agents", async () => {
   const childAgentId = "00000000-0000-4000-8000-000000000112";
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));

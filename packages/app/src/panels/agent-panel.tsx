@@ -123,6 +123,7 @@ import { derivePendingPermissionKey, normalizeAgentSnapshot } from "@/utils/agen
 import { applyLegacyDaemonWorkspaceOwnership } from "@/workspace/legacy-daemon-workspaces";
 import type { WorkspaceFileOpenRequest } from "@/workspace/file-open";
 import { buildDraftAgentSetup, type ClientSlashCommand } from "@/client-slash-commands";
+import { clearConversationPane } from "@/client-slash-commands/conversation-clear";
 
 interface ChatAgentStateShape {
   serverId: string | null;
@@ -1746,6 +1747,7 @@ function ActiveAgentComposer({
   const paneContext = usePaneContext();
   const openInSidePane = useSettings((settings) => settings.openInSidePane);
   const { workspaceId, retargetCurrentTab, closeCurrentTab } = paneContext;
+  const workspaceTeam = useWorkspaceTeam();
   const { archiveAgent } = useArchiveAgent();
   const hideWorkspaceAgent = useWorkspaceLayoutStore((state) => state.hideAgent);
   const unpinWorkspaceAgent = useWorkspaceLayoutStore((state) => state.unpinAgent);
@@ -1783,6 +1785,25 @@ function ActiveAgentComposer({
         throw new Error("Agent not found");
       }
 
+      if (command.kind === "replace-agent-with-draft") {
+        const ownerScope = paneContext.layoutOwner ?? { serverId, workspaceId };
+        const ownerKey = buildWorkspaceTabPersistenceKey(ownerScope);
+        if (
+          ownerKey &&
+          (await clearConversationPane({
+            ownerKey,
+            ownerScope,
+            scope: { serverId, workspaceId },
+            tabId: paneContext.tabId,
+            agentId,
+            setup: buildDraftAgentSetup(agent),
+            team: workspaceTeam,
+          }))
+        ) {
+          return;
+        }
+      }
+
       const workspaceKey = buildWorkspaceTabPersistenceKey({ serverId, workspaceId });
       if (workspaceKey) {
         unpinWorkspaceAgent(workspaceKey, agentId);
@@ -1806,10 +1827,13 @@ function ActiveAgentComposer({
       archiveAgent,
       closeCurrentTab,
       hideWorkspaceAgent,
+      paneContext.layoutOwner,
+      paneContext.tabId,
       retargetCurrentTab,
       serverId,
       unpinWorkspaceAgent,
       workspaceId,
+      workspaceTeam,
     ],
   );
 

@@ -181,6 +181,34 @@ describe("cross-host Home overview", () => {
       "starting",
     ]);
   });
+  it("excludes bot chats and agents in background workspaces while keeping repo coding sessions", () => {
+    const hosts = [{ serverId: "mac", label: "Mac", connected: true, fresh: true }];
+    const backgroundWorkspaces = new Set([JSON.stringify(["mac", "wks-bg"])]);
+    const rows = buildHomeSessions(
+      [
+        overviewAgent({ id: "repo-chat", workspaceId: "wks-repo" }),
+        overviewAgent({
+          id: "bot-worker",
+          workspaceId: "wks-worktree",
+          labels: { "paseo-bots.worker": "bot-manager" },
+        }),
+        overviewAgent({
+          id: "bot-routine",
+          workspaceId: "wks-repo",
+          labels: { "paseo-bots.bot": "bot-manager", "paseo-bots.routine": "r1" },
+        }),
+        overviewAgent({
+          id: "bg-workspace-chat",
+          workspaceId: "wks-bg",
+          labels: {},
+        }),
+      ],
+      hosts,
+      [],
+      backgroundWorkspaces,
+    );
+    expect(rows.map((row) => row.agent.id)).toEqual(["repo-chat", "bot-worker"]);
+  });
 });
 
 describe("today sidebar sessions", () => {
