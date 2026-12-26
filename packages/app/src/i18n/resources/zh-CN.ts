@@ -60,6 +60,7 @@ export const zhCN: TranslationResources = {
   },
   mobileHome: {
     active: "活跃",
+    bots: "Bot",
     more: "更多",
     remove: "移除",
   },

@@ -567,7 +567,7 @@ it("replaces the phone home hierarchy with Active and one tab per host", async (
   ];
   act(() => root?.render(<MobileHostTabs hosts={hosts} selectedHostId={null} onSelect={select} />));
   const ui = within(container);
-  expect(ui.getByRole("tab", { name: "活跃" }).getAttribute("aria-selected")).toBe("true");
+  expect(ui.getByRole("tab", { name: "Bot" }).getAttribute("aria-selected")).toBe("true");
   expect(ui.queryByText("首页")).toBeNull();
   expect(ui.queryByText("工作区")).toBeNull();
   expect(ui.queryByText("Hot")).toBeNull();
@@ -577,7 +577,7 @@ it("replaces the phone home hierarchy with Active and one tab per host", async (
     root?.render(<MobileHostTabs hosts={hosts} selectedHostId="home-id" onSelect={select} />),
   );
   expect(ui.getByRole("tab", { name: "home" }).getAttribute("aria-selected")).toBe("true");
-  act(() => ui.getByRole("tab", { name: "活跃" }).click());
+  act(() => ui.getByRole("tab", { name: "Bot" }).click());
   expect(select).toHaveBeenLastCalledWith(null);
 });
 
@@ -623,7 +623,7 @@ it("reserves the opaque conversation header height so scrolling messages never p
   expect(content.getBoundingClientRect().top).toBeGreaterThanOrEqual(headerBottom);
 });
 
-it("desktop sidebar presents Hot and direct host tabs without a workspace tab or host dropdown", () => {
+it("desktop sidebar presents Bot and direct host tabs without a workspace tab or host dropdown", () => {
   const select = vi.fn();
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -644,7 +644,7 @@ it("desktop sidebar presents Hot and direct host tabs without a workspace tab or
   );
   const ui = within(container!);
   expect(ui.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
-    "",
+    "Bot",
     "hgj",
     "devbox",
     "home",

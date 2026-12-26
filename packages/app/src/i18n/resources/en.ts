@@ -59,6 +59,7 @@ export const en = {
   },
   mobileHome: {
     active: "Active",
+    bots: "Bot",
     more: "More",
     remove: "Remove",
   },

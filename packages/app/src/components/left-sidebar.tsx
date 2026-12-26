@@ -3,7 +3,11 @@ import { MobileHostTabs } from "@/components/sidebar/mobile-host-tabs";
 import { ActiveSessionSidebar } from "@/home-overview/sidebar";
 import { useHosts } from "@/runtime/host-runtime";
 import { router } from "expo-router";
-import { SidebarViewSlot, useIsDefaultSidebarViewShown } from "@/plugins/sidebar-view";
+import {
+  PluginSidebarViewEmbed,
+  SidebarViewSlot,
+  useIsDefaultSidebarViewShown,
+} from "@/plugins/sidebar-view";
 import { useAddHost } from "@/hosts/add-host";
 import type { LucideIcon } from "lucide-react-native";
 import Archive from "lucide-react-native/icons/archive";
@@ -557,7 +561,11 @@ function SidebarWorkspaceBody({
 
   let bodyContent: ReactNode;
   if (showActiveTab && active) {
-    bodyContent = <ActiveSessionSidebar fill compact={isCompact} onBeforeNavigate={closeSidebar} />;
+    bodyContent = (
+      <PluginSidebarViewEmbed pluginId="paseo-bots" viewId="bots-cockpit" dismiss={closeSidebar}>
+        <ActiveSessionSidebar fill compact={isCompact} onBeforeNavigate={closeSidebar} />
+      </PluginSidebarViewEmbed>
+    );
   } else if (showSkeleton) {
     bodyContent = (
       <>

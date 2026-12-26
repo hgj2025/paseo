@@ -93,6 +93,49 @@ export function useIsDefaultSidebarViewShown(): boolean {
   return useResolvedSidebarView().showingDefault;
 }
 
+/**
+ * Embeds a specific plugin-registered sidebar view inline (for example the Bot-primary cockpit tab),
+ * falling back cleanly when the plugin is not installed or fails to render.
+ */
+export function PluginSidebarViewEmbed({
+  pluginId,
+  viewId,
+  dismiss,
+  children,
+}: {
+  pluginId: string;
+  viewId?: string;
+  dismiss(): void;
+  children: ReactNode;
+}) {
+  const installed = useInstalledPlugins();
+  const entry = useMemo(() => {
+    const views = sidebarViews(installed);
+    if (viewId) {
+      return views.find((view) => view.id === `${pluginId}/${viewId}`);
+    }
+    return views.find((view) => view.plugin.id === pluginId);
+  }, [installed, pluginId, viewId]);
+
+  const renderError = useCallback(() => children, [children]);
+
+  if (!entry) {
+    return children;
+  }
+
+  return (
+    <View style={styles.content} testID={`plugin-sidebar-embed-${pluginId}`}>
+      <SurfaceErrorBoundary
+        installation={entry.plugin}
+        Surface={entry.view.Component}
+        renderError={renderError}
+      >
+        <ThemedSidebarView entry={entry} dismiss={dismiss} uniProps={themeMapping} />
+      </SurfaceErrorBoundary>
+    </View>
+  );
+}
+
 export function SidebarViewSlot({
   children,
   dismiss,

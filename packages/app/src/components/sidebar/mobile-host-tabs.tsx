@@ -1,4 +1,4 @@
-import Flame from "lucide-react-native/icons/flame";
+import Bot from "lucide-react-native/icons/bot";
 import { DensityIcon } from "@/components/ui/density-icon";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { ScrollView, Text, View } from "react-native";
@@ -34,7 +34,7 @@ export function MobileHostTabs({
         <HostTab
           desktop={desktop}
           id={null}
-          label={t("mobileHome.active")}
+          label={t("mobileHome.bots")}
           selected={selectedHostId === null}
           onSelect={onSelect}
         />
@@ -89,8 +89,16 @@ function HostTab({
       ]}
       testID={`mobile-host-tab-${id ?? "active"}`}
     >
-      {desktop && id === null ? (
-        <DensityIcon icon={Flame} size="sm" color={selected ? "foreground" : "foregroundMuted"} />
+      {id === null ? (
+        <View style={styles.botTabContent}>
+          <DensityIcon icon={Bot} size="sm" color={selected ? "foreground" : "foregroundMuted"} />
+          <Text
+            numberOfLines={1}
+            style={[styles.label, desktop && styles.desktopLabel, selected && styles.selectedLabel]}
+          >
+            {label}
+          </Text>
+        </View>
       ) : (
         <Text
           numberOfLines={1}
@@ -122,6 +130,7 @@ const styles = StyleSheet.create((theme) => ({
   desktopSelected: { borderBottomColor: theme.colors.foreground },
   desktopFocused: { borderBottomColor: theme.colors.foregroundMuted },
   desktopLabel: { fontSize: theme.fontSize.sm },
+  botTabContent: { flexDirection: "row", alignItems: "center", gap: 4 },
   scroll: { flex: 1, minWidth: 0 },
   tabs: { flexDirection: "row", alignItems: "center", gap: theme.spacing[1] },
   tab: {

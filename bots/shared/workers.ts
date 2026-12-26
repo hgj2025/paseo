@@ -88,13 +88,13 @@ export function workerPrompt(input: { botName: string; task: string; repo: strin
     input.task.trim(),
     "",
     "---",
-    `You're a worker for the bot "${input.botName}". You're in a fresh git worktree of ${input.repo} on the branch ${input.branch}, separate from the user's own checkout.`,
-    "When the work is done:",
-    "1. Run the checks that matter for this change (tests, typecheck, lint) and fix what they find.",
+    `You're a worker for the bot "${input.botName}". You're in a fresh git worktree of ${input.repo} on the branch ${input.branch}, separate from the user's own checkout and from sibling parallel workers.`,
+    "Stay strictly within the scope of this task so parallel branches don't conflict. When the work is done:",
+    "1. Run the verification loop that matters for this change (build, typecheck, lint, targeted tests) and fix everything it catches before reporting.",
     `2. Commit with a clear message and push only the branch ${input.branch} to its remote.`,
     "3. Open a pull request if a forge CLI is available (for example `gh pr create --fill`); otherwise say the branch is ready.",
-    "4. End your reply with a short summary: what changed, how you verified it, and the pull request URL.",
-    "Never push to main or any other branch, never force-push, and never merge. If you need a decision, ask it and stop.",
+    "4. End your reply with a concise summary: what changed, exact verification commands and outcomes, and the pull request URL (or branch name).",
+    "Never push to main or any other branch, never force-push, and never merge. If you hit a genuine product/architecture ambiguity or blocker, ask clearly and stop.",
   ].join("\n");
 }
 

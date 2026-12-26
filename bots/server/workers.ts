@@ -33,7 +33,7 @@ const REPLY_CHARS = 4_000;
 const WATCH_RETENTION_MS = 14 * 86_400_000;
 
 export interface StartWorkerInput {
-  repo: string;
+  repo?: string;
   task: string;
   /** Concise human-readable title shown under 主对话. */
   title?: string;
@@ -69,8 +69,10 @@ async function repositoryRoot(path: string): Promise<string> {
 export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, input: StartWorkerInput): Promise<StartedWorker> {
   const task = input.task.trim();
   if (!task) throw new Error("Describe the task for the worker.");
-  if (input.mode === "in_place") return startInPlace(paseo, bot, chatId, { ...input, task });
-  const repo = await repositoryRoot(input.repo);
+  const targetRepo = (input.repo ?? bot.cwd ?? "").trim();
+  if (!targetRepo) throw new Error("Provide repo, or set a default working folder on this bot first.");
+  if (input.mode === "in_place") return startInPlace(paseo, bot, chatId, { ...input, repo: targetRepo, task });
+  const repo = await repositoryRoot(targetRepo);
   const suffix = createHash("sha256").update(JSON.stringify([chatId, repo, task])).digest("hex").slice(0, 6);
   const branch = input.branch?.trim() || workerBranch(bot.name, task, suffix);
   if (!validBranch(branch)) throw new Error(`"${branch}" isn't a branch name git accepts, or it starts with "-".`);
@@ -99,7 +101,7 @@ export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, inp
 }
 
 /** A worker in the project's folder itself: no worktree, no branch; it reports back like any worker. */
-async function startInPlace(paseo: PaseoApi, bot: Bot, chatId: string, input: StartWorkerInput): Promise<StartedWorker> {
+async function startInPlace(paseo: PaseoApi, bot: Bot, chatId: string, input: StartWorkerInput & { repo: string }): Promise<StartedWorker> {
   if (!isAbsolute(input.repo) || input.repo.split(/[\\/]/).includes("..")) throw new Error("repo must be an absolute path on this host.");
   const provider = input.provider?.trim() || bot.provider;
   const model = provider === bot.provider && bot.model ? bot.model : await resolveDefaultModel(paseo, provider);
@@ -312,6 +314,26 @@ export async function listManagedSessions(
   return [...byId.values()].sort(
     (a, b) => managedPriority(a) - managedPriority(b) || b.updatedAt.localeCompare(a.updatedAt),
   );
+}
+
+/**
+ * Aggregates managed sessions (workers, handoffs, watched sessions, delegated bot chats)
+ * across all active local bots in parallel for the sidebar cockpit.
+ */
+export async function listAllManagedSessions(
+  paseo: PaseoApi,
+  bots: readonly Pick<Bot, "id" | "name" | "archived" | "hostId">[],
+  stewardships: readonly Stewardship[],
+  reports: WorkerReports,
+): Promise<Record<string, ManagedSessionSummary[]>> {
+  const activeLocal = bots.filter((bot) => !bot.archived && !bot.hostId);
+  const pairs = await Promise.all(
+    activeLocal.map(async (bot) => [
+      bot.id,
+      await listManagedSessions(paseo, bot, bots, stewardships, reports),
+    ] as const),
+  );
+  return Object.fromEntries(pairs);
 }
 
 // ---------------------------------------------------------------- reports

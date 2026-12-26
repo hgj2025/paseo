@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { BOT_LABEL } from "../shared/bot";
 import { paseoToolsState, type PaseoToolsConfig } from "../shared/paseo-tools";
-import { managedSessionsRpc, type ManagedSessionSummary } from "../shared/rpc";
+import { allManagedSessionsRpc, managedSessionsRpc, type ManagedSessionSummary } from "../shared/rpc";
 import { listBotChats, type BotChat } from "./chat-directory";
 import { observeChatActivity } from "./chat-activity";
 
@@ -116,6 +116,17 @@ export function useManagedSessions(host: BotHost, botId: string) {
   });
 }
 
+/** Child sessions across all active local bots for the embedded sidebar cockpit. */
+export function useAllManagedSessions(enabled = true) {
+  const listAll = useRpc(allManagedSessionsRpc);
+  return useQuery({
+    queryKey: ["paseo-bots", "all-managed-sessions"],
+    enabled,
+    refetchInterval: 5_000,
+    queryFn: async (): Promise<Record<string, ManagedSessionSummary[]>> => (await listAll({})).byBotId,
+  });
+}
+
 /** Refetches chat lists shortly after any agent update, so chats routines start show up too. */
 export function useChatInvalidation() {
   const paseo = usePaseo();
@@ -131,6 +142,7 @@ export function useChatInvalidation() {
         timer = null;
         void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats"] });
         void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "managed-sessions"] });
+        void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "all-managed-sessions"] });
       }, 500);
     });
     // The daemon only sends agent updates to sessions that subscribed through a list request.

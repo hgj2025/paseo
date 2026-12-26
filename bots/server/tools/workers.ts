@@ -26,9 +26,9 @@ function describe(worker: WorkerSummary, full: boolean): string {
 export const startWorkerTool = defineTool({
   name: "start_worker",
   description:
-    "Hand a coding task to a worker: a new coding session in a fresh git worktree of the repository, on its own branch. It makes the change, runs checks, pushes its branch and opens a pull request, and its result comes back to this chat. Use it for any change to code instead of editing the repository yourself. Describe the task fully: what to change, why, and how to verify it.",
+    "Hand a coding task to a worker: a new coding session in a fresh git worktree of the repository, on its own branch. It makes the change, runs verification checks, pushes its branch and opens a pull request, and its result comes back to this chat. Start multiple independent workers in parallel when subtasks don't touch the same files. Describe the task fully: scope, what to change, why, and how to verify it.",
   input: z.object({
-    repo: z.string().min(1).max(4_096).describe("Absolute path of the repository on this host, or any folder inside it."),
+    repo: z.string().min(1).max(4_096).optional().describe("Absolute path of the repository on this host, or any folder inside it. Omit to use this bot's default working folder."),
     task: z.string().min(1).max(20_000).describe("The full task for the worker."),
     title: z.string().max(80).optional().describe("Concise task title shown under 主对话 (e.g. '新流程 合入 release/test')."),
     branch: z.string().max(200).optional().describe("New branch name. Leave out to have one made from the task."),

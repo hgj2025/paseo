@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { checkWorkerTool, listWorkersTool, messageWorkerTool, setWorkerReports } from "../server/tools/workers";
-import { listManagedSessions, startWorker, WorkerReports } from "../server/workers";
+import { listAllManagedSessions, listManagedSessions, startWorker, WorkerReports } from "../server/workers";
 import { BOT_LABEL } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
 import { ASKED_BY_LABEL } from "../shared/handoff";
@@ -83,6 +83,18 @@ describe("starting a worker", () => {
     // The same chat asking again gets the same branch and creation key.
     await startWorker(f.paseo, bot, "chat-1", { repo, task: "Fix the login bug" });
     expect(f.workspaceCreate.mock.calls[1]![0]).toEqual(f.workspaceCreate.mock.calls[0]![0]);
+  });
+
+  it("defaults repo to bot.cwd when repo is omitted", async () => {
+    const f = paseoFake();
+    const bot = makeBot({ id: "lead", name: "Lead", cwd: repo });
+    const started = await startWorker(f.paseo, bot, "chat-2", { task: "Add unit tests" });
+    expect(started.repo).toBe(repo);
+    expect(f.workspaceCreate).toHaveBeenCalledWith(expect.objectContaining({
+      source: { kind: "worktree", cwd: repo, action: "branch-off", branchName: started.branch },
+    }));
+    const noCwdBot = makeBot({ id: "nocwd", name: "NoCwd", cwd: null });
+    await expect(startWorker(f.paseo, noCwdBot, "chat-2", { task: "Add unit tests" })).rejects.toThrow("working folder");
   });
 
   it("refuses non-repositories, protected branches and option-like names", async () => {
@@ -248,6 +260,13 @@ describe("worker reports", () => {
       expect(await reports.unwatch("scout", "s1")).toBe(true);
       const afterUnwatch = await listManagedSessions(paseo, scout, [scout, helper], [], reports);
       expect(afterUnwatch.map((s) => s.id)).toEqual(["w1", "b1"]);
+      // Aggregated cockpit view includes active local bots and skips archived/remote bots.
+      const archived = makeBot({ id: "old", name: "Old", archived: true });
+      const remote = makeBot({ id: "cloud", name: "Cloud", hostId: "srv_remote" });
+      const all = await listAllManagedSessions(paseo, [scout, helper, archived, remote], [], reports);
+      expect(Object.keys(all).sort()).toEqual(["mock", "scout"]);
+      expect(all.scout!.map((s) => s.id)).toEqual(["w1", "b1"]);
+      expect(all.mock).toEqual([]);
     } finally {
       setWorkerReports(null);
       await reports.stop();

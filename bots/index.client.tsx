@@ -15,6 +15,7 @@ import { HANDOFF_CARD, HandoffCardSchema } from "./shared/handoff";
 import { requestIntent } from "./client/intent";
 import { RoutinesScreen } from "./client/RoutinesScreen";
 import { PaseoBotsSidebar } from "./client/PaseoSidebar";
+import { BotsSidebarHub, type SidebarHubProps } from "./client/BotsSidebarHub";
 import { BackBar } from "./client/library/parts";
 import { useTypeScale } from "./client/typography";
 import { installTooltips } from "./client/ui/Tooltip";
@@ -54,6 +55,15 @@ export default function contribute(client: PluginClientContext) {
     registerBotScreen(client, screen);
   }
   client.addSidebarHeaderItem({ id: "bots", title: "Bots", Component: PaseoBotsSidebar });
+  // Paseo 0.23+ supports plugin-owned sidebar views; register the Bot-primary parallel cockpit.
+  const registerSidebarView = (client as unknown as {
+    addSidebarView?: (contribution: { id: string; title: string; Component: (props: Omit<SidebarHubProps, "openScreen">) => ReactNode }) => void;
+  }).addSidebarView;
+  registerSidebarView?.({
+    id: "bots-cockpit",
+    title: "Bots",
+    Component: (props) => <BotsSidebarHub {...props} openScreen={(input) => client.openScreen(input)} />,
+  });
   const backToBots = () => client.openScreen({ screenId: BOTS_SCREEN });
   // Existing open tabs/bookmarks from the removed settings page return to Bots.
   function PreviousSettingsRoute() {

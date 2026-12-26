@@ -457,6 +457,13 @@ export const managedSessionsRpc = defineRpc({
   output: z.object({ sessions: z.array(ManagedSessionSummarySchema) }),
 });
 
+/** Managed child sessions grouped by botId across all active bots on this host (for sidebar cockpit). */
+export const allManagedSessionsRpc = defineRpc({
+  name: "bots.managed-sessions.all",
+  input: z.object({}),
+  output: z.object({ byBotId: z.record(z.string(), z.array(ManagedSessionSummarySchema)) }),
+});
+
 /** Removes a continued session from the bot's managed child sessions list. */
 export const unwatchSessionRpc = defineRpc({
   name: "bots.managed-sessions.unwatch",

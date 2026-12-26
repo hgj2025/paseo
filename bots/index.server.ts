@@ -28,7 +28,7 @@ import { botSettings, EMPTY_LIBRARY } from "./shared/bot";
 import { permissionSubject, shouldAutoApproveMainChat } from "./shared/rules";
 import { startChat } from "./server/chats";
 import { StewardEvents, StewardshipStore, stewardBlocker } from "./server/stewardship";
-import { listManagedSessions, listWorkers, WorkerReports } from "./server/workers";
+import { listAllManagedSessions, listManagedSessions, listWorkers, WorkerReports } from "./server/workers";
 import { ChannelService, ChannelStore } from "./server/channels";
 import { setDraftService } from "./server/tools/drafts";
 import { setTelemetry } from "./server/tools/stats";
@@ -39,6 +39,7 @@ import { restoreBotModes } from "./server/mode-guard";
 import { PermissionWatchdog } from "./server/permission-watchdog";
 import { summarize } from "./shared/telemetry";
 import {
+  allManagedSessionsRpc,
   commandAllowRpc,
   commandListRpc,
   commandRemoveRpc,
@@ -375,6 +376,11 @@ export default function contribute(server: PluginServerContext) {
     const bot = bots.find((entry) => entry.id === botId);
     if (!bot) return { sessions: [] };
     return { sessions: await listManagedSessions(context.paseo, bot, bots, await stewardships.list(), reports) };
+  });
+  server.handle(allManagedSessionsRpc, async (_input, context) => {
+    attach(context);
+    const bots = await host.bots();
+    return { byBotId: await listAllManagedSessions(context.paseo, bots, await stewardships.list(), reports) };
   });
   server.handle(unwatchSessionRpc, async ({ botId, agentId }, context) => {
     attach(context);
