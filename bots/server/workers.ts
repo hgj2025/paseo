@@ -5,7 +5,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { redactSecrets } from "../shared/activity";
-import { BOT_LABEL, type Bot } from "../shared/bot";
+import { BOT_LABEL, resolveBotRepo, type Bot } from "../shared/bot";
 import { MAIN_CHAT_LABEL, resolveDefaultModel } from "../shared/chat";
 import { ASKED_BY_LABEL } from "../shared/handoff";
 import type { ManagedSessionSummary } from "../shared/rpc";
@@ -69,8 +69,9 @@ async function repositoryRoot(path: string): Promise<string> {
 export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, input: StartWorkerInput): Promise<StartedWorker> {
   const task = input.task.trim();
   if (!task) throw new Error("Describe the task for the worker.");
-  const targetRepo = (input.repo ?? bot.cwd ?? "").trim();
-  if (!targetRepo) throw new Error("Provide repo, or set a default working folder on this bot first.");
+  const resolved = resolveBotRepo(bot, input.repo);
+  if (!resolved) throw new Error("Provide repo, or configure a default working folder or repository on this bot first.");
+  const targetRepo = resolved.path;
   if (input.mode === "in_place") return startInPlace(paseo, bot, chatId, { ...input, repo: targetRepo, task });
   const repo = await repositoryRoot(targetRepo);
   const suffix = createHash("sha256").update(JSON.stringify([chatId, repo, task])).digest("hex").slice(0, 6);
@@ -94,7 +95,7 @@ export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, inp
     config: { provider: `${provider}/${model}` },
     labels: { [WORKER_LABEL]: bot.id },
     metadata: { [WORKER_METADATA]: origin },
-    prompt: workerPrompt({ botName: bot.name, task, repo, branch }),
+    prompt: workerPrompt({ botName: bot.name, task, repo, branch, verifyCommand: resolved.repo?.verifyCommand }),
     title,
   });
   return { workerId: agent.id, workspaceId: workspace.id, branch, repo };

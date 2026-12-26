@@ -31,6 +31,8 @@ function bot(id: string, patch: Partial<Bot> = {}): Bot {
     routines: [],
     playbooks: [],
     cwd: null,
+    domain: "",
+    repos: [],
     pinned: false,
     archived: false,
     createdAt: NOW,

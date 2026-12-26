@@ -880,7 +880,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           onCreate={(start, defaults) => {
             setCreating(false);
             const bot = start?.preset ? botFromPreset(defaultProvider(), start.preset) : newBot(defaultProvider(), start?.template);
-            void addBot(applyDefaults(bot, defaults, defaultProvider()), start ? "overview" : "identity");
+            const initialSection = start?.template?.id === "project-lead" ? "workspace" : start ? "overview" : "workspace";
+            void addBot(applyDefaults(bot, defaults, defaultProvider()), initialSection);
           }}
           onImport={async (json) => {
             const { bots, teams } = await importTeam({ json });

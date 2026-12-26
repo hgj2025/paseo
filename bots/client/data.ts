@@ -79,18 +79,45 @@ export function useAgentProfiles(host: BotHost) {
   });
 }
 
+export interface HostDirectoryOption {
+  id: string;
+  label: string;
+  directory: string;
+  kind: "project" | "workspace";
+}
+
 export function useHostWorkspaces(host: BotHost) {
   return useQuery({
     queryKey: ["paseo-bots", "workspaces", host.key],
     enabled: !!host.api,
     staleTime: 30_000,
-    queryFn: async () => {
+    queryFn: async (): Promise<HostDirectoryOption[]> => {
       const result = await host.api!.workspaces.list();
-      return result.entries.map((workspace) => ({
-        id: workspace.id,
-        label: workspace.title || `${workspace.projectDisplayName} · ${workspace.name}`,
-        directory: workspace.workspaceDirectory ?? workspace.projectRootPath,
-      }));
+      const byPath = new Map<string, HostDirectoryOption>();
+      // Prefer clean project/repository roots first so multi-worktree repos show up cleanly.
+      for (const workspace of result.entries) {
+        const root = workspace.projectRootPath?.trim();
+        if (root && !byPath.has(root)) {
+          byPath.set(root, {
+            id: `proj:${root}`,
+            label: workspace.projectDisplayName || root.split("/").pop() || root,
+            directory: root,
+            kind: "project",
+          });
+        }
+      }
+      for (const workspace of result.entries) {
+        const dir = (workspace.workspaceDirectory ?? workspace.projectRootPath)?.trim();
+        if (dir && !byPath.has(dir)) {
+          byPath.set(dir, {
+            id: workspace.id,
+            label: workspace.title || `${workspace.projectDisplayName} · ${workspace.name}`,
+            directory: dir,
+            kind: "workspace",
+          });
+        }
+      }
+      return [...byPath.values()];
     },
   });
 }

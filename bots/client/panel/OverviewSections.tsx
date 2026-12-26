@@ -78,6 +78,15 @@ export function OverviewSection({ colors, bot, library, groups, localHost, onSet
           <Modal.Content>
             <SettingsCard>
               <SettingsRow label="Does" hint={bot.title || bot.description || "No title yet. Add one under Identity."} />
+              <SettingsRow
+                label="Workspace"
+                hint={[
+                  bot.domain?.trim() ? `业务域：${bot.domain.trim()}` : null,
+                  `主机：${host.label}`,
+                  bot.cwd ? `目录：${bot.cwd}` : host.isLocal ? "目录：默认共享目录" : "目录：未设置",
+                  bot.repos?.length ? `关联仓库：${bot.repos.map((r) => r.name.trim() || r.path.split("/").pop() || r.path).join("、")}` : null,
+                ].filter(Boolean).join("\n")}
+              />
               <SettingsRow label="Team" hint={teamLine(bot, groups)} />
               <SettingsRow label="Can reach" hint={tools.length ? tools.join(", ") : "Only its provider's built-in tools and Paseo's tools"} />
               <SettingsRow label="Runs" hint={bot.routines.length ? bot.routines.map((routine) => `${routine.name}: ${describeSchedule(routine.schedule)}${routine.enabled ? "" : " (paused)"}`).join("\n") : "Only when you message it"} />
@@ -129,6 +138,8 @@ function summarize(before: Bot, after: Bot): string {
     ["contactBots", "contact with other bots"],
     ["cwd", "folder"],
     ["hostId", "host"],
+    ["domain", "business domain"],
+    ["repos", "repositories"],
     ["provider", "provider"],
     ["model", "model"],
     ["modeId", "mode"],

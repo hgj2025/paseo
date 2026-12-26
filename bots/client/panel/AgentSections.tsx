@@ -27,20 +27,16 @@ const ABSOLUTE_PATH = /^(\/|~(\/|$)|[A-Za-z]:[\\/]|\\\\)/;
 
 export function AccessSection(props: PanelProps) {
   const { colors, bot, localHost, onPatch } = props;
-  // A folder or grants already set count as in use, so they show.
-  const [advanced, setAdvanced] = useState(bot.cwd !== null || bot.alwaysAllow.length > 0);
+  // Always show working folder directly; only keep fine-grained MCP grants under Advanced.
+  const [advanced, setAdvanced] = useState(bot.alwaysAllow.length > 0);
   return (
     <>
+      <FolderSection {...props} />
       <PaseoToolsSection colors={colors} bot={bot} localHost={localHost} />
       <LibraryPicker {...props} kind="mcp" title="MCP servers" info="Added on top of the MCP servers the provider already loads. Paseo's own tools are always included. Add and edit servers in Skills & Tools." />
       <AppsPicker colors={colors} bot={bot} localHost={localHost} onPatch={onPatch} />
       <AdvancedToggle colors={colors} open={advanced} onToggle={() => setAdvanced(!advanced)} />
-      {advanced ? (
-        <>
-          <FolderSection {...props} />
-          <GrantsSection {...props} />
-        </>
-      ) : null}
+      {advanced ? <GrantsSection {...props} /> : null}
     </>
   );
 }
@@ -185,11 +181,39 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
   const thinking = model?.thinkingOptions ?? models.find((entry) => entry.isDefault)?.thinkingOptions ?? [];
   const profile = (profiles.data ?? []).find((entry) => entry.provider === bot.provider && (entry.model ?? null) === bot.model);
   const providerPlaceholder = providers.isLoading ? "Loading..." : "Choose a provider";
-  // Another host counts as in use, so it shows.
-  const [advanced, setAdvanced] = useState(bot.hostId !== null);
 
   return (
     <>
+      <SettingsSection title="Where it runs" info="The Paseo host the bot's chats start on, and an agent profile that fills in the settings below.">
+        <SettingsCard>
+          <SettingsSelect
+            label="Host"
+            hint={host.isLocal ? "This host" : undefined}
+            error={host.online ? null : `${host.label} is offline, so its providers can't be listed`}
+            value={bot.hostId ?? ""}
+            options={[
+              { label: localHost.label, value: "" },
+              ...hosts
+                .filter((entry) => entry.serverId !== localHost.id)
+                .map((entry) => ({ label: `${entry.label}${entry.status === "online" ? "" : ` (${entry.status})`}`, value: entry.serverId })),
+            ]}
+            onValueChange={(value) => onPatch({ hostId: value || null, provider: "", model: null, modeId: null, thinkingOptionId: null, cwd: value ? bot.cwd : null })}
+          />
+          {(profiles.data ?? []).length > 0 ? (
+            <SettingsSelect
+              label="Agent profile"
+              hint="Fills in provider, model, mode and thinking"
+              value={profile?.id ?? CUSTOM}
+              options={profiles.data!.map((entry) => ({ label: entry.name, value: entry.id }))}
+              onValueChange={(id) => {
+                const chosen = profiles.data?.find((entry) => entry.id === id);
+                if (chosen) onPatch({ provider: chosen.provider, model: chosen.model ?? null, modeId: chosen.modeId ?? null, thinkingOptionId: chosen.thinkingOptionId ?? null });
+              }}
+            />
+          ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title="Agent" info="The provider and model each new chat and routine run starts with.">
         <SettingsCard>
           <SettingsSelect
@@ -219,39 +243,6 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
           ) : null}
         </SettingsCard>
       </SettingsSection>
-  
-      <AdvancedToggle colors={colors} open={advanced} onToggle={() => setAdvanced(!advanced)} />
-      {advanced ? (
-        <SettingsSection title="Where it runs" info="The Paseo host the bot's chats start on, and an agent profile that fills in the settings above.">
-          <SettingsCard>
-            <SettingsSelect
-              label="Host"
-              hint={host.isLocal ? "This host" : undefined}
-              error={host.online ? null : `${host.label} is offline, so its providers can't be listed`}
-              value={bot.hostId ?? ""}
-              options={[
-                { label: localHost.label, value: "" },
-                ...hosts
-                  .filter((entry) => entry.serverId !== localHost.id)
-                  .map((entry) => ({ label: `${entry.label}${entry.status === "online" ? "" : ` (${entry.status})`}`, value: entry.serverId })),
-              ]}
-              onValueChange={(value) => onPatch({ hostId: value || null, provider: "", model: null, modeId: null, thinkingOptionId: null, cwd: value ? bot.cwd : null })}
-            />
-            {(profiles.data ?? []).length > 0 ? (
-              <SettingsSelect
-                label="Agent profile"
-                hint="Fills in provider, model, mode and thinking"
-                value={profile?.id ?? CUSTOM}
-                options={profiles.data!.map((entry) => ({ label: entry.name, value: entry.id }))}
-                onValueChange={(id) => {
-                  const chosen = profiles.data?.find((entry) => entry.id === id);
-                  if (chosen) onPatch({ provider: chosen.provider, model: chosen.model ?? null, modeId: chosen.modeId ?? null, thinkingOptionId: chosen.thinkingOptionId ?? null });
-                }}
-              />
-            ) : null}
-          </SettingsCard>
-        </SettingsSection>
-      ) : null}
     </>
   );
 }

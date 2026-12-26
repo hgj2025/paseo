@@ -123,7 +123,7 @@ export function BotsSidebarHub({ theme, active, navigation, dismiss, openScreen 
     return map;
   }, [hosts]);
 
-  const { attention, sortedBots, totalRunning } = useMemo(() => {
+  const { attention, groupedBots, hasDomains, totalRunning } = useMemo(() => {
     const attentionList: AttentionEntry[] = [];
     let running = 0;
     for (const bot of bots) {
@@ -158,7 +158,24 @@ export function BotsSidebarHub({ theme, active, navigation, dismiss, openScreen 
       return sessionLatestTimestamp(b, bSessions).localeCompare(sessionLatestTimestamp(a, aSessions));
     });
 
-    return { attention: attentionList, sortedBots: ordered, totalRunning: running };
+    const anyDomain = ordered.some((bot) => Boolean((bot.domain ?? "").trim()));
+    const groups: { domain: string; bots: Bot[] }[] = [];
+    if (!anyDomain) {
+      if (ordered.length > 0) groups.push({ domain: "", bots: ordered });
+    } else {
+      const byDomain = new Map<string, Bot[]>();
+      for (const bot of ordered) {
+        const key = (bot.domain ?? "").trim() || "其他";
+        const bucket = byDomain.get(key);
+        if (bucket) bucket.push(bot);
+        else byDomain.set(key, [bot]);
+      }
+      for (const [domain, list] of byDomain.entries()) {
+        groups.push({ domain, bots: list });
+      }
+    }
+
+    return { attention: attentionList, groupedBots: groups, hasDomains: anyDomain, totalRunning: running };
   }, [bots, byBotId]);
 
   const colors = theme.colors;
@@ -297,11 +314,11 @@ export function BotsSidebarHub({ theme, active, navigation, dismiss, openScreen 
           ) : null}
 
           {/* Empty State */}
-          {settings.status === "ready" && sortedBots.length === 0 ? (
+          {settings.status === "ready" && bots.length === 0 ? (
             <View style={[styles.emptyCard, { backgroundColor: colors.surface1, borderColor: colors.border }]}>
-              <Text style={[styles.emptyTitle, { color: colors.foreground }]}>用 Bot 调度并行项目</Text>
+              <Text style={[styles.emptyTitle, { color: colors.foreground }]}>按业务域用 Bot 并行推进</Text>
               <Text style={[styles.emptyBody, { color: colors.foregroundMuted }]}>
-                给每个仓库建一个「项目大管家 Bot」，在云端/本地用独立工作树同时推进多个任务，只在需要审批或异常时置顶打扰你。
+                为每个业务域建一个「大管家 Bot」，指定主机、主目录和多个关联仓库，并行拉起隔离工作树任务，只在需要审批或异常时置顶提醒你。
               </Text>
               <Pressable
                 accessibilityRole="button"
@@ -313,118 +330,133 @@ export function BotsSidebarHub({ theme, active, navigation, dismiss, openScreen 
                 ]}
               >
                 <Icon name="Plus" size={13} color={colors.foreground} />
-                <Text style={[styles.emptyButtonText, { color: colors.foreground }]}>新建项目 Bot</Text>
+                <Text style={[styles.emptyButtonText, { color: colors.foreground }]}>新建业务域 Bot</Text>
               </Pressable>
             </View>
           ) : null}
 
-          {/* Bot Fleet Tree */}
-          {sortedBots.map((bot) => {
-            const sessions = byBotId[bot.id] ?? [];
-            const waitingCount = sessions.filter((s) => s.waitingForPermission || s.status === "error").length;
-            const runningCount = sessions.filter((s) => isRunning(s.status)).length;
-            const visibleSessions = sessions.slice(0, MAX_SESSIONS_PER_BOT);
-            const overflowCount = Math.max(0, sessions.length - MAX_SESSIONS_PER_BOT);
-            const scopeTag = bot.hostId
-              ? hostLabels.get(bot.hostId) ?? "远程主机"
-              : folderLabel(bot.cwd);
+          {/* Bot Fleet Tree (grouped by business domain when configured) */}
+          {groupedBots.map((group) => (
+            <View key={group.domain || "__default__"} style={styles.domainSection}>
+              {hasDomains ? (
+                <Text numberOfLines={1} style={[styles.domainHeader, { color: colors.foregroundMuted }]}>
+                  {group.domain}
+                </Text>
+              ) : null}
+              {group.bots.map((bot) => {
+                const sessions = byBotId[bot.id] ?? [];
+                const waitingCount = sessions.filter((s) => s.waitingForPermission || s.status === "error").length;
+                const runningCount = sessions.filter((s) => isRunning(s.status)).length;
+                const visibleSessions = sessions.slice(0, MAX_SESSIONS_PER_BOT);
+                const overflowCount = Math.max(0, sessions.length - MAX_SESSIONS_PER_BOT);
+                const repoCount = bot.repos?.length ?? 0;
+                const hostTag = bot.hostId ? (hostLabels.get(bot.hostId) ?? "远程主机") : null;
+                const repoTag =
+                  repoCount > 1
+                    ? `${repoCount} 仓`
+                    : repoCount === 1
+                      ? (bot.repos[0]!.name.trim() || folderLabel(bot.repos[0]!.path))
+                      : folderLabel(bot.cwd);
+                const scopeTag = [hostTag, repoTag].filter(Boolean).join(" · ") || null;
 
-            return (
-              <View key={bot.id} style={styles.botGroup}>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => openBotHome(bot)}
-                  style={(state) => [
-                    styles.botRow,
-                    isInteractiveState(state) && { backgroundColor: colors.surface2 },
-                  ]}
-                >
-                  <Avatar avatar={bot.avatar} size={20} dark={dark} />
-                  <View style={styles.rowMain}>
-                    <View style={styles.botTitleLine}>
-                      <Text numberOfLines={1} style={[styles.botName, { color: colors.foreground }]}>
-                        {bot.name}
-                      </Text>
-                      {scopeTag ? (
-                        <Text numberOfLines={1} style={[styles.scopeTag, { color: colors.foregroundMuted }]}>
-                          {scopeTag}
-                        </Text>
-                      ) : null}
-                    </View>
-                  </View>
-                  <View style={styles.badges}>
-                    {waitingCount > 0 ? (
-                      <View style={[styles.countBadge, { backgroundColor: `${palette.warning}26` }]}>
-                        <Text style={[styles.countBadgeText, { color: palette.warning }]}>!{waitingCount}</Text>
+                return (
+                  <View key={bot.id} style={styles.botGroup}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => openBotHome(bot)}
+                      style={(state) => [
+                        styles.botRow,
+                        isInteractiveState(state) && { backgroundColor: colors.surface2 },
+                      ]}
+                    >
+                      <Avatar avatar={bot.avatar} size={20} dark={dark} />
+                      <View style={styles.rowMain}>
+                        <View style={styles.botTitleLine}>
+                          <Text numberOfLines={1} style={[styles.botName, { color: colors.foreground }]}>
+                            {bot.name}
+                          </Text>
+                          {scopeTag ? (
+                            <Text numberOfLines={1} style={[styles.scopeTag, { color: colors.foregroundMuted }]}>
+                              {scopeTag}
+                            </Text>
+                          ) : null}
+                        </View>
                       </View>
-                    ) : null}
-                    {runningCount > 0 ? (
-                      <View style={[styles.countBadge, { backgroundColor: `${palette.success}22` }]}>
-                        <View style={[styles.miniDot, { backgroundColor: palette.success }]} />
-                        <Text style={[styles.countBadgeText, { color: palette.success }]}>{runningCount}</Text>
+                      <View style={styles.badges}>
+                        {waitingCount > 0 ? (
+                          <View style={[styles.countBadge, { backgroundColor: `${palette.warning}26` }]}>
+                            <Text style={[styles.countBadgeText, { color: palette.warning }]}>!{waitingCount}</Text>
+                          </View>
+                        ) : null}
+                        {runningCount > 0 ? (
+                          <View style={[styles.countBadge, { backgroundColor: `${palette.success}22` }]}>
+                            <View style={[styles.miniDot, { backgroundColor: palette.success }]} />
+                            <Text style={[styles.countBadgeText, { color: palette.success }]}>{runningCount}</Text>
+                          </View>
+                        ) : sessions.length > 0 && waitingCount === 0 ? (
+                          <Text style={[styles.idleCount, { color: colors.foregroundMuted }]}>{sessions.length}</Text>
+                        ) : null}
                       </View>
-                    ) : sessions.length > 0 && waitingCount === 0 ? (
-                      <Text style={[styles.idleCount, { color: colors.foregroundMuted }]}>{sessions.length}</Text>
-                    ) : null}
-                  </View>
-                </Pressable>
+                    </Pressable>
 
-                {visibleSessions.length > 0 ? (
-                  <View style={[styles.workerList, { borderLeftColor: colors.border }]}>
-                    {visibleSessions.map((session) => {
-                      const dotColor = sessionDotColor(session, palette);
-                      const selected = activeAgentId === session.id;
-                      const kindTag = kindShortLabel(session.kind);
-                      const detail = session.waitingForPermission
-                        ? session.permissionSummary || "待批准"
-                        : session.subtitle || kindTag;
-                      return (
-                        <Pressable
-                          key={session.id}
-                          accessibilityRole="button"
-                          onPress={() => openManagedSession(bot, session)}
-                          style={(state) => [
-                            styles.workerRow,
-                            selected && { backgroundColor: colors.surface2 },
-                            isInteractiveState(state) && { backgroundColor: colors.surface2 },
-                          ]}
-                        >
-                          <View style={[styles.dot, { backgroundColor: dotColor }]} />
-                          <View style={styles.rowMain}>
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                styles.workerTitle,
-                                { color: selected || session.waitingForPermission || isRunning(session.status) ? colors.foreground : colors.foregroundMuted },
+                    {visibleSessions.length > 0 ? (
+                      <View style={[styles.workerList, { borderLeftColor: colors.border }]}>
+                        {visibleSessions.map((session) => {
+                          const dotColor = sessionDotColor(session, palette);
+                          const selected = activeAgentId === session.id;
+                          const kindTag = kindShortLabel(session.kind);
+                          const detail = session.waitingForPermission
+                            ? session.permissionSummary || "待批准"
+                            : session.subtitle || kindTag;
+                          return (
+                            <Pressable
+                              key={session.id}
+                              accessibilityRole="button"
+                              onPress={() => openManagedSession(bot, session)}
+                              style={(state) => [
+                                styles.workerRow,
+                                selected && { backgroundColor: colors.surface2 },
+                                isInteractiveState(state) && { backgroundColor: colors.surface2 },
                               ]}
                             >
-                              {session.title}
-                            </Text>
-                            {detail ? (
-                              <Text numberOfLines={1} style={[styles.workerMeta, { color: session.waitingForPermission ? palette.warning : colors.foregroundMuted }]}>
-                                {detail}
-                              </Text>
-                            ) : null}
-                          </View>
-                        </Pressable>
-                      );
-                    })}
-                    {overflowCount > 0 ? (
-                      <Pressable
-                        onPress={() => openBotHome(bot)}
-                        style={(state) => [
-                          styles.moreRow,
-                          isInteractiveState(state) && { backgroundColor: colors.surface2 },
-                        ]}
-                      >
-                        <Text style={[styles.moreText, { color: colors.foregroundMuted }]}>+{overflowCount} 个并行任务…</Text>
-                      </Pressable>
+                              <View style={[styles.dot, { backgroundColor: dotColor }]} />
+                              <View style={styles.rowMain}>
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    styles.workerTitle,
+                                    { color: selected || session.waitingForPermission || isRunning(session.status) ? colors.foreground : colors.foregroundMuted },
+                                  ]}
+                                >
+                                  {session.title}
+                                </Text>
+                                {detail ? (
+                                  <Text numberOfLines={1} style={[styles.workerMeta, { color: session.waitingForPermission ? palette.warning : colors.foregroundMuted }]}>
+                                    {detail}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            </Pressable>
+                          );
+                        })}
+                        {overflowCount > 0 ? (
+                          <Pressable
+                            onPress={() => openBotHome(bot)}
+                            style={(state) => [
+                              styles.moreRow,
+                              isInteractiveState(state) && { backgroundColor: colors.surface2 },
+                            ]}
+                          >
+                            <Text style={[styles.moreText, { color: colors.foregroundMuted }]}>+{overflowCount} 个并行任务…</Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
                     ) : null}
                   </View>
-                ) : null}
-              </View>
-            );
-          })}
+                );
+              })}
+            </View>
+          ))}
         </ScrollView>
       </View>
     </AvatarTheme>
@@ -555,6 +587,18 @@ const styles = StyleSheet.create({
   emptyButtonText: {
     fontSize: 12,
     fontWeight: "500",
+  },
+  domainSection: {
+    gap: 2,
+    marginBottom: 4,
+  },
+  domainHeader: {
+    fontSize: 11,
+    fontWeight: "600",
+    paddingHorizontal: 8,
+    paddingTop: 4,
+    paddingBottom: 2,
+    opacity: 0.85,
   },
   botGroup: {
     gap: 2,

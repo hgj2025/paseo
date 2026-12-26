@@ -13,11 +13,12 @@ import { MemorySection, PlaybooksSection, SkillsSection, SoulSection } from "./K
 import { HistorySection, OverviewSection, UsageSection } from "./OverviewSections";
 import { RoutinesSection } from "./RoutinesSection";
 import { WorkersSection } from "./WorkersSection";
+import { WorkspaceSection } from "./WorkspaceSection";
 import { tooltip } from "../ui/Tooltip";
 
 type Colors = PluginTheme["colors"];
 
-export type SectionId = "overview" | "identity" | "soul" | "skills" | "playbooks" | "memory" | "routines" | "access" | "model" | "permissions" | "history" | "usage";
+export type SectionId = "overview" | "workspace" | "identity" | "soul" | "skills" | "playbooks" | "memory" | "routines" | "access" | "model" | "permissions" | "history" | "usage";
 
 interface SectionEntry {
   id: SectionId;
@@ -37,6 +38,7 @@ const GROUPS: { label: string; sections: SectionEntry[] }[] = [
     label: "Bot",
     sections: [
       { id: "overview", label: "Overview", icon: "LayoutDashboard", rows: ["Set up with the bot", "System prompt"], keywords: "summary setup prompt preview tokens" },
+      { id: "workspace", label: "Workspace & Repos", icon: "FolderGit2", rows: ["业务域", "运行主机 (Host)", "默认工作目录", "关联仓库", "验证命令"], keywords: "domain host server folder directory cwd repo repository git worktree multi-repo 业务域 主机 目录 仓库" },
       { id: "identity", label: "Identity", icon: "IdCard", rows: ["Avatar", "Colour", "Shape", "Image URL", "Name", "Title", "Blurb", "Voice", "Read replies aloud"], keywords: "description picture color face upload generate speech speak tts" },
       { id: "soul", label: "Soul", icon: "ScrollText", rows: ["Standing instructions"], keywords: "system prompt soul behaviour behavior" },
     ],
@@ -182,6 +184,8 @@ function renderSection(id: SectionId, props: PanelProps): ReactNode {
   switch (id) {
     case "overview":
       return <OverviewSection {...props} />;
+    case "workspace":
+      return <WorkspaceSection {...props} />;
     case "identity":
       return <IdentitySection {...props} />;
     case "soul":

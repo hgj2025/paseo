@@ -149,6 +149,22 @@ const BotVoiceSchema = z.object({
 });
 export type BotVoice = z.infer<typeof BotVoiceSchema>;
 
+/** A repository or directory owned by a business-domain bot. */
+export const BotRepoSchema = z.object({
+  id: z.string(),
+  /** Short alias (e.g. "api", "web", "idl"); empty falls back to folder basename. */
+  name: z.string().default(""),
+  /** Absolute path to the repository or folder on the target host. */
+  path: z.string(),
+  /** Optional host override; null inherits the bot's hostId. */
+  hostId: z.string().nullable().default(null),
+  /** Brief responsibility description (e.g. "Go backend service", "IDL contract"). */
+  role: z.string().default(""),
+  /** Verification command workers should run before reporting (e.g. "go test ./..."). */
+  verifyCommand: z.string().default(""),
+});
+export type BotRepo = z.infer<typeof BotRepoSchema>;
+
 export const BotSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -183,6 +199,10 @@ export const BotSchema = z.object({
   playbooks: z.array(PlaybookSchema).default([]),
   /** Working folder. Null means the shared managed folder on the storing host. */
   cwd: z.string().nullable().default(null),
+  /** Business domain / project area this bot owns (e.g. "交易核心", "研发平台"). */
+  domain: z.string().default(""),
+  /** Repositories and directories owned by this bot (supports multi-repo business domains). */
+  repos: z.array(BotRepoSchema).default([]),
   pinned: z.boolean().default(false),
   archived: z.boolean().default(false),
   createdAt: z.string(),
@@ -449,6 +469,44 @@ export function newRoutineId(): string {
   return "rt-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 }
 
+export function newRepoId(): string {
+  return "rp-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+function repoBaseName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
+}
+
+/**
+ * Resolves a worker's target repository from explicit path, configured repo alias,
+ * bot default cwd, or the first configured repo.
+ */
+export function resolveBotRepo(
+  bot: Pick<Bot, "cwd" | "repos">,
+  inputRepo?: string | null,
+): { path: string; repo: BotRepo | null } | null {
+  const repos = bot.repos ?? [];
+  const raw = (inputRepo ?? "").trim();
+  if (!raw) {
+    const fallbackPath = (bot.cwd ?? "").trim() || repos[0]?.path.trim() || "";
+    if (!fallbackPath) return null;
+    const matched = repos.find((entry) => entry.path.trim() === fallbackPath) ?? null;
+    return { path: fallbackPath, repo: matched };
+  }
+  const lowered = raw.toLowerCase();
+  const exactPath = repos.find((entry) => entry.path.trim() === raw);
+  if (exactPath) return { path: exactPath.path.trim(), repo: exactPath };
+  const byAlias = repos.find((entry) => {
+    const alias = entry.name.trim().toLowerCase();
+    const base = repoBaseName(entry.path.trim()).toLowerCase();
+    return (alias && alias === lowered) || base === lowered;
+  });
+  if (byAlias) return { path: byAlias.path.trim(), repo: byAlias };
+  return { path: raw, repo: null };
+}
+
 export interface PromptContext {
   /** MEMORY.md, already trimmed to the injection budget. */
   memory: string;
@@ -489,6 +547,24 @@ export function promptSections(bot: Bot, context: PromptContext): PromptSection[
       title: "Standing instructions",
       text: `BEGIN STANDING INSTRUCTIONS\n${bot.soul.trim()}\nEND STANDING INSTRUCTIONS\nFollow these unless the user asks otherwise in this chat.`,
     });
+  }
+  const domain = (bot.domain ?? "").trim();
+  const repos = (bot.repos ?? []).filter((entry) => entry.path.trim());
+  if (domain || bot.cwd || repos.length > 0) {
+    const lines: string[] = [];
+    if (domain) lines.push(`Business domain: ${domain}`);
+    if (bot.cwd) lines.push(`Default working folder: ${bot.cwd}`);
+    if (repos.length > 0) {
+      lines.push("Associated repositories (you can pass either the alias or full path to start_worker):");
+      for (const repo of repos) {
+        const label = repo.name.trim() || repoBaseName(repo.path.trim());
+        const parts = [`- ${label}: ${repo.path.trim()}`];
+        if (repo.role.trim()) parts.push(`role: ${repo.role.trim()}`);
+        if (repo.verifyCommand.trim()) parts.push(`verify: \`${repo.verifyCommand.trim()}\``);
+        lines.push(parts.join(" | "));
+      }
+    }
+    sections.push({ title: "Workspace & Repos", text: lines.join("\n") });
   }
   if (context.team) sections.push({ title: "Team", text: context.team });
   if (context.memoryPath) {

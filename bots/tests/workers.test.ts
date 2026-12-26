@@ -85,15 +85,29 @@ describe("starting a worker", () => {
     expect(f.workspaceCreate.mock.calls[1]![0]).toEqual(f.workspaceCreate.mock.calls[0]![0]);
   });
 
-  it("defaults repo to bot.cwd when repo is omitted", async () => {
+  it("defaults repo to bot.cwd when repo is omitted, and resolves multi-repo aliases with verifyCommand", async () => {
     const f = paseoFake();
-    const bot = makeBot({ id: "lead", name: "Lead", cwd: repo });
+    const bot = makeBot({
+      id: "lead",
+      name: "Lead",
+      cwd: repo,
+      domain: "交易核心",
+      repos: [
+        { id: "rp-1", name: "api", path: repo, hostId: null, role: "Go 主服务", verifyCommand: "go test ./..." },
+      ],
+    });
     const started = await startWorker(f.paseo, bot, "chat-2", { task: "Add unit tests" });
     expect(started.repo).toBe(repo);
     expect(f.workspaceCreate).toHaveBeenCalledWith(expect.objectContaining({
       source: { kind: "worktree", cwd: repo, action: "branch-off", branchName: started.branch },
     }));
-    const noCwdBot = makeBot({ id: "nocwd", name: "NoCwd", cwd: null });
+    expect(f.agentCreate.mock.calls[0]![0].prompt).toContain("go test ./...");
+
+    const byAlias = await startWorker(f.paseo, { ...bot, cwd: null }, "chat-3", { repo: "API", task: "Fix timeout" });
+    expect(byAlias.repo).toBe(repo);
+    expect(f.agentCreate.mock.calls[1]![0].prompt).toContain("go test ./...");
+
+    const noCwdBot = makeBot({ id: "nocwd", name: "NoCwd", cwd: null, repos: [] });
     await expect(startWorker(f.paseo, noCwdBot, "chat-2", { task: "Add unit tests" })).rejects.toThrow("working folder");
   });
 
