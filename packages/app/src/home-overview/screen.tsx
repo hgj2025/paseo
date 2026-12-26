@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { usePanelStore } from "@/stores/panel-store";
 import { View } from "react-native";
-import { useIsFocused } from "@react-navigation/native";
+import { useIsFocused } from "expo-router/react-navigation";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { HomeOverviewView } from "./view";
 import { useHomeOverview } from "./use-home-overview";
