@@ -15,6 +15,7 @@ export class BotsHost {
   private api: PaseoApi | null = null;
   private readonly listeners = new Set<Listener>();
   private borrowed = false;
+  private owned = false;
   bootstrapError: string | null = null;
   private routineService: RoutineService | null = null;
 
@@ -30,8 +31,10 @@ export class BotsHost {
     return this.routineService;
   }
 
-  attach(paseo: PaseoApi, fallback = false): void {
+  attach(paseo: PaseoApi, fallback = false, owned = false): void {
+    if (this.owned && !owned) return;
     if (fallback && this.borrowed) return;
+    this.owned ||= owned;
     this.borrowed ||= !fallback;
     this.bootstrapError = null;
     if (this.api === paseo) return;

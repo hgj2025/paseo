@@ -115,9 +115,9 @@ export default function contribute(server: PluginServerContext) {
     return state.status === "ready" ? (state.values.library ?? EMPTY_LIBRARY) : EMPTY_LIBRARY;
   };
   const host = new BotsHost(settings);
-  // Paseo 0.23+ provides a daemon-owned service client on PluginServerContext at startup.
+  // Paseo 0.23+ provides a long-lived daemon-owned service client on PluginServerContext at startup.
   const serverPaseo = (server as unknown as { paseo?: PaseoApi }).paseo;
-  if (serverPaseo) host.attach(serverPaseo);
+  if (serverPaseo) host.attach(serverPaseo, false, true);
   const stopInteractions = registerInteractions(server, host);
   const stopHandoffs = registerHandoffs(server, host);
   const stopProposalNotifications = registerProposalNotifications(server, host);
@@ -418,9 +418,11 @@ export default function contribute(server: PluginServerContext) {
       return { type: "allow" } as unknown as void;
     }
     // Defer non-blocking observers so the daemon finishes adding the request to
-    // pendingPermissions before stewards/watchdogs inspect it.
+    // pendingPermissions before stewards/watchdogs inspect it. Use the persistent
+    // service client because hook-scoped `context.paseo` closes when the hook returns.
     const notifyObservers = () => {
-      void reports.onPermission({ agent, request }, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't report a worker permission request", error));
+      const api = host.paseo ?? context.paseo;
+      void reports.onPermission({ agent, request }, api).catch((error: unknown) => console.error("paseo-bots: couldn't report a worker permission request", error));
       void steward.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't record a permission request for a steward", error));
       void channels.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't tell a channel about a permission request", error));
       void watchdog.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't record a pending bot approval", error));
