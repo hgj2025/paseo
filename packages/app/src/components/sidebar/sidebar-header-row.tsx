@@ -4,6 +4,7 @@ import {
   SIDEBAR_ONE_LINE_ROW_HEIGHT,
 } from "@/components/sidebar/sidebar-metrics";
 import {
+  useContext,
   useCallback,
   useMemo,
   useState,
@@ -11,6 +12,9 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
+import MoreHorizontal from "lucide-react-native/icons/ellipsis";
+import { SidebarRailContext } from "./sidebar-rail-context";
+import { RailButton } from "@/home-overview/navigation-rail-view";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import {
@@ -70,6 +74,7 @@ export function SidebarHeaderRow({
   trailing,
   rowRef,
 }: SidebarHeaderRowProps) {
+  const rail = useContext(SidebarRailContext);
   const isCompact = useIsCompactFormFactor();
   const [isHovered, setIsHovered] = useState(false);
   const handlePointerEnter = useCallback(() => setIsHovered(true), []);
@@ -99,6 +104,18 @@ export function SidebarHeaderRow({
       ),
     [right, onPress],
   );
+
+  if (rail) {
+    return (
+      <RailButton
+        icon={icon ?? MoreHorizontal}
+        label={accessibilityLabel ?? label}
+        active={isActive}
+        onPress={onPress}
+        testID={testID ?? "rail-plugin"}
+      />
+    );
+  }
 
   return (
     <View ref={rowRef} collapsable={false} style={getContainerStyle(variant, isCompact)}>

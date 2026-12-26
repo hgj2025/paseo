@@ -3,6 +3,10 @@ import { mcpServer } from "./mcp-server";
 import { pluginSettings } from "./plugin-settings";
 
 export const ko: TranslationResources = {
+  connectionDiagnostics: en.connectionDiagnostics,
+  conversationQuota: en.conversationQuota,
+  mobileHome: en.mobileHome,
+  homeOverview: en.homeOverview,
   schedules: {
     title: "예약 작업",
     active: "활성",

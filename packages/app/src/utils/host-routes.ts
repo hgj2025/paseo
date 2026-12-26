@@ -412,6 +412,10 @@ export function buildHostRootRoute(serverId: string) {
   return `/h/${encodeSegment(normalized)}` as const;
 }
 
+export function buildHomeRoute() {
+  return "/home" as const;
+}
+
 export function buildSchedulesRoute() {
   return "/schedules" as const;
 }

@@ -1,3 +1,6 @@
+import { ConnectionDiagnosticSection } from "@/connection-diagnostics/section";
+import { ArchiveRuleSheet } from "@/session-management/rule-sheet";
+import { useManagementCopy } from "@/session-management/copy";
 import { AppearanceText as Text } from "@/appearance/text";
 import { useHardwareKeyboardPresent } from "@/keyboard";
 import { useAddHost } from "@/hosts/add-host";
@@ -553,38 +556,88 @@ function DiagnosticsSection({
   handlePlaybackTest,
 }: DiagnosticsSectionProps) {
   const { t } = useTranslation();
+  const managementCopy = useManagementCopy();
+  const hosts = useHosts();
+  const [archiveRuleHost, setArchiveRuleHost] = useState<{
+    serverId: string;
+    label: string;
+  } | null>(null);
+  const closeArchiveRules = useCallback(() => setArchiveRuleHost(null), []);
   const openAppDiagnostic = useAppDiagnosticStore((state) => state.open);
   const handlePlayPress = useCallback(() => {
     void handlePlaybackTest();
   }, [handlePlaybackTest]);
   return (
-    <SettingsSection title={t("settings.diagnostics.title")}>
-      <SettingsCard>
-        <SettingsRow
-          label={t("settings.diagnostics.app.rowTitle")}
-          hint={t("settings.diagnostics.app.rowHint")}
-          testID="app-diagnostic-row"
-        >
-          <Button variant="secondary" onPress={openAppDiagnostic}>
-            {t("settings.diagnostics.app.run")}
-          </Button>
-        </SettingsRow>
-        <SettingsRow
-          label={t("settings.diagnostics.testAudio")}
-          hint={playbackTestResult ?? undefined}
-        >
-          <Button
-            variant="secondary"
-            onPress={handlePlayPress}
-            disabled={!voiceAudioEngine || isPlaybackTestRunning}
+    <>
+      <ConnectionDiagnosticSection />
+      <SettingsSection title={t("settings.diagnostics.title")}>
+        <SettingsCard>
+          {hosts.map((host) => (
+            <ArchiveRuleHostRow
+              key={host.serverId}
+              serverId={host.serverId}
+              label={host.label || host.serverId}
+              title={managementCopy.automatic}
+              hint={managementCopy.runHint}
+              onOpen={setArchiveRuleHost}
+            />
+          ))}
+          <SettingsRow
+            label={t("settings.diagnostics.app.rowTitle")}
+            hint={t("settings.diagnostics.app.rowHint")}
+            testID="app-diagnostic-row"
           >
-            {isPlaybackTestRunning
-              ? t("settings.diagnostics.playing")
-              : t("settings.diagnostics.playTest")}
-          </Button>
-        </SettingsRow>
-      </SettingsCard>
-    </SettingsSection>
+            <Button variant="secondary" onPress={openAppDiagnostic}>
+              {t("settings.diagnostics.app.run")}
+            </Button>
+          </SettingsRow>
+          <SettingsRow
+            label={t("settings.diagnostics.testAudio")}
+            hint={playbackTestResult ?? undefined}
+          >
+            <Button
+              variant="secondary"
+              onPress={handlePlayPress}
+              disabled={!voiceAudioEngine || isPlaybackTestRunning}
+            >
+              {isPlaybackTestRunning
+                ? t("settings.diagnostics.playing")
+                : t("settings.diagnostics.playTest")}
+            </Button>
+          </SettingsRow>
+        </SettingsCard>
+      </SettingsSection>
+      {archiveRuleHost ? (
+        <ArchiveRuleSheet
+          serverId={archiveRuleHost.serverId}
+          hostName={archiveRuleHost.label}
+          onClose={closeArchiveRules}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function ArchiveRuleHostRow({
+  serverId,
+  label,
+  title,
+  hint,
+  onOpen,
+}: {
+  serverId: string;
+  label: string;
+  title: string;
+  hint: string;
+  onOpen: (host: { serverId: string; label: string }) => void;
+}) {
+  const handleOpen = useCallback(() => onOpen({ serverId, label }), [label, onOpen, serverId]);
+  return (
+    <SettingsRow label={`${title} · ${label}`} hint={hint} testID={`archive-rule-row-${serverId}`}>
+      <Button variant="secondary" onPress={handleOpen}>
+        {title}
+      </Button>
+    </SettingsRow>
   );
 }
 

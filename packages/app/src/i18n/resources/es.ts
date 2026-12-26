@@ -3,6 +3,10 @@ import { mcpServer } from "./mcp-server";
 import { pluginSettings } from "./plugin-settings";
 
 export const es: TranslationResources = {
+  connectionDiagnostics: en.connectionDiagnostics,
+  conversationQuota: en.conversationQuota,
+  mobileHome: en.mobileHome,
+  homeOverview: en.homeOverview,
   schedules: {
     title: "Programaciones",
     active: "Activas",

@@ -69,7 +69,11 @@ function areAppChromeRouteSlicesEqual(a: AppChromeRouteSlice, b: AppChromeRouteS
 function selectAppChromeRouteSlice(location: RouteLocation): AppChromeRouteSlice {
   return {
     routeServerId: location.routeServerId,
-    isAppWide: location.isNewWorkspaceRoute || location.isSchedulesRoute || location.isPluginsRoute,
+    isAppWide:
+      location.isNewWorkspaceRoute ||
+      location.isHomeRoute ||
+      location.isSchedulesRoute ||
+      location.isPluginsRoute,
     isSettings: location.isSettingsRoute,
   };
 }

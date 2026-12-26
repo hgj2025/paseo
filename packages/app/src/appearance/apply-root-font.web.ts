@@ -10,6 +10,7 @@
 // KaTeX math containers carry `role="math"` and `.katex` and keep KaTeX font faces.
 const STYLE_ID = "paseo-ui-font";
 const RULE =
+  ":is(#root, #overlay-root){-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility;}" +
   ':is(#root, #overlay-root) *:not([data-pmono]):not([data-pmono] *):not([role="math"]):not([role="math"] *):not(.katex):not(.katex *){font-family:var(--paseo-ui-font);}';
 
 export function applyRootUiFont(uiFontStack: string): void {

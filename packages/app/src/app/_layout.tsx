@@ -1,3 +1,5 @@
+import { SessionArchiveCoordinator } from "@/session-management/runtime";
+import { DesktopNavigationRail } from "@/home-overview/navigation-rail";
 import { useHardwareKeyboardPresent } from "@/keyboard";
 import { LaunchScreen, useNativeSplashLaunchCommit } from "@/native-splash";
 import {
@@ -87,7 +89,7 @@ import {
   useIsCompactFormFactor,
 } from "@/constants/layout";
 import { resolveSidebarActivity } from "@/components/desktop-sidebar-layout";
-import { isWeb } from "@/constants/platform";
+import { getIsElectronMac, isWeb } from "@/constants/platform";
 import { HorizontalScrollProvider } from "@/contexts/horizontal-scroll-context";
 import { SessionProvider } from "@/contexts/session-context";
 import { SidebarCalloutProvider } from "@/contexts/sidebar-callout-context";
@@ -524,8 +526,14 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
   if (isWeb) {
     themedSidebarChrome = <AppearanceStyleBoundary>{sidebarChrome}</AppearanceStyleBoundary>;
   }
+  const navigationRailVisible =
+    getIsElectronMac() &&
+    !isCompactLayout &&
+    !isWorkspaceFocusModeEnabled &&
+    (chromeEnabled || isSettingsRoute);
   const workspaceChrome = (
     <WindowLayoutSurface compact={isCompactLayout} style={rowStyle}>
+      {navigationRailVisible ? <DesktopNavigationRail /> : null}
       <RegionSlot geometry={layout.leading} testID="leading-region-slot">
         <WindowChromeRegion corners={sidebarCorners}>{themedSidebarChrome}</WindowChromeRegion>
       </RegionSlot>
@@ -591,6 +599,7 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
         <WorkspaceSetupDialog />
         <KeyboardShortcutsDialog />
         <AppDiagnosticHost />
+        <SessionArchiveCoordinator />
         <ChangelogHost />
         <QuittingOverlay />
       </AppearanceStyleBoundary>

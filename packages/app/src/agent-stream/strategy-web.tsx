@@ -29,6 +29,7 @@ import { estimateStreamItemHeight } from "./web-virtualization";
 import { createReadingAnchor } from "./reading-anchor";
 import type { StreamRenderInput, StreamStrategy, StreamViewportHandle } from "./strategy";
 import { useRevisedHistoryRows } from "./history-row-revision";
+import { useStreamContentWidth } from "./use-stream-content-width";
 import { createStreamStrategy } from "./strategy";
 import {
   isHistoryStartLoadingOperation,
@@ -590,9 +591,13 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     );
     return indexes.length > 0 ? indexes : null;
   }, [chatFindMessageId, segments.historyVirtualized]);
+  const observedContentWidth = useStreamContentWidth(rowsHostRef, isActive);
   const readContentWidth = useStableEvent(() => {
     const available = rowsHostRef.current?.getBoundingClientRect().width;
-    return available ? Math.min(available, contentMaxWidth ?? available) : contentMaxWidth;
+    const effectiveAvailable = available && available > 0 ? available : observedContentWidth;
+    return effectiveAvailable
+      ? Math.min(effectiveAvailable, contentMaxWidth ?? effectiveAvailable)
+      : contentMaxWidth;
   });
   const rowVirtualizerRef = useRef<Virtualizer<HTMLElement, Element> | null>(null);
   const rangeExtractor = useCallback(

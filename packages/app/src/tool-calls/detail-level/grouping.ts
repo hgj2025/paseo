@@ -1,3 +1,4 @@
+import { toolCallDisplayOutcome } from "../outcome";
 import { isTurnTrigger, isTurnBoundary } from "@/agent-stream/turn-membership";
 import type { ToolCallDetail, McpToolIdentity } from "@getpaseo/protocol/agent-types";
 import {
@@ -81,7 +82,18 @@ export function isGroupableToolCall(
     return false;
   }
   const descriptor = describeToolCall(item);
-  return descriptor.detail.type !== "plan" && descriptor.name.trim().toLowerCase() !== "speak";
+  return (
+    !toolCallDisplayOutcome(descriptor).noMatches &&
+    descriptor.status !== "failed" &&
+    descriptor.status !== "canceled" &&
+    !descriptor.error &&
+    descriptor.detail.type !== "plan" &&
+    descriptor.name.trim().toLowerCase() !== "speak"
+  );
+}
+
+function isBlankAssistantMessage(item: StreamItem): boolean {
+  return item.kind === "assistant_message" && item.text.trim().length === 0;
 }
 
 function createRun(calls: readonly GroupableItem[], isSealed: boolean): ToolCallRun {
@@ -142,6 +154,9 @@ export function prepareGroupedHistory<TGroup>(input: {
       !isTurnBoundary(pending.at(-1) ?? null, item)
     ) {
       pending.push(item);
+      continue;
+    }
+    if (pending.length > 0 && isBlankAssistantMessage(item)) {
       continue;
     }
     appendRun({
@@ -206,7 +221,13 @@ export function groupLiveToolCalls<TGroup>(input: {
     pendingIncludesHead = false;
   };
 
+  let skippedBlankHeadItem = false;
+
   for (const item of input.head) {
+    if (pending.length > 0 && isBlankAssistantMessage(item)) {
+      skippedBlankHeadItem = true;
+      continue;
+    }
     if (isTurnBoundary(pending.at(-1) ?? null, item)) {
       flush(true);
     }
@@ -232,7 +253,7 @@ export function groupLiveToolCalls<TGroup>(input: {
   if (liveGroups.size === 0) {
     return {
       tail,
-      head: input.head,
+      head: skippedBlankHeadItem ? head : input.head,
       groupsByHostId: input.history.groupsByHostId,
       historyGroupUpdatesByHostId: EMPTY_GROUPS,
     };

@@ -26,6 +26,7 @@ export interface RouteLocation {
   readonly isSettingsRoute: boolean;
   readonly isSettingsRoot: boolean;
   readonly isNewWorkspaceRoute: boolean;
+  readonly isHomeRoute: boolean;
   readonly isSchedulesRoute: boolean;
   readonly isPluginsRoute: boolean;
   readonly atStartupIndex: boolean;
@@ -43,6 +44,7 @@ export const EMPTY_ROUTE_LOCATION: RouteLocation = Object.freeze({
   isSettingsRoute: false,
   isSettingsRoot: false,
   isNewWorkspaceRoute: false,
+  isHomeRoute: false,
   isSchedulesRoute: false,
   isPluginsRoute: false,
   atStartupIndex: true,
@@ -194,6 +196,7 @@ export function deriveRouteLocationFromPathname(
   const isSettingsRoute = isSettingsPathname(pathname);
   const isSettingsRoot = pathname === "/settings";
   const isNewWorkspaceRoute = pathname === "/new";
+  const isHomeRoute = pathname === "/home";
   const isSchedulesRoute = pathname === "/schedules";
   const isPluginsRoute = isPluginsPathname(pathname);
   const atStartupIndex = pathname === "/" || STARTUP_HOST_INDEX_PATTERN.test(pathname);
@@ -210,6 +213,7 @@ export function deriveRouteLocationFromPathname(
     isSettingsRoute,
     isSettingsRoot,
     isNewWorkspaceRoute,
+    isHomeRoute,
     isSchedulesRoute,
     isPluginsRoute,
     atStartupIndex,

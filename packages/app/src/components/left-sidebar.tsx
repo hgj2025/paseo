@@ -1,4 +1,7 @@
 import { CompactSidebarTopChrome } from "./desktop/compact-sidebar-top-chrome";
+import { MobileHostTabs } from "@/components/sidebar/mobile-host-tabs";
+import { ActiveSessionSidebar } from "@/home-overview/sidebar";
+import { useHosts } from "@/runtime/host-runtime";
 import { router } from "expo-router";
 import { SidebarViewSlot, useIsDefaultSidebarViewShown } from "@/plugins/sidebar-view";
 import { useAddHost } from "@/hosts/add-host";
@@ -66,7 +69,7 @@ import { useEdgeResize } from "@/components/resize-handle";
 import { DensityIcon } from "@/components/ui/density-icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HEADER_INNER_HEIGHT, useIsCompactFormFactor } from "@/constants/layout";
-import { isNative as platformIsNative } from "@/constants/platform";
+import { getIsElectronMac, isNative as platformIsNative } from "@/constants/platform";
 import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import { useOpenAddProject } from "@/hooks/use-open-add-project";
 import { useImportSession } from "@/hooks/use-import-session";
@@ -364,7 +367,25 @@ export const LeftSidebar = memo(function LeftSidebar({ active }: { active: boole
     ],
   );
 
-  const hasDesktopNavRows = useVisibleSidebarNavItems().length > 0;
+  const hosts = useHosts();
+  const hostFilters = useSidebarViewStore((state) => state.hostFilters);
+  const focusHost = useSidebarViewStore((state) => state.focusHost);
+  const clearHostFilters = useSidebarViewStore((state) => state.clearHostFilters);
+  const selectedHostId = hostFilters.length === 1 ? (hostFilters[0] ?? null) : null;
+  const selectHost = useCallback(
+    (serverId: string | null) => {
+      if (serverId === null) {
+        clearHostFilters();
+      } else {
+        focusHost(serverId);
+      }
+    },
+    [clearHostFilters, focusHost],
+  );
+  const showActiveTab = hosts.length > 0 && selectedHostId === null;
+
+  const visibleNavItems = useVisibleSidebarNavItems();
+  const hasDesktopNavRows = !getIsElectronMac() && visibleNavItems.length > 0;
   let desktopTopScrimHeight = 0;
   if (!isCompactLayout) {
     desktopTopScrimHeight = hasDesktopNavRows ? SPACING[2] : SPACING[4];
@@ -378,11 +399,24 @@ export const LeftSidebar = memo(function LeftSidebar({ active }: { active: boole
       }
       return (
         <>
-          {!isCompactLayout ? <DesktopSidebarNavRows onBeforeNavigate={closeSidebar} /> : null}
+          {!isCompactLayout && !getIsElectronMac() ? (
+            <DesktopSidebarNavRows onBeforeNavigate={closeSidebar} />
+          ) : null}
+
+          {hosts.length > 0 ? (
+            <MobileHostTabs
+              desktop={!isCompactLayout}
+              hosts={hosts}
+              selectedHostId={selectedHostId}
+              onSelect={selectHost}
+            />
+          ) : null}
 
           <SidebarListTopScrimProvider height={desktopTopScrimHeight}>
             <SidebarWorkspaceBody
               active={active}
+              isCompact={isCompactLayout}
+              showActiveTab={showActiveTab}
               closeSidebar={closeSidebar}
               leading={listLeading}
               onAddProject={handleOpenProject}
@@ -424,9 +458,13 @@ export const LeftSidebar = memo(function LeftSidebar({ active }: { active: boole
       handleSchedules,
       handleSettings,
       hasDesktopNavRows,
+      hosts,
       isCompactLayout,
       labels,
       openImportSession,
+      selectHost,
+      selectedHostId,
+      showActiveTab,
     ],
   );
 
@@ -498,6 +536,8 @@ function SidebarSelectionHostConnector({
 
 function SidebarWorkspaceBody({
   active,
+  isCompact,
+  showActiveTab,
   closeSidebar,
   leading,
   onAddProject,
@@ -505,6 +545,8 @@ function SidebarWorkspaceBody({
   parentGestureRef,
 }: Pick<SidebarWorkspaceListProps, "onAddProject" | "onImportSession" | "parentGestureRef"> & {
   active: boolean;
+  isCompact: boolean;
+  showActiveTab: boolean;
   closeSidebar: () => void;
   leading: ReactNode;
 }) {
@@ -513,25 +555,34 @@ function SidebarWorkspaceBody({
 
   const showSkeleton = isInitialLoad && !hasActiveHostFilter;
 
+  let bodyContent: ReactNode;
+  if (showActiveTab && active) {
+    bodyContent = <ActiveSessionSidebar fill compact={isCompact} onBeforeNavigate={closeSidebar} />;
+  } else if (showSkeleton) {
+    bodyContent = (
+      <>
+        {leading}
+        <SidebarToastStage>
+          <SidebarAgentListSkeleton />
+        </SidebarToastStage>
+      </>
+    );
+  } else {
+    bodyContent = (
+      <SidebarWorkspaceList
+        leading={leading}
+        onAddProject={onAddProject}
+        onImportSession={onImportSession}
+        parentGestureRef={parentGestureRef}
+        onBeforeCreateNavigate={closeSidebar}
+      />
+    );
+  }
+
   return (
     <SidebarViewSlot dismiss={closeSidebar} aboveReplacement={leading}>
       <SidebarToastRegion active={active}>
-        {showSkeleton ? (
-          <>
-            {leading}
-            <SidebarToastStage>
-              <SidebarAgentListSkeleton />
-            </SidebarToastStage>
-          </>
-        ) : (
-          <SidebarWorkspaceList
-            leading={leading}
-            onAddProject={onAddProject}
-            onImportSession={onImportSession}
-            parentGestureRef={parentGestureRef}
-            onBeforeCreateNavigate={closeSidebar}
-          />
-        )}
+        {bodyContent}
         <SidebarSelectionHostConnector active={active} entriesStore={entriesStore} />
       </SidebarToastRegion>
     </SidebarViewSlot>

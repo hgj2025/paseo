@@ -17,6 +17,8 @@ interface SidebarNavRowProps {
 interface SidebarNavRowsProps extends SidebarNavRowProps {
   /** Style for the group wrapper, which the sidebar owns. */
   style?: StyleProp<ViewStyle>;
+  /** Plugin IDs omitted from this row list (e.g. pinned elsewhere on the rail). */
+  excludePluginIds?: readonly string[];
 }
 
 /** The top-level plugin items the user keeps visible, in display order. */
@@ -30,15 +32,22 @@ export function useVisibleSidebarNavItems() {
  * `sidebarNavItems` preference. Renders nothing — not even the group wrapper —
  * when no plugin items are visible.
  */
-export function SidebarNavRows({ style, onBeforeNavigate }: SidebarNavRowsProps) {
+export function SidebarNavRows({ style, onBeforeNavigate, excludePluginIds }: SidebarNavRowsProps) {
   const visibleItems = useVisibleSidebarNavItems();
+  const items = useMemo(
+    () =>
+      excludePluginIds?.length
+        ? visibleItems.filter((item) => !excludePluginIds.includes(item.group.pluginId))
+        : visibleItems,
+    [excludePluginIds, visibleItems],
+  );
   const groupRef = useRef<View | null>(null);
 
-  if (visibleItems.length === 0) return null;
+  if (items.length === 0) return null;
 
   return (
     <View ref={groupRef} collapsable={false} style={style}>
-      {visibleItems.map((item) => (
+      {items.map((item) => (
         <PluginSidebarItem
           key={item.key}
           group={item.group}

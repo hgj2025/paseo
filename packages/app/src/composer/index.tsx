@@ -1,3 +1,4 @@
+import { ConversationQuotaBar } from "@/usage/conversation-quota-bar";
 import {
   useComposerEditingSession,
   useComposerFullscreen,
@@ -2546,6 +2547,14 @@ function ComposerContentImpl({
                 {pluginAttachments.picker}
               </ComposerAutocompleteBinding>
             </ComposerInputCap>
+            {!isFullscreen && hasAgent ? (
+              <ConversationQuotaBar
+                key={`${serverId}:${agentId}`}
+                serverId={serverId}
+                agentId={agentId}
+                model={agentState.model}
+              />
+            ) : null}
           </View>
         </View>
       </View>

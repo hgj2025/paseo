@@ -65,6 +65,7 @@ export const ChatOutlineRail = memo(function ChatOutlineRail({
   activePrompt,
   onJumpToPrompt,
 }: ChatOutlineRailProps) {
+  const [railHovered, setRailHovered] = useState(false);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
   const [isListOpen, setIsListOpen] = useState(false);
@@ -207,6 +208,7 @@ export const ChatOutlineRail = memo(function ChatOutlineRail({
 
   const handlePointerEnterRail = useCallback(
     (event: RNPointerEvent) => {
+      setRailHovered(true);
       const pointerType = event.nativeEvent.pointerType || "mouse";
       if (pointerType === "touch") return;
       if (isLong) {
@@ -234,6 +236,7 @@ export const ChatOutlineRail = memo(function ChatOutlineRail({
   );
 
   const handlePointerLeaveRail = useCallback(() => {
+    setRailHovered(false);
     if (!isLong) {
       hoverIntent.leave();
       return;
@@ -412,7 +415,11 @@ export const ChatOutlineRail = memo(function ChatOutlineRail({
     <>
       <View
         ref={railRef}
-        style={isLong ? styles.railCapped : styles.rail}
+        style={[
+          isLong ? styles.railCapped : styles.rail,
+          !(railHovered || focusedIndex !== null || focusedTickIndex !== null || isListOpen) &&
+            styles.railResting,
+        ]}
         role="tablist"
         testID="chat-outline-rail"
         onPointerDown={handlePointerDownRail}
@@ -589,6 +596,9 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
     zIndex: 2,
+  },
+  railResting: {
+    opacity: 0,
   },
   // Slots tile the rail with no gaps, so every pixel of the column belongs to a prompt even
   // when a long conversation squeezes them well below their resting height.

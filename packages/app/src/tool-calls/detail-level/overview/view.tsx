@@ -2,6 +2,7 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, type ReactNode } 
 import { ScrollView } from "react-native";
 import Wrench from "lucide-react-native/icons/wrench";
 import { StyleSheet } from "react-native-unistyles";
+import { useTranslation } from "react-i18next";
 import type { ToolCallDetail } from "@getpaseo/protocol/agent-types";
 import { useDisclosureHold } from "@/agent-stream/disclosure";
 import { IndentRail } from "@/components/indent-rail";
@@ -19,6 +20,7 @@ import type { StreamItem, ThoughtItem, ToolCallItem } from "@/types/stream";
 import { describeToolCall } from "../grouping";
 import { useOverviewSummaryLabel } from "./label";
 import type { OverviewSummary, OverviewToolCallGroup } from "./model";
+import { buildOverviewPreview, type OverviewPreview } from "./preview";
 import { OverviewToolCallGroupSheet } from "./sheet";
 
 export const TOOL_CALL_RUN_DETAIL_MAX_HEIGHT = 400;
@@ -74,9 +76,28 @@ function getLoneItemDescriptor(item: ToolCallItem | ThoughtItem, revealedThought
   };
 }
 
+function resolveLoneSecondaryLabel(
+  toolName: string,
+  isExpandedInline: boolean,
+  noMatches: boolean,
+  noMatchesLabel: string,
+  summary: string | undefined,
+): string | undefined {
+  if (noMatches) {
+    return `${noMatchesLabel} · ${summary ?? ""}`;
+  }
+  if (isExpandedInline && toolName.trim().toLowerCase() === "thinking") {
+    return undefined;
+  }
+  return summary;
+}
+
 function resolveBadgeDisplay(input: {
   group: OverviewToolCallGroup | undefined;
+  groupPreview: OverviewPreview | null;
   aggregateSummary: string;
+  isExpandedInline: boolean;
+  noMatchesLabel: string;
   loneDescriptor: ReturnType<typeof getLoneItemDescriptor>;
   lonePresentation: ToolCallRowPresentation;
 }) {
@@ -84,7 +105,7 @@ function resolveBadgeDisplay(input: {
     return {
       testID: "tool-call-group",
       label: input.aggregateSummary,
-      secondaryLabel: undefined,
+      secondaryLabel: input.groupPreview?.secondaryLabel,
       renderQualifier: undefined,
       icon: Wrench,
       isLoading: input.group.isLoading,
@@ -95,12 +116,18 @@ function resolveBadgeDisplay(input: {
   return {
     testID: "tool-call-badge",
     label: input.lonePresentation.displayName,
-    secondaryLabel: input.lonePresentation.summary,
+    secondaryLabel: resolveLoneSecondaryLabel(
+      input.loneDescriptor.toolName,
+      input.isExpandedInline,
+      input.lonePresentation.noMatches,
+      input.noMatchesLabel,
+      input.lonePresentation.summary,
+    ),
     renderQualifier: input.lonePresentation.renderQualifier,
     icon: input.lonePresentation.icon,
     isLoading:
       input.loneDescriptor.status === "running" || input.loneDescriptor.status === "executing",
-    isError: input.loneDescriptor.status === "failed",
+    isError: input.lonePresentation.status === "failed",
     canOpenDetails: input.lonePresentation.canOpenDetails,
   };
 }
@@ -131,11 +158,23 @@ function useToolCallRunPresentation(input: {
     cwd,
   });
   const aggregateSummary = useOverviewSummaryLabel(group?.summary ?? EMPTY_SUMMARY);
+  const groupPreview = useMemo(
+    () => (group ? buildOverviewPreview(group.run, cwd) : null),
+    [group, cwd],
+  );
   return {
     loneDescriptor,
     lonePresentation,
     aggregateSummary,
+    groupPreview,
   };
+}
+
+function resolveOpenFilePath(
+  groupPreview: OverviewPreview | null,
+  lonePresentation: ToolCallRowPresentation,
+): string | null {
+  return groupPreview ? (groupPreview.openFilePath ?? null) : lonePresentation.openFilePath;
 }
 
 /**
@@ -143,6 +182,39 @@ function useToolCallRunPresentation(input: {
  * (or thought) grows into a multi-call group, preserving card geometry, hover/shimmer state, and
  * any expanded tool details inside.
  */
+function renderRunDetails(input: {
+  shouldRenderInline: boolean;
+  isGrouped: boolean;
+  latestCallId: string;
+  hasExpandedEarlierCall: boolean;
+  children: ReactNode;
+  loneDescriptor: ReturnType<typeof getLoneItemDescriptor>;
+  lonePresentation: ToolCallRowPresentation;
+}) {
+  if (!input.shouldRenderInline) return null;
+  if (input.isGrouped) {
+    return (
+      <InlineGroupDetails
+        latestCallId={input.latestCallId}
+        hasExpandedEarlierCall={input.hasExpandedEarlierCall}
+      >
+        {input.children}
+      </InlineGroupDetails>
+    );
+  }
+  return (
+    <ToolCallDetailsContent
+      borderless
+      toolName={input.loneDescriptor.toolName}
+      mcp={input.loneDescriptor.mcp}
+      detail={input.lonePresentation.detail}
+      errorText={input.lonePresentation.errorText}
+      maxHeight={TOOL_CALL_RUN_DETAIL_MAX_HEIGHT}
+      showLoadingSkeleton={input.lonePresentation.isLoadingDetails}
+    />
+  );
+}
+
 export const ToolCallRunRow = memo(function ToolCallRunRow({
   item,
   group,
@@ -156,6 +228,7 @@ export const ToolCallRunRow = memo(function ToolCallRunRow({
   onInlineDetailsExpandedChangeByItemId,
   children,
 }: ToolCallRunRowProps) {
+  const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
   const hold = useDisclosureHold();
   const { openToolCall } = useToolCallSheet();
@@ -167,12 +240,13 @@ export const ToolCallRunRow = memo(function ToolCallRunRow({
     standalone: true,
   });
 
-  const { loneDescriptor, lonePresentation, aggregateSummary } = useToolCallRunPresentation({
-    item,
-    group,
-    cwd,
-    serverId,
-  });
+  const { loneDescriptor, lonePresentation, aggregateSummary, groupPreview } =
+    useToolCallRunPresentation({
+      item,
+      group,
+      cwd,
+      serverId,
+    });
 
   const isGrouped = group !== undefined;
   const isThoughtForceInline = !isGrouped && item.kind === "thought" && autoExpandReasoning;
@@ -191,12 +265,11 @@ export const ToolCallRunRow = memo(function ToolCallRunRow({
     };
   }, [item.id, onInlineDetailsExpandedChangeByItemId]);
 
-  const handleOpenFile = useMemo(() => {
-    if (isGrouped) return undefined;
-    const openFilePath = lonePresentation.openFilePath;
-    if (!openFilePath || !onOpenFilePath) return undefined;
-    return () => onOpenFilePath(openFilePath);
-  }, [isGrouped, lonePresentation.openFilePath, onOpenFilePath]);
+  const openFilePath = resolveOpenFilePath(groupPreview, lonePresentation);
+  const handleOpenFile = useMemo(
+    () => (openFilePath && onOpenFilePath ? () => onOpenFilePath(openFilePath) : undefined),
+    [openFilePath, onOpenFilePath],
+  );
 
   const groupId = group?.run.id ?? item.id;
   const handleToggle = useCallback(() => {
@@ -249,45 +322,34 @@ export const ToolCallRunRow = memo(function ToolCallRunRow({
     : false;
   const latestCallId = group?.run.latest.id ?? item.id;
 
-  const renderDetails = useCallback(() => {
-    if (!shouldRenderInline) return null;
-    if (isGrouped) {
-      return (
-        <InlineGroupDetails
-          latestCallId={latestCallId}
-          hasExpandedEarlierCall={hasExpandedEarlierCall}
-        >
-          {children}
-        </InlineGroupDetails>
-      );
-    }
-    return (
-      <ToolCallDetailsContent
-        borderless
-        toolName={loneDescriptor.toolName}
-        mcp={loneDescriptor.mcp}
-        detail={lonePresentation.detail}
-        errorText={lonePresentation.errorText}
-        maxHeight={TOOL_CALL_RUN_DETAIL_MAX_HEIGHT}
-        showLoadingSkeleton={lonePresentation.isLoadingDetails}
-      />
-    );
-  }, [
-    children,
-    hasExpandedEarlierCall,
-    isGrouped,
-    latestCallId,
-    loneDescriptor.mcp,
-    loneDescriptor.toolName,
-    lonePresentation.detail,
-    lonePresentation.errorText,
-    lonePresentation.isLoadingDetails,
-    shouldRenderInline,
-  ]);
+  const renderDetails = useCallback(
+    () =>
+      renderRunDetails({
+        shouldRenderInline,
+        isGrouped,
+        latestCallId,
+        hasExpandedEarlierCall,
+        children,
+        loneDescriptor,
+        lonePresentation,
+      }),
+    [
+      children,
+      hasExpandedEarlierCall,
+      isGrouped,
+      latestCallId,
+      loneDescriptor,
+      lonePresentation,
+      shouldRenderInline,
+    ],
+  );
 
   const badge = resolveBadgeDisplay({
     group,
+    groupPreview,
     aggregateSummary,
+    isExpandedInline: isInlineLoneExpanded,
+    noMatchesLabel: t("paneFind.noMatches"),
     loneDescriptor,
     lonePresentation,
   });

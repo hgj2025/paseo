@@ -313,7 +313,11 @@ export function useUsageHostReports({ serverId, shouldPoll = false }: UsageHostR
  * Fetched while either is mounted, so only while it is open. Kept in the cache between opens, so
  * the first frame of a reopen shows them while its own request refreshes them.
  */
-export function useAgentUsage(serverId: string, agentId: string): AgentUsageView {
+export function useAgentUsage(
+  serverId: string,
+  agentId: string,
+  options: { active?: boolean; poll?: boolean } = {},
+): AgentUsageView {
   const queryClient = useQueryClient();
   const canReport = useHostReportsUsage(serverId);
   const usageScopeKey = useAgentUsageScopeKey(serverId, agentId);
@@ -323,7 +327,9 @@ export function useAgentUsage(serverId: string, agentId: string): AgentUsageView
     // Consuming the signal cancels the request when the details close, so a report still on its
     // way cannot land under a scope the agent has since left.
     queryFn: ({ signal }) => streamReports({ queryClient, queryKey, serverId, agentId, signal }),
-    enabled: canReport,
+    enabled: canReport && options.active !== false,
+    refetchInterval: options.poll && options.active !== false ? REPORTS_STALE_TIME_MS : false,
+    refetchIntervalInBackground: false,
     // Another agent's reports never stand in while this one's load.
     dataShape: "value",
     // COMPAT(agentUsageScopeKey): added in v0.15.4, remove after 2027-05-09. Without the key,

@@ -1,3 +1,4 @@
+import { buildPaneColors } from "./pane-colors";
 import { Platform, type ViewStyle } from "react-native";
 import { isWeb } from "@/constants/platform";
 import { darkHighlightColors, lightHighlightColors } from "@getpaseo/highlight/themes";
@@ -561,19 +562,22 @@ const midnightDarkColors = buildDarkSemanticColors({
 
 // Claude — warm neutral with subtle orange undertone
 const claudeDarkColors = buildDarkSemanticColors({
-  surface0: "#1f1f1e",
-  surface1: "#262523",
-  surface2: "#2f2d2b",
-  surface3: "#4a4745",
-  surface4: "#605d5b",
-  surfaceSidebar: "#1a1918",
-  foregroundMuted: "#ada9a5",
-  foregroundExtraMuted: "#78746f",
+  surface0: "#292927",
+  surface1: "#30302e",
+  surface2: "#3a3a37",
+  surface3: "#484845",
+  surface4: "#5b5b57",
+  surfaceSidebar: "#242423",
+  foreground: "#ecece8",
+  foregroundMuted: "#b5b5ae",
+  foregroundExtraMuted: "#8a8a83",
+  border: "#343431",
+  borderAccent: "#42423e",
   accent: "#d97757",
   accentBright: "#e89a7f",
   destructive: "#cf513e", // warm orange-red, hue ~10 — sits with the Claude orange accent
-  terminalBlack: "#1a1918",
-  terminalBrightBlack: "#4a4745",
+  terminalBlack: "#242423",
+  terminalBrightBlack: "#484845",
 });
 
 // Ghostty — blue-tinted dark based on Ghostty default background
@@ -697,7 +701,7 @@ export const DEFAULT_UI_FONT_STACK: string = Platform.select({
   ios: "system-ui",
   macos: ".SystemUIFont",
   default: "normal",
-  web: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
+  web: "Menlo, Monaco, Consolas, 'Liberation Mono', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace",
 });
 
 export const DEFAULT_MONO_FONT_STACK: string = Platform.select({
@@ -778,6 +782,7 @@ export function buildDarkTheme(semanticColors: ReturnType<typeof buildDarkSemant
       ...semanticColors,
       palette: baseColors,
       syntax: darkHighlightColors,
+      panes: buildPaneColors(semanticColors.surface0, "dark"),
     },
     shadow: darkShadow,
     ...commonTheme,
@@ -840,6 +845,7 @@ export function buildLightTheme(semanticColors: ReturnType<typeof buildLightSema
       ...semanticColors,
       palette: baseColors,
       syntax: lightHighlightColors,
+      panes: buildPaneColors(semanticColors.surface0, "light"),
     },
     shadow: lightShadow,
     ...commonTheme,

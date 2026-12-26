@@ -1,3 +1,4 @@
+import { conversationBodyStyle } from "@/styles/conversation-typography";
 import { usePromptLanguage } from "@/agent-commands";
 import { AppearanceText } from "@/appearance/text";
 import { useDisclosureHold } from "@/agent-stream/disclosure";
@@ -771,7 +772,7 @@ interface AssistantMessageProps {
 
 export const assistantMessageStylesheet = StyleSheet.create((theme) => ({
   container: {
-    paddingVertical: theme.spacing[3],
+    paddingVertical: theme.spacing[2],
     ...(isWeb ? { userSelect: "text" as const } : {}),
   },
   containerCompactTop: {
@@ -921,7 +922,7 @@ const expandableBadgeStylesheet = StyleSheet.create((theme) => ({
     marginBottom: theme.spacing[1],
   },
   containerLastInSequence: {
-    marginBottom: theme.spacing[4],
+    marginBottom: theme.spacing[3],
   },
   pressable: {
     borderRadius: theme.borderRadius.lg,
@@ -1135,8 +1136,7 @@ const speakMessageStylesheet = StyleSheet.create((theme) => ({
   },
   text: {
     fontFamily: theme.fontFamily.ui,
-    fontSize: theme.fontSize.content,
-    lineHeight: Math.round(theme.fontSize.content * 1.4),
+    ...conversationBodyStyle(theme),
     color: theme.colors.foreground,
     ...(isWeb ? { userSelect: "text" as const } : {}),
   },
@@ -2054,6 +2054,7 @@ export const ToolCall = memo(function ToolCall({
   itemId,
   standalone = true,
 }: ToolCallProps) {
+  const { t } = useTranslation();
   const { openToolCall } = useToolCallSheet();
   const { expanded: isExpanded, toggle: toggleExpanded } = useToolCallExpanded({
     callId: itemId,
@@ -2182,24 +2183,49 @@ export const ToolCall = memo(function ToolCall({
     );
   }
 
+  const isExpandedInline = shouldRenderInline && isExpanded;
+  const secondaryLabel = resolveToolCallSecondaryLabel({
+    toolName,
+    isExpandedInline,
+    noMatches: presentation.noMatches,
+    noMatchesLabel: t("paneFind.noMatches"),
+    summary: presentation.summary,
+  });
+
   return (
     <ExpandableBadge
       testID="tool-call-badge"
       label={presentation.displayName}
-      secondaryLabel={presentation.summary}
+      secondaryLabel={secondaryLabel}
       renderQualifier={presentation.renderQualifier}
       icon={presentation.icon}
-      isExpanded={shouldRenderInline && isExpanded}
+      isExpanded={isExpandedInline}
       onToggle={presentation.canOpenDetails ? handleToggle : undefined}
       onOpenFile={handleOpenFile}
       renderDetails={presentation.canOpenDetails && shouldRenderInline ? renderDetails : undefined}
       isLoading={status === "running" || status === "executing"}
-      isError={status === "failed"}
+      isError={presentation.status === "failed"}
       isLastInSequence={isLastInSequence}
       disableOuterSpacing={disableOuterSpacing}
     />
   );
 }, areToolCallPropsEqual);
+
+function resolveToolCallSecondaryLabel(input: {
+  toolName: string;
+  isExpandedInline: boolean;
+  noMatches: boolean;
+  noMatchesLabel: string;
+  summary: string | undefined;
+}): string | undefined {
+  if (input.noMatches) {
+    return `${input.noMatchesLabel} · ${input.summary ?? ""}`;
+  }
+  if (input.isExpandedInline && input.toolName.trim().toLowerCase() === "thinking") {
+    return undefined;
+  }
+  return input.summary;
+}
 
 function areToolCallPropsEqual(previous: ToolCallProps, next: ToolCallProps) {
   if (previous.toolName !== next.toolName) return false;
