@@ -1,6 +1,8 @@
 import { z } from "zod";
+import { cleanSessionTitle } from "../../shared/workers";
 import { listWorkers, startWorker, workerSummary, type WorkerReports, type WorkerSummary } from "../workers";
 import { defineTool, type ToolCaller } from "./mcp";
+import { currentWorkBoard } from "./work";
 
 // Coding work goes to workers: sessions in fresh git worktrees that push a
 // branch and open a pull request. Their results come back to the asking chat.
@@ -32,13 +34,21 @@ export const startWorkerTool = defineTool({
     task: z.string().min(1).max(20_000).describe("The full task for the worker."),
     title: z.string().max(80).optional().describe("Concise task title shown under 主对话 (e.g. '新流程 合入 release/test')."),
     branch: z.string().max(200).optional().describe("New branch name. Leave out to have one made from the task."),
-    base: z.string().max(200).optional().describe("Branch to start from. Defaults to the repository's base branch."),
+    base: z.string().max(200).optional().describe("Branch to start from. Defaults to the base branch configured for this repository, else the repository's own."),
+    work_id: z.string().max(40).optional().describe("The work item this is for. Leave out and a code change gets its own item."),
     provider: z.string().max(100).optional().describe("Agent provider for the worker, such as claude or codex. Defaults to yours."),
     mode: z.enum(["branch", "in_place"]).optional().describe("branch (default): a fresh worktree on a new branch, for code changes. in_place: the project's own folder, to investigate and report without changing anything."),
   }),
   available: local,
   async run(args, { bot, agentId, host }) {
+    const board = currentWorkBoard();
+    if (args.work_id && board) await board.require(bot.id, args.work_id);
     const started = await startWorker(host.requirePaseo(), bot, agentId, args);
+    // The worker is already running, so a board that can't be written is reported, not thrown.
+    if (board && (args.work_id || args.mode !== "in_place")) {
+      const target = args.work_id ? { workId: args.work_id } : { title: args.title?.trim() || cleanSessionTitle(args.task, bot.name).slice(0, 120), goal: args.task.slice(0, 500) };
+      await board.assign(bot.id, started.workerId, target).catch((error: unknown) => console.error("paseo-bots: couldn't put a worker on the work board", error));
+    }
     if (args.mode === "in_place") return `Started worker ${started.workerId} in ${started.repo}. Its findings will come to this chat when it finishes a turn.`;
     return `Started worker ${started.workerId} on branch ${started.branch} of ${started.repo}. Its result will come to this chat when it finishes a turn; you don't need to wait for it. The user can open it in Paseo to follow along.`;
   },
@@ -93,6 +103,7 @@ export const messageWorkerTool = defineTool({
       // Sending to a busy session would steer or replace its turn; wait for its report instead.
       if (worker.status === "running" || worker.status === "initializing") throw new Error("That worker is still working. Its result will come to this chat; send the follow-up after that.");
       await paseo.agents.ref(worker_id).send(message);
+      await currentWorkBoard()?.resumed(bot.id, worker_id).catch((error: unknown) => console.error("paseo-bots: couldn't update the work board", error));
       return `Sent to worker ${worker_id}. Its result will come to this chat.`;
     }
     const watch = workerReports ? await workerReports.watchOf(worker_id) : null;

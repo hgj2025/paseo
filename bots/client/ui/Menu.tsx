@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
-import { ActivityIndicator, Platform, Pressable, Text, View, type LayoutRectangle } from "react-native";
+import { ActivityIndicator, Platform, Pressable, ScrollView, Text, View, type LayoutRectangle } from "react-native";
 import { nativeTokens, useHover } from "../native";
 import { ui } from "../typography";
 
@@ -157,7 +157,10 @@ function Popover({ colors, spec, origin, onClose }: { colors: Colors; spec: Menu
           elevation: 8,
         }}
       >
-        <Entries colors={colors} entries={spec.entries} compact={false} onClose={onClose} />
+        {/* Long lists, e.g. a provider's models, scroll inside the window. */}
+        <ScrollView style={{ maxHeight: Math.max(120, origin.height - 24) }} bounces={false}>
+          <Entries colors={colors} entries={spec.entries} compact={false} onClose={onClose} />
+        </ScrollView>
       </View>
     </View>
   );

@@ -2,7 +2,7 @@ import { useHosts } from "@getpaseo/plugin/client";
 import { Icon, Modal, SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { newRepoId, type BotRepo } from "../../shared/bot";
+import { newRepoId, remoteBotNote, type BotRepo } from "../../shared/bot";
 import { useBotHost, useHostWorkspaces } from "../data";
 import { MONO_FONT, MONO_PROPS, nativeTokens, useHover } from "../native";
 import { code, ui } from "../typography";
@@ -149,6 +149,7 @@ export function WorkspaceSection({ colors, bot, localHost, onPatch }: PanelProps
       hostId: null,
       role: "",
       verifyCommand: "",
+      baseBranch: "",
     };
     const nextRepos = [...repos, entry];
     const patch: Partial<typeof bot> = { repos: nextRepos };
@@ -211,6 +212,7 @@ export function WorkspaceSection({ colors, bot, localHost, onPatch }: PanelProps
               }
             }}
           />
+          {host.isLocal ? null : <CardNote colors={colors} text={remoteBotNote(localHost.label, host.label)} />}
         </SettingsCard>
       </SettingsSection>
 
@@ -288,6 +290,11 @@ export function WorkspaceSection({ colors, bot, localHost, onPatch }: PanelProps
                   <Text numberOfLines={1} {...MONO_PROPS} style={{ fontFamily: MONO_FONT, fontSize: code(), color: colors.foregroundMuted }}>
                     {repo.path}
                   </Text>
+                  {repo.baseBranch?.trim() ? (
+                    <Text numberOfLines={1} style={{ fontSize: ui(12), color: colors.foregroundMuted }}>
+                      基线分支：{repo.baseBranch.trim()}
+                    </Text>
+                  ) : null}
                   {repo.role.trim() || repo.verifyCommand.trim() ? (
                     <View style={{ gap: 2 }}>
                       {repo.role.trim() ? (
@@ -402,6 +409,7 @@ function RepoEditorModal({
   const [repoHostId, setRepoHostId] = useState<string>(initial?.hostId ?? FOLLOW_BOT_HOST);
   const [role, setRole] = useState(initial?.role ?? "");
   const [verifyCommand, setVerifyCommand] = useState(initial?.verifyCommand ?? "");
+  const [baseBranch, setBaseBranch] = useState(initial?.baseBranch ?? "");
 
   const effectiveHost = useBotHost(repoHostId || botHostId, localHost);
   const hostDirs = useHostWorkspaces(effectiveHost);
@@ -428,6 +436,7 @@ function RepoEditorModal({
       hostId: repoHostId || null,
       role: role.trim(),
       verifyCommand: verifyCommand.trim(),
+      baseBranch: baseBranch.trim(),
     });
   };
 
@@ -483,6 +492,14 @@ function RepoEditorModal({
             initialValue={role}
             placeholder="例如：Go 后端核心服务，依赖 idl 仓库的接口定义"
             onChangeText={setRole}
+          />
+          <InputField
+            colors={colors}
+            label="基线分支（可选）"
+            hint="Worker 从这个分支开出工作树；留空则用仓库默认分支"
+            initialValue={baseBranch}
+            placeholder="例如：main"
+            onChangeText={setBaseBranch}
           />
           <InputField
             colors={colors}

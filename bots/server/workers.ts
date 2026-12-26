@@ -27,6 +27,7 @@ import { pluginDataPath } from "./bot-home";
 import { atomicWrite, ensureRealDirectory, readRegularText } from "./files";
 import type { BotsHost } from "./host";
 import type { PaseoApi } from "./paseo";
+import type { WorkBoard } from "./work-board";
 
 const run = promisify(execFile);
 const REPLY_CHARS = 4_000;
@@ -49,6 +50,19 @@ export interface StartedWorker {
   workspaceId: string;
   branch: string;
   repo: string;
+}
+
+/**
+ * A worker works under its bot's own settings: the approval level and effort
+ * the user picked for the bot. They only mean something to that provider.
+ */
+function workerConfig(bot: Bot, provider: string, model: string) {
+  const same = provider === bot.provider;
+  return {
+    provider: `${provider}/${model}`,
+    ...(same && bot.modeId ? { modeId: bot.modeId } : {}),
+    ...(same && bot.thinkingOptionId ? { thinkingOptionId: bot.thinkingOptionId } : {}),
+  };
 }
 
 /** The repository's top folder, or an error the bot can relay. */
@@ -78,7 +92,8 @@ export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, inp
   const branch = input.branch?.trim() || workerBranch(bot.name, task, suffix);
   if (!validBranch(branch)) throw new Error(`"${branch}" isn't a branch name git accepts, or it starts with "-".`);
   if (protectedBranch(branch)) throw new Error(`Workers work on their own branch, not ${branch}. Pick a new branch name.`);
-  if (input.base !== undefined && !validBranch(input.base)) throw new Error(`"${input.base}" isn't a valid base branch.`);
+  const base = input.base?.trim() || resolved.repo?.baseBranch?.trim() || undefined;
+  if (base !== undefined && !validBranch(base)) throw new Error(`"${base}" isn't a valid base branch.`);
   const provider = input.provider?.trim() || bot.provider;
   const model = provider === bot.provider && bot.model ? bot.model : await resolveDefaultModel(paseo, provider);
   const shortTitle = input.title?.trim() || cleanSessionTitle(task, bot.name);
@@ -87,15 +102,15 @@ export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, inp
   const workspace = await paseo.workspaces.create({
     title,
     idempotencyKey,
-    source: { kind: "worktree", cwd: repo, action: "branch-off", branchName: branch, ...(input.base ? { baseBranch: input.base } : {}) },
+    source: { kind: "worktree", cwd: repo, action: "branch-off", branchName: branch, ...(base ? { baseBranch: base } : {}) },
   });
   const origin: WorkerOrigin = { botId: bot.id, chatId, branch, repo };
   const agent = await workspace.agents.create({
     idempotencyKey,
-    config: { provider: `${provider}/${model}` },
+    config: workerConfig(bot, provider, model),
     labels: { [WORKER_LABEL]: bot.id },
     metadata: { [WORKER_METADATA]: origin },
-    prompt: workerPrompt({ botName: bot.name, task, repo, branch, verifyCommand: resolved.repo?.verifyCommand }),
+    prompt: workerPrompt({ botName: bot.name, task, repo, branch, base, verifyCommand: resolved.repo?.verifyCommand }),
     title,
   });
   return { workerId: agent.id, workspaceId: workspace.id, branch, repo };
@@ -113,7 +128,7 @@ async function startInPlace(paseo: PaseoApi, bot: Bot, chatId: string, input: St
   const origin: WorkerOrigin = { botId: bot.id, chatId, branch: "（原目录）", repo: input.repo };
   const agent = await workspace.agents.create({
     idempotencyKey,
-    config: { provider: `${provider}/${model}` },
+    config: workerConfig(bot, provider, model),
     labels: { [WORKER_LABEL]: bot.id },
     metadata: { [WORKER_METADATA]: origin },
     prompt: inPlacePrompt({ botName: bot.name, task: input.task, repo: input.repo }),
@@ -377,7 +392,7 @@ export class WorkerReports {
   private readonly locks = new Map<string, Promise<unknown>>();
   private stopped = false;
 
-  constructor(private readonly host: BotsHost, private readonly directory = join(pluginDataPath(), "worker-reports")) {}
+  constructor(private readonly host: BotsHost, private readonly directory = join(pluginDataPath(), "worker-reports"), private readonly board: WorkBoard | null = null) {}
 
   private exclusive<T>(id: string, work: () => Promise<T>): Promise<T> {
     const next = (this.locks.get(id) ?? Promise.resolve()).catch(() => {}).then(work);
@@ -490,6 +505,10 @@ export class WorkerReports {
       if (existing) { await this.deliver(existing, paseo); return; }
       const outcome = event.outcome.kind === "failed" ? `stopped with an error: ${event.outcome.error.message.slice(0, 1000)}` : "finished a turn";
       const pr = pullRequestUrl(reply);
+      const item = await this.board?.reported(origin.botId, event.agent.id, { pullRequest: pr }).catch((error: unknown) => {
+        console.error("paseo-bots: couldn't update the work board", error);
+        return null;
+      });
       const title = event.agent.title?.trim() || "Untitled worker";
       const body = reply.length > REPLY_CHARS ? `${reply.slice(0, REPLY_CHARS)}\n[shortened]` : reply;
       const report: Report = {
@@ -499,9 +518,10 @@ export class WorkerReports {
           "",
           `Your worker "${title}" (${event.agent.id}, branch ${origin.branch} of ${origin.repo}) ${outcome}.`,
           pr ? `Pull request: ${pr}` : "No pull request link in its reply yet.",
+          ...(item ? [`Work item: ${item.title} (id ${item.id}, now ${item.status}).${item.goal ? ` Goal: ${item.goal.slice(0, 500).replaceAll("~~~", "~ ~ ~")}` : ""}`] : []),
           ...(body ? ["~~~worker-reply", body.replaceAll("~~~", "~ ~ ~"), "~~~"] : []),
           "",
-          "Decide the next step: if the task isn't finished yet and the next step is clear (e.g. it asked whether to continue or tests failed with an obvious fix), advance it directly with message_worker / continue_session and briefly sync progress to the user here; otherwise summarize the outcome, key artifacts (like PR links), or any decision/approval needed from the user.",
+          "Decide the next step: if the task isn't finished yet and the next step is clear (e.g. it asked whether to continue or tests failed with an obvious fix), advance it directly with message_worker / continue_session and briefly sync progress to the user here; otherwise check the evidence against the goal, update the work item with update_work, and give the user the outcome, key artifacts (like PR links), or the one decision you need.",
         ].join("\n"),
       };
       await atomicWrite(this.path(id), JSON.stringify(ReportSchema.parse(report)));

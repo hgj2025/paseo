@@ -8,6 +8,8 @@ import { accounts, catalog, readState } from "./composio";
 import { botSkills, composeSystemPrompt, promptSections, type Bot, type BotGroup, type BotSettingsValues, type Library, type PromptContext } from "../shared/bot";
 import { teamOf, teamPrompt } from "../shared/groups";
 import { linkBotSkills, skillSha } from "./library";
+import { describeWork } from "../shared/work";
+import { currentWorkBoard } from "./tools/work";
 import { injectedMemory, MAIN_MEMORY, memoryFolder, recentLogEntries } from "./memory";
 
 /**
@@ -58,6 +60,7 @@ export async function promptContext(bot: Bot, local: boolean, library: Library, 
     memory: await injectedMemory(bot.id),
     memoryPath: join(memoryFolder(bot.id), MAIN_MEMORY),
     recentWork: recentWork(await recentLogEntries(bot.id, 3), new Date()),
+    openWork: await openWork(bot.id),
     playbooks,
     team,
     skills: skills.map((skill) => ({ name: skill.id, description: skill.description, path: paths.get(skill.id)! })),
@@ -65,6 +68,16 @@ export async function promptContext(bot: Bot, local: boolean, library: Library, 
     botTools: true,
     apps: await botApps(bot),
   };
+}
+
+/** A chat still starts when the board can't be read; the bot's list_work then shows the error. */
+async function openWork(botId: string): Promise<string[]> {
+  try {
+    return ((await currentWorkBoard()?.list(botId)) ?? []).slice(0, 30).map((item) => describeWork(item));
+  } catch (error) {
+    console.error("paseo-bots: couldn't read a work board for a new chat", error);
+    return [];
+  }
 }
 
 /** Whether this host gives the provider's agents Paseo's tools. Assumes yes when the config can't be read. */

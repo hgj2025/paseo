@@ -4,6 +4,7 @@ import { BotGroupSchema, BotMcpServerSchema, BotSchema, McpServerConfigSchema, M
 import { ProposalSchema, ProposalSkillSchema } from "./proposals";
 import { StewardshipInputSchema, StewardshipSchema } from "./stewardship";
 import { ChannelInputSchema, ChannelSchema, ChannelStatusSchema } from "./channels";
+import { WorkItemSchema } from "./work";
 
 const BotId = z.string().regex(/^[a-z0-9-]+$/);
 /** "MEMORY.md" or a topic file such as "projects.md" (stored under memory/). */
@@ -449,6 +450,13 @@ export const ManagedSessionSummarySchema = z.object({
   archived: z.boolean(),
 });
 export type ManagedSessionSummary = z.infer<typeof ManagedSessionSummarySchema>;
+
+/** The bot's work board: open items, and recently closed ones. */
+export const workListRpc = defineRpc({
+  name: "bots.work.list",
+  input: z.object({ botId: BotId }),
+  output: z.object({ items: z.array(WorkItemSchema) }),
+});
 
 /** All child sessions managed by this bot: workers, continued sessions, /bot handoffs and delegated bot chats. */
 export const managedSessionsRpc = defineRpc({

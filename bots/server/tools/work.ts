@@ -1,0 +1,79 @@
+import { z } from "zod";
+import { describeWork, WorkStatusSchema, type WorkItem } from "../../shared/work";
+import type { WorkBoard } from "../work-board";
+import { listWorkers } from "../workers";
+import { defineTool, type ToolCaller } from "./mcp";
+
+let workBoard: WorkBoard | null = null;
+
+export function setWorkBoard(next: WorkBoard | null): void {
+  workBoard = next;
+}
+
+export function currentWorkBoard(): WorkBoard | null {
+  return workBoard;
+}
+
+function requireBoard(): WorkBoard {
+  if (!workBoard) throw new Error("The work board isn't available yet. Try again shortly.");
+  return workBoard;
+}
+
+const local = ({ bot }: ToolCaller) => !bot.hostId;
+
+export const planWorkTool = defineTool({
+  name: "plan_work",
+  description: "Put outcomes on your work board, so they're tracked across chats until done. One item per outcome the user would recognise, not per step.",
+  input: z.object({
+    items: z.array(z.object({
+      title: z.string().trim().min(1).max(120).describe("The outcome, in the user's language."),
+      goal: z.string().max(2_000).optional().describe("What the user wants and how you'll know it's reached."),
+    })).min(1).max(20),
+  }),
+  available: local,
+  async run({ items }, { bot }) {
+    return (await requireBoard().add(bot.id, items)).map((item) => describeWork(item)).join("\n");
+  },
+});
+
+export const updateWorkTool = defineTool({
+  name: "update_work",
+  description: "Update a work item. done needs a note saying how it was verified; waiting_user needs a note with the question and your recommendation.",
+  input: z.object({
+    id: z.string().min(1).max(40),
+    status: WorkStatusSchema.optional(),
+    note: z.string().max(2_000).optional().describe("The latest conclusion. Replaces the previous note."),
+    title: z.string().max(120).optional(),
+    goal: z.string().max(2_000).optional(),
+    link: z.string().max(2_000).optional().describe("A pull request or other result to add."),
+  }),
+  available: local,
+  async run({ id, ...patch }, { bot }) {
+    return describeWork(await requireBoard().update(bot.id, id, patch));
+  },
+});
+
+export const listWorkTool = defineTool({
+  name: "list_work",
+  description: "Read your work board with each worker's live state. With all_bots, read the open work of every bot on this host, for a status across projects.",
+  input: z.object({ include_closed: z.boolean().optional(), all_bots: z.boolean().optional() }),
+  available: local,
+  async run({ include_closed, all_bots }, { bot, host }) {
+    if (all_bots && bot.contactBots === "off") throw new Error("This bot isn't allowed to contact other bots, so it can only read its own board.");
+    const board = requireBoard();
+    const paseo = host.requirePaseo();
+    const bots = all_bots ? (await host.bots()).filter((entry) => !entry.archived && !entry.hostId) : [bot];
+    const sections = await Promise.all(bots.map(async (entry) => {
+      const items = await board.list(entry.id, include_closed ?? false);
+      const states = items.some((item) => item.workers.length) ? await workerStates(paseo, entry.id) : new Map<string, string>();
+      const body = items.length ? items.map((item: WorkItem) => describeWork(item, (id) => states.get(id) ?? null)).join("\n") : "No open work.";
+      return all_bots ? `## ${entry.name} (id ${entry.id})\n${body}` : body;
+    }));
+    return sections.join("\n\n");
+  },
+});
+
+async function workerStates(paseo: Parameters<typeof listWorkers>[0], botId: string): Promise<Map<string, string>> {
+  const workers = await listWorkers(paseo, botId, true).catch(() => []);
+  return new Map(workers.map((worker) => [worker.id, worker.archived ? "archived" : worker.waitingForPermission ? "waiting for the user's approval" : worker.status]));
+}

@@ -20,6 +20,7 @@ import { content, ui } from "../typography";
 import type { ChatPaneProps, OutgoingMessage } from "../ChatPane";
 import { CommandMenu } from "./composer/CommandMenu";
 import { ContextMeter } from "./composer/ContextMeter";
+import { ModelPicker } from "./composer/ModelPicker";
 import { queueMessage, requeueFront, takeQueuedMessage, useDraftAttachmentPending, useDraftCreationPending, useDraftStore, useQueue, useQueuePaused } from "./composer/drafts";
 import { listenForDraftMutation, mutateDraft } from "./composer/draft-mutations";
 import { beginDraftAttachments, draftCreationGuard, isDraftAttachmentPending, isDraftCreationPending } from "./composer/draft-creation";
@@ -72,7 +73,7 @@ interface ComposerProps {
   running: boolean;
   layout: ChatPaneProps["layout"];
   keyboardOpen: boolean;
-  /** The chat's live agent snapshot: pending permissions (stop), last usage (context meter). */
+  /** The chat's live agent snapshot: pending permissions (stop), last usage (context meter), model. */
   agent?: PaseoAgent | null;
   onStart(message: OutgoingMessage): Promise<void>;
 }
@@ -90,8 +91,8 @@ const commandCache = new Map<string, Promise<{ commands: SlashCommand[]; error: 
 
 // Paseo's composer (composer/index.tsx + composer/input/input.tsx): the queue track and any
 // send error above a surface1 card with a borderAccent frame, radius 16; attachment tray,
-// auto-growing input, then a toolbar with "Add attachment" on the left and the context
-// meter and send/stop button on the right.
+// auto-growing input, then a toolbar with "Add attachment" and the model control on the left
+// and the context meter and send/stop button on the right.
 function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpen, agent, onStart, draftKey }: ComposerProps & { draftKey: string }) {
   const toast = useToast();
   const menu = useMenu();
@@ -588,6 +589,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
             <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", marginHorizontal: -6 }}>
               <View style={{ minWidth: 0, flexShrink: 1, flexGrow: 1, flexDirection: "row", alignItems: "flex-end" }}>
                 <AttachButton colors={colors} anchorRef={attachRef} iconSize={buttonIconSize} disabled={!host.api || creationPending} onPress={() => void openAttachMenu()} />
+                {agentId && agent ? <ModelPicker colors={colors} host={host} agent={agent} compact={layout.compact} /> : null}
               </View>
               <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
                 {agentId ? (

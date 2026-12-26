@@ -108,6 +108,16 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         onResetMain={mainMode && chatId !== null && onResetMain ? onResetMain : undefined}
         onBookmarks={() => setBookmarksOpen(true)}
       />
+      {mainMode && onResetMain && chat.agent && bot.provider && chat.agent.provider !== bot.provider ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: colors.surface1 }}>
+          <Text style={{ flex: 1, fontSize: ui(12), color: colors.foregroundMuted }}>
+            {`这个主对话仍在用 ${chat.agent.provider}，配置已改为 ${bot.provider}。新开主对话后生效，工作看板和记忆会保留。`}
+          </Text>
+          <Pressable accessibilityRole="button" onPress={onResetMain} style={({ pressed }) => ({ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface0 })}>
+            <Text style={{ fontSize: ui(12), color: colors.foreground }}>新开主对话</Text>
+          </Pressable>
+        </View>
+      ) : null}
       {mainMode && managedSessions.length > 0 ? (
         <ManagedSessionsStrip
           colors={colors}

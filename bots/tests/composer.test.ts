@@ -9,9 +9,12 @@ import {
   enqueue,
   filterCommands,
   formatSessionCost,
+  formatThinkingLabel,
   formatTokenCount,
   isDraftEmpty,
+  menuModels,
   meterTone,
+  modelChipLabel,
   parseDrafts,
   parseSendBehavior,
   resolveActiveSendBehavior,
@@ -19,14 +22,18 @@ import {
   resolveDefaultAction,
   resolveEnterKey,
   resolveMaxInputHeight,
+  resolveModelSelection,
   resolvePrimaryAction,
   restoreFailedSend,
   ringRotations,
+  selectableModels,
   serializeDrafts,
+  shortModelLabel,
   shouldDrainQueue,
   submitAccessibilityLabel,
   takeQueued,
   type ComposerDraft,
+  type PickerModel,
 } from "../client/chat/composer/logic";
 
 const image = (id: string, bytes = 4): ComposerAttachment => ({ kind: "image", id, name: `${id}.png`, mimeType: "image/png", size: bytes, data: "A".repeat(bytes) });
@@ -217,5 +224,66 @@ describe("slash commands", () => {
     expect(filterCommands(commands, "c").map((command) => command.name)).toEqual(["clear", "compact", "pr-comments"]);
     expect(filterCommands(commands, "").map((command) => command.name)).toEqual(["clear", "compact", "pr-comments", "review"]);
     expect(applyCommand(commands[0]!)).toBe("/review ");
+  });
+});
+
+describe("model picker", () => {
+  const levels = [
+    { id: "low", label: "Low" },
+    { id: "high", label: "High" },
+    { id: "xhigh", label: "xhigh" },
+  ];
+  const models: PickerModel[] = [
+    { id: "opus", label: "Opus", aliases: ["claude-opus"], isDefault: true, thinkingOptions: levels, defaultThinkingOptionId: "high" },
+    { id: "haiku", label: "Haiku" },
+  ];
+  const select = (input: Partial<Parameters<typeof resolveModelSelection>[0]>) =>
+    resolveModelSelection({ models, runtimeModelId: null, configuredModelId: null, runtimeThinkingOptionId: null, configuredThinkingOptionId: null, ...input });
+
+  it("resolves against every selectable model and lists the legacy one only while the agent runs on it", () => {
+    const catalog = selectableModels([...models, { id: "hidden", label: "Hidden", isSelectable: false }, { id: "old", label: "Old", legacy: true }]);
+    expect(catalog.map((model) => model.id)).toEqual(["opus", "haiku", "old"]);
+    expect(selectableModels(null)).toEqual([]);
+    expect(menuModels(catalog, "opus").map((model) => model.id)).toEqual(["opus", "haiku"]);
+    expect(menuModels(catalog, "old").map((model) => model.id)).toEqual(["opus", "haiku", "old"]);
+  });
+
+  it("shows the legacy model the agent reports running, not the configured one", () => {
+    const catalog = selectableModels([...models, { id: "old", label: "Old", legacy: true }]);
+    const selection = resolveModelSelection({ models: catalog, runtimeModelId: "old", configuredModelId: "haiku", runtimeThinkingOptionId: null, configuredThinkingOptionId: null });
+    expect(selection).toMatchObject({ activeModelId: "old", modelLabel: "Old" });
+  });
+
+  it("prefers the model the agent runs on, matching aliases, over the configured one", () => {
+    expect(select({ runtimeModelId: "claude-opus", configuredModelId: "haiku" })).toMatchObject({ activeModelId: "opus", modelLabel: "Opus" });
+    expect(select({ configuredModelId: "haiku" })).toMatchObject({ activeModelId: "haiku", modelLabel: "Haiku", thinkingOptions: [], thinkingLabel: null });
+  });
+
+  it("falls back to the catalog default, and shows an id the catalog lacks as is", () => {
+    expect(select({})).toMatchObject({ activeModelId: "opus", thinkingId: "high", thinkingLabel: "High" });
+    expect(select({ runtimeModelId: "gpt-9" })).toMatchObject({ activeModelId: "gpt-9", modelLabel: "gpt-9", thinkingOptions: [] });
+    expect(resolveModelSelection({ models: [], runtimeModelId: null, configuredModelId: null, runtimeThinkingOptionId: null, configuredThinkingOptionId: null }).modelLabel).toBeNull();
+  });
+
+  it("resolves the thinking level runtime first, then configured, then the model default", () => {
+    expect(select({ runtimeThinkingOptionId: "low", configuredThinkingOptionId: "high" }).thinkingId).toBe("low");
+    expect(select({ configuredThinkingOptionId: "low" }).thinkingId).toBe("low");
+    expect(select({ configuredThinkingOptionId: "default" }).thinkingId).toBe("high");
+  });
+
+  it("adds the agent's level when the model's list leaves it out", () => {
+    const selection = select({ configuredThinkingOptionId: "max" });
+    expect(selection.thinkingId).toBe("max");
+    expect(selection.thinkingOptions.map((option) => option.id)).toEqual(["low", "high", "xhigh", "max"]);
+  });
+
+  it("formats labels like Paseo's controls", () => {
+    expect(formatThinkingLabel({ id: "xhigh" })).toBe("Extra high");
+    expect(formatThinkingLabel({ id: "max_effort" })).toBe("Max effort");
+    expect(shortModelLabel("openrouter/gpt-5.5")).toBe("gpt-5.5");
+    expect(shortModelLabel("Qwen 52/56")).toBe("Qwen 52/56");
+    expect(modelChipLabel(select({ runtimeThinkingOptionId: "xhigh" }))).toBe("Opus · Extra high");
+    expect(modelChipLabel(select({ configuredModelId: "haiku" }))).toBe("Haiku");
+    expect(modelChipLabel(select({ models: [] }))).toBeNull();
   });
 });

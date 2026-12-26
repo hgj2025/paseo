@@ -83,7 +83,7 @@ export function cleanSessionTitle(raw: string | null | undefined, botName?: stri
 }
 
 /** The worker's first message: the task, then how to finish. */
-export function workerPrompt(input: { botName: string; task: string; repo: string; branch: string; verifyCommand?: string }): string {
+export function workerPrompt(input: { botName: string; task: string; repo: string; branch: string; base?: string; verifyCommand?: string }): string {
   const verifyStep = input.verifyCommand?.trim()
     ? `1. Run \`${input.verifyCommand.trim()}\` (and any other verification checks that matter for this change) and fix everything it catches before reporting.`
     : "1. Run the verification loop that matters for this change (build, typecheck, lint, targeted tests) and fix everything it catches before reporting.";
@@ -92,11 +92,12 @@ export function workerPrompt(input: { botName: string; task: string; repo: strin
     "",
     "---",
     `You're a worker for the bot "${input.botName}". You're in a fresh git worktree of ${input.repo} on the branch ${input.branch}, separate from the user's own checkout and from sibling parallel workers.`,
-    "Stay strictly within the scope of this task so parallel branches don't conflict. When the work is done:",
+    `Before changing anything, check that the branch starts from ${input.base ?? "the right base"} and isn't missing work this task depends on; if it is, stop and say so.`,
+    "Stay strictly within the scope of this task so parallel branches don't conflict. When the work is done, unless the task says otherwise (for example, not to push):",
     verifyStep,
     `2. Commit with a clear message and push only the branch ${input.branch} to its remote.`,
     "3. Open a pull request if a forge CLI is available (for example `gh pr create --fill`); otherwise say the branch is ready.",
-    "4. End your reply with a concise summary: what changed, exact verification commands and outcomes, and the pull request URL (or branch name).",
+    "4. End your reply with a concise summary: what changed, exact verification commands and outcomes, what you could not verify, and the pull request URL (or branch name).",
     "Never push to main or any other branch, never force-push, and never merge. If you hit a genuine product/architecture ambiguity or blocker, ask clearly and stop.",
   ].join("\n");
 }

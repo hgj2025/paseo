@@ -75,6 +75,18 @@ Use **Pin to top** in a bot's menu for quick access. The same action on a chat p
 
 The chat menu also offers **Copy transcript**, **Copy path**, **Copy chat ID** and **Archive**.
 
+### Running a project
+
+Give a bot a working folder or repositories and its main chat coordinates the project. You describe outcomes there; it starts workers, each in its own git worktree, and their results come back to it. It asks you only for choices that are yours, and checks a worker's evidence before calling something done.
+
+The **work board** on the bot's home lists what's open, with items waiting on you first. It's kept on the host, so it survives a new main chat. A bot allowed to contact others can read every board on its host, which is how one bot reports across projects.
+
+- A repository's **base branch** is where its workers start. Set it when the branch you work on isn't the repository's default.
+- Workers run with the bot's own approval mode and thinking level. A bot that skips approvals has workers that skip them too.
+- After you change a bot's provider, its main chat keeps the old one until you start a new main chat.
+
+Coordinating, memory and routines need the bot stored on the host it runs on. To run a bot on another machine, install Bots there, switch to that host in Bots, and create it there.
+
 ### Drafts and sending
 
 Unsent replies and their attachments are saved on this device, separately for each host, bot and chat. They restore when you return to the conversation. Failed sends keep the reply available for retry. Queued messages are separate from saved drafts and last only for the current app session.

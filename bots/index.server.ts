@@ -34,6 +34,8 @@ import { setDraftService } from "./server/tools/drafts";
 import { setTelemetry } from "./server/tools/stats";
 import { setSessionReports } from "./server/tools/projects";
 import { setWorkerReports } from "./server/tools/workers";
+import { setWorkBoard } from "./server/tools/work";
+import { WorkBoard } from "./server/work-board";
 import { TurnTelemetry } from "./server/telemetry";
 import { restoreBotModes } from "./server/mode-guard";
 import { PermissionWatchdog } from "./server/permission-watchdog";
@@ -50,6 +52,7 @@ import {
   importBotRpc,
   importTeamRpc,
   managedSessionsRpc,
+  workListRpc,
   memoryDeleteRpc,
   memoryJournalRpc,
   memoryListRpc,
@@ -170,7 +173,9 @@ export default function contribute(server: PluginServerContext) {
   });
   const flushSteward = () => { void steward.flushAll().catch((error: unknown) => console.error("paseo-bots: couldn't deliver stewardship updates", error)); };
   const detachSteward = host.onAttach(flushSteward);
-  const reports = new WorkerReports(host);
+  const board = new WorkBoard();
+  setWorkBoard(board);
+  const reports = new WorkerReports(host, undefined, board);
   setSessionReports(reports);
   setWorkerReports(reports);
   let lastReportRetry = 0;
@@ -370,6 +375,7 @@ export default function contribute(server: PluginServerContext) {
     attach(context);
     return { workers: await listWorkers(context.paseo, botId) };
   });
+  server.handle(workListRpc, async ({ botId }) => ({ items: await board.list(botId, true) }));
   server.handle(managedSessionsRpc, async ({ botId }, context) => {
     attach(context);
     const bots = await host.bots();
@@ -461,6 +467,7 @@ export default function contribute(server: PluginServerContext) {
     setTelemetry(null);
     setSessionReports(null);
     setWorkerReports(null);
+    setWorkBoard(null);
     await channels.stop();
     await steward.stop();
     oauthProxy.stop();

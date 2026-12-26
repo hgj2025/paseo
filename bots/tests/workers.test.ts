@@ -93,7 +93,7 @@ describe("starting a worker", () => {
       cwd: repo,
       domain: "交易核心",
       repos: [
-        { id: "rp-1", name: "api", path: repo, hostId: null, role: "Go 主服务", verifyCommand: "go test ./..." },
+        { id: "rp-1", name: "api", path: repo, hostId: null, role: "Go 主服务", verifyCommand: "go test ./...", baseBranch: "" },
       ],
     });
     const started = await startWorker(f.paseo, bot, "chat-2", { task: "Add unit tests" });

@@ -337,3 +337,118 @@ export function filterCommands(commands: readonly SlashCommand[], query: string,
 export function applyCommand(command: SlashCommand): string {
   return `/${command.name} `;
 }
+
+// ---------------------------------------------------------------- model picker
+
+/** The fields of a provider snapshot's thinking option the picker reads. */
+export interface PickerThinkingOption {
+  id: string;
+  label: string;
+  isDefault?: boolean;
+}
+
+/** The fields of a provider snapshot's model the picker reads. */
+export interface PickerModel {
+  id: string;
+  label: string;
+  aliases?: string[];
+  isDefault?: boolean;
+  isSelectable?: boolean;
+  legacy?: boolean;
+  thinkingOptions?: PickerThinkingOption[];
+  defaultThinkingOptionId?: string;
+}
+
+export interface ModelSelection {
+  /** The catalog id the agent runs on, or the id it reported when the catalog lacks it. */
+  activeModelId: string | null;
+  /** Null until either the agent or the catalog names a model. */
+  modelLabel: string | null;
+  /** The levels of the active model, including the agent's own when the list leaves it out. */
+  thinkingOptions: PickerThinkingOption[];
+  thinkingId: string | null;
+  thinkingLabel: string | null;
+}
+
+/** provider-selection/model-catalog.ts filterSelectableModels. Resolve against these: an agent can run on a legacy model. */
+export function selectableModels<Model extends PickerModel>(models: readonly Model[] | null | undefined): Model[] {
+  return (models ?? []).filter((model) => model.isSelectable !== false);
+}
+
+/** The menu's models: the popover can't fold legacy ones, so it leaves them out, except the one the agent runs on. */
+export function menuModels<Model extends PickerModel>(models: readonly Model[], activeModelId: string | null): Model[] {
+  return models.filter((model) => !model.legacy || model.id === activeModelId);
+}
+
+function normalizeId(id: string | null | undefined): string | null {
+  const trimmed = typeof id === "string" ? id.trim() : "";
+  return trimmed || null;
+}
+
+function findModel(models: readonly PickerModel[], id: string | null): PickerModel | null {
+  if (!id) return null;
+  return models.find((model) => model.id === id) ?? models.find((model) => model.aliases?.includes(id)) ?? null;
+}
+
+/**
+ * composer/agent-controls/utils.ts resolveAgentModelSelection: the model the agent reports
+ * running wins over the one it was configured with, then the catalog default. The thinking
+ * level follows the same order, then the model's default.
+ */
+export function resolveModelSelection(input: {
+  models: readonly PickerModel[];
+  runtimeModelId: string | null | undefined;
+  configuredModelId: string | null | undefined;
+  runtimeThinkingOptionId: string | null | undefined;
+  configuredThinkingOptionId: string | null | undefined;
+}): ModelSelection {
+  const { models } = input;
+  const runtimeId = normalizeId(input.runtimeModelId);
+  const preferredId = findModel(models, runtimeId)?.id ?? normalizeId(input.configuredModelId) ?? runtimeId;
+  const fallback = models.find((model) => model.isDefault) ?? models[0] ?? null;
+  const selected = preferredId ? findModel(models, preferredId) : fallback;
+  const activeModelId = selected?.id ?? preferredId;
+  const modelLabel = selected?.label ?? preferredId ?? null;
+
+  const listed = selected?.thinkingOptions ?? [];
+  const runtimeThinking = listed.find((option) => option.id === input.runtimeThinkingOptionId)?.id ?? null;
+  const configured = input.configuredThinkingOptionId && input.configuredThinkingOptionId !== "default" ? input.configuredThinkingOptionId : null;
+  const resolvedThinking = runtimeThinking ?? configured ?? selected?.defaultThinkingOptionId ?? listed.find((option) => option.isDefault)?.id ?? null;
+  // The agent runs on its level even when the model's list leaves it out, so the level joins the list.
+  const thinkingOptions =
+    listed.length > 0 && resolvedThinking && !listed.some((option) => option.id === resolvedThinking) ? [...listed, { id: resolvedThinking, label: resolvedThinking }] : listed;
+  const effective = thinkingOptions.find((option) => option.id === resolvedThinking) ?? thinkingOptions[0] ?? null;
+  return {
+    activeModelId,
+    modelLabel,
+    thinkingOptions,
+    thinkingId: effective?.id ?? resolvedThinking,
+    thinkingLabel: effective ? formatThinkingLabel(effective) : resolvedThinking ? formatThinkingLabel({ id: resolvedThinking }) : null,
+  };
+}
+
+/** agent-controls/labels.ts formatThinkingOptionLabel: "xhigh" reads "Extra high", the rest in sentence case. */
+export function formatThinkingLabel(option: { id: string; label?: string | null }): string {
+  const raw = (option.label ?? option.id).trim();
+  const compact = raw.replace(/[\s_-]+/g, "").toLowerCase();
+  if (compact === "xhigh" || compact === "extrahigh") return "Extra high";
+  const words = raw
+    .replace(/[_-]+/g, " ")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/\s+/g, " ")
+    .trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1).toLowerCase() : words;
+}
+
+/** agent-controls/utils.ts shortModelLabel: drops a provider namespace ("openrouter/gpt-5.5" -> "gpt-5.5"). */
+export function shortModelLabel(label: string): string {
+  return label.replace(/^(?:[^\s/]+\/)+(?=\S)/, "");
+}
+
+/** The chip's text: the short model name, then the thinking level when the model has levels. */
+export function modelChipLabel(selection: ModelSelection): string | null {
+  if (!selection.modelLabel) return null;
+  const model = shortModelLabel(selection.modelLabel);
+  return selection.thinkingOptions.length > 0 && selection.thinkingLabel ? `${model} · ${selection.thinkingLabel}` : model;
+}

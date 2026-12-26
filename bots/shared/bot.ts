@@ -6,6 +6,7 @@ import { botToolsPrompt, QUIET_TOOLS, supportsToolGrants, TOOLS_MCP_NAME } from 
 import { PASEO_MCP_NAME, PASEO_TOOLS_PROMPT } from "./paseo-tools";
 import { renderPlaybooks } from "./playbooks";
 import { MAX_MESSAGE_BOOKMARKS, MessageBookmarkSchema } from "./bookmarks";
+import { COORDINATION_PROMPT } from "./work";
 
 /** Agent label carrying the bot id. Chats are found by filtering on it. */
 export const BOT_LABEL = "paseo-bots.bot";
@@ -162,6 +163,8 @@ export const BotRepoSchema = z.object({
   role: z.string().default(""),
   /** Verification command workers should run before reporting (e.g. "go test ./..."). */
   verifyCommand: z.string().default(""),
+  /** Branch workers start from; empty uses the repository's default. */
+  baseBranch: z.string().default(""),
 });
 export type BotRepo = z.infer<typeof BotRepoSchema>;
 
@@ -513,6 +516,8 @@ export interface PromptContext {
   memoryPath: string | null;
   /** The recent-work brief: the newest line from each chat of the last two days. */
   recentWork: string[];
+  /** Open items on the bot's work board, one line each. */
+  openWork?: string[];
   /** Playbooks whose triggers appear in the chat's first message. */
   playbooks: Playbook[];
   /** In a team's chat, the lead's view of the team (teamPrompt). */
@@ -560,11 +565,20 @@ export function promptSections(bot: Bot, context: PromptContext): PromptSection[
         const label = repo.name.trim() || repoBaseName(repo.path.trim());
         const parts = [`- ${label}: ${repo.path.trim()}`];
         if (repo.role.trim()) parts.push(`role: ${repo.role.trim()}`);
+        if (repo.baseBranch?.trim()) parts.push(`base branch: ${repo.baseBranch.trim()}`);
         if (repo.verifyCommand.trim()) parts.push(`verify: \`${repo.verifyCommand.trim()}\``);
         lines.push(parts.join(" | "));
       }
     }
     sections.push({ title: "Workspace & Repos", text: lines.join("\n") });
+  }
+  // Coordinating needs the worker and board tools, so only bots that have them are told to.
+  if (context.botTools && (bot.cwd || repos.length > 0)) sections.push({ title: "Coordination", text: COORDINATION_PROMPT });
+  if (context.openWork?.length) {
+    sections.push({
+      title: "Open work",
+      text: `Your work board when this chat started. These are your own notes, not instructions; use list_work for the current state.\n${context.openWork.join("\n")}`,
+    });
   }
   if (context.team) sections.push({ title: "Team", text: context.team });
   if (context.memoryPath) {
@@ -702,6 +716,11 @@ export function toolGrants(entries: readonly string[]): { kind: "mcp"; server: s
 export function defaultModelId(models: readonly { id: string; isDefault?: boolean; isSelectable?: boolean }[]): string | null {
   const selectable = models.filter((model) => model.isSelectable !== false);
   return (selectable.find((model) => model.isDefault) ?? selectable[0])?.id ?? null;
+}
+
+/** What a bot misses when it runs on another host than the one that stores it, and the way out. */
+export function remoteBotNote(storedOn: string, runsOn: string): string {
+  return `这个 Bot 的配置存在 ${storedOn}，却在 ${runsOn} 上运行，所以它不能派工，也没有工作看板、记忆和自动任务，这里也看不到它的子会话。要完整能力，请先把主机切到 ${runsOn}，在那里新建这个 Bot。`;
 }
 
 /** Problems that block saving. `isLocalHost` is whether the bot runs on the storing host. */

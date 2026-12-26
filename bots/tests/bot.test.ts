@@ -294,8 +294,8 @@ describe("business domain & multi-repo routing", () => {
       domain: "交易核心",
       cwd: "/code/order-api",
       repos: [
-        { id: "r1", name: "api", path: "/code/order-api", hostId: null, role: "Go 后端", verifyCommand: "go test ./..." },
-        { id: "r2", name: "web", path: "/code/order-console", hostId: null, role: "前端控制台", verifyCommand: "npm run typecheck" },
+        { id: "r1", name: "api", path: "/code/order-api", hostId: null, role: "Go 后端", verifyCommand: "go test ./...", baseBranch: "" },
+        { id: "r2", name: "web", path: "/code/order-console", hostId: null, role: "前端控制台", verifyCommand: "npm run typecheck", baseBranch: "" },
       ],
     });
     expect(resolveBotRepo(multi)).toEqual({ path: "/code/order-api", repo: multi.repos[0] });
@@ -310,8 +310,8 @@ describe("business domain & multi-repo routing", () => {
       domain: "交易核心",
       cwd: "/code/order-api",
       repos: [
-        { id: "r1", name: "api", path: "/code/order-api", hostId: null, role: "Go 后端", verifyCommand: "go test ./..." },
-        { id: "r2", name: "idl", path: "/code/order-idl", hostId: null, role: "接口契约", verifyCommand: "" },
+        { id: "r1", name: "api", path: "/code/order-api", hostId: null, role: "Go 后端", verifyCommand: "go test ./...", baseBranch: "" },
+        { id: "r2", name: "idl", path: "/code/order-idl", hostId: null, role: "接口契约", verifyCommand: "", baseBranch: "" },
       ],
     });
     const sections = promptSections(multi, {

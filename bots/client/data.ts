@@ -70,6 +70,19 @@ export function useProviders(host: BotHost) {
   });
 }
 
+/** One provider's snapshot entry for a working directory, like Paseo's useProvidersSnapshot(serverId, { cwd }). */
+export function useProviderEntry(host: BotHost, provider: string | null | undefined, cwd: string | null | undefined) {
+  return useQuery({
+    queryKey: ["paseo-bots", "provider-entry", host.key, provider ?? "", cwd ?? ""],
+    enabled: !!host.api && !!provider,
+    staleTime: 60_000,
+    queryFn: async () => {
+      const snapshot = await host.api!.providers.snapshot(cwd ? { cwd } : undefined);
+      return snapshot.entries.find((entry) => entry.provider === provider) ?? null;
+    },
+  });
+}
+
 export function useAgentProfiles(host: BotHost) {
   return useQuery({
     queryKey: ["paseo-bots", "profiles", host.key],
