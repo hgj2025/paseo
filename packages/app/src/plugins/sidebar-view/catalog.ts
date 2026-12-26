@@ -39,3 +39,30 @@ export function sidebarViews(plugins: readonly InstalledPlugin[]): SidebarViewEn
   }
   return [...entries.values()];
 }
+
+/** Returns every host installation's matching sidebar view (one per serverId, preserving host order). */
+export function sidebarViewsForPlugin(
+  plugins: readonly InstalledPlugin[],
+  pluginId: string,
+  viewId?: string,
+  hostOrder?: readonly string[],
+): SidebarViewEntry[] {
+  const matched: SidebarViewEntry[] = [];
+  for (const plugin of plugins) {
+    if (plugin.id !== pluginId) continue;
+    for (const view of plugin.sidebarViews) {
+      if (viewId && view.id !== viewId) continue;
+      matched.push({
+        id: `${plugin.id}/${view.id}`,
+        title: plugin.i18n.resolve(view.title, plugin.locale),
+        plugin,
+        view,
+      });
+    }
+  }
+  if (!hostOrder || hostOrder.length === 0) return matched;
+  const rank = new Map(hostOrder.map((id, index) => [id, index]));
+  return matched.sort(
+    (a, b) => (rank.get(a.plugin.serverId) ?? 999) - (rank.get(b.plugin.serverId) ?? 999),
+  );
+}

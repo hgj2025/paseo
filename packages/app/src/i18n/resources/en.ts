@@ -60,6 +60,7 @@ export const en = {
   mobileHome: {
     active: "Active",
     bots: "Bot",
+    allHosts: "All",
     more: "More",
     remove: "Remove",
   },

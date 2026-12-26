@@ -36,7 +36,7 @@ export interface SidebarHubTheme {
 
 export interface SidebarHubProps {
   theme: SidebarHubTheme;
-  layout?: { compact?: boolean };
+  layout?: { compact?: boolean; embedded?: boolean; hostLabel?: string };
   active?: { agent?: { id: string; hostId: string } | null; workspace?: { id: string; hostId: string } | null };
   navigation: {
     openAgent(ref: SidebarAgentRef): void;
@@ -94,7 +94,9 @@ function sessionLatestTimestamp(bot: Bot, sessions: readonly ManagedSessionSumma
  * Surfaces blocked/pending-approval workers first (exception-driven supervision)
  * and organizes parallel git worktree workers directly under their owning Bot.
  */
-export function BotsSidebarHub({ theme, active, navigation, dismiss, openScreen }: SidebarHubProps) {
+export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, openScreen }: SidebarHubProps) {
+  const embedded = Boolean(layout?.embedded);
+  const hostTitle = layout?.hostLabel?.trim() || "";
   const { settings } = useBotSettings();
   const paseo = usePaseo();
   const hosts = useHosts();
@@ -225,57 +227,8 @@ export function BotsSidebarHub({ theme, active, navigation, dismiss, openScreen 
 
   const activeAgentId = active?.agent?.id ?? null;
 
-  return (
-    <AvatarTheme dark={dark}>
-      <View style={styles.root}>
-        {/* Top Cockpit Strip */}
-        <View style={[styles.cockpitBar, { borderBottomColor: colors.border }]}>
-          <View style={styles.statusRow}>
-            {attention.length > 0 ? (
-              <View style={[styles.pill, { backgroundColor: `${palette.warning}22`, borderColor: `${palette.warning}55` }]}>
-                <View style={[styles.dot, { backgroundColor: palette.warning }]} />
-                <Text style={[styles.pillText, { color: palette.warning }]}>待处理 {attention.length}</Text>
-              </View>
-            ) : null}
-            {totalRunning > 0 ? (
-              <View style={[styles.pill, { backgroundColor: `${palette.success}1f`, borderColor: `${palette.success}4d` }]}>
-                <View style={[styles.dot, { backgroundColor: palette.success }]} />
-                <Text style={[styles.pillText, { color: palette.success }]}>并行 {totalRunning}</Text>
-              </View>
-            ) : null}
-            {attention.length === 0 && totalRunning === 0 ? (
-              <Text style={[styles.summaryText, { color: colors.foregroundMuted }]}>
-                {settings.status === "ready" ? `${bots.length} 个 Bot` : "加载中..."}
-              </Text>
-            ) : null}
-          </View>
-          <View style={styles.barActions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="新建 Bot"
-              onPress={openNewBot}
-              style={(state) => [
-                styles.iconBtn,
-                isInteractiveState(state) && { backgroundColor: colors.surface2 },
-              ]}
-            >
-              <Icon name="Plus" size={14} color={colors.foregroundMuted} />
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="打开 Bot 工作台"
-              onPress={openBotsWorkbench}
-              style={(state) => [
-                styles.iconBtn,
-                isInteractiveState(state) && { backgroundColor: colors.surface2 },
-              ]}
-            >
-              <Icon name="LayoutGrid" size={14} color={colors.foregroundMuted} />
-            </Pressable>
-          </View>
-        </View>
-
-        <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+  const listBody = (
+    <>
           {/* Exception-First Attention Queue */}
           {attention.length > 0 ? (
             <View style={[styles.attentionBox, { backgroundColor: `${palette.warning}12`, borderColor: `${palette.warning}38` }]}>
@@ -315,24 +268,30 @@ export function BotsSidebarHub({ theme, active, navigation, dismiss, openScreen 
 
           {/* Empty State */}
           {settings.status === "ready" && bots.length === 0 ? (
-            <View style={[styles.emptyCard, { backgroundColor: colors.surface1, borderColor: colors.border }]}>
-              <Text style={[styles.emptyTitle, { color: colors.foreground }]}>按业务域用 Bot 并行推进</Text>
-              <Text style={[styles.emptyBody, { color: colors.foregroundMuted }]}>
-                为每个业务域建一个「大管家 Bot」，指定主机、主目录和多个关联仓库，并行拉起隔离工作树任务，只在需要审批或异常时置顶提醒你。
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                onPress={openNewBot}
-                style={(state) => [
-                  styles.emptyButton,
-                  { backgroundColor: colors.surface2, borderColor: colors.border },
-                  isInteractiveState(state) && { opacity: 0.85 },
-                ]}
-              >
-                <Icon name="Plus" size={13} color={colors.foreground} />
-                <Text style={[styles.emptyButtonText, { color: colors.foreground }]}>新建业务域 Bot</Text>
-              </Pressable>
-            </View>
+            embedded ? (
+              <View style={styles.compactEmptyRow}>
+                <Text style={[styles.metaText, { color: colors.foregroundMuted }]}>该主机暂未配置 Bot，点右上角 + 新建</Text>
+              </View>
+            ) : (
+              <View style={[styles.emptyCard, { backgroundColor: colors.surface1, borderColor: colors.border }]}>
+                <Text style={[styles.emptyTitle, { color: colors.foreground }]}>按业务域用 Bot 并行推进</Text>
+                <Text style={[styles.emptyBody, { color: colors.foregroundMuted }]}>
+                  为每个业务域建一个「大管家 Bot」，指定主机、主目录和多个关联仓库，并行拉起隔离工作树任务，只在需要审批或异常时置顶提醒你。
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={openNewBot}
+                  style={(state) => [
+                    styles.emptyButton,
+                    { backgroundColor: colors.surface2, borderColor: colors.border },
+                    isInteractiveState(state) && { opacity: 0.85 },
+                  ]}
+                >
+                  <Icon name="Plus" size={13} color={colors.foreground} />
+                  <Text style={[styles.emptyButtonText, { color: colors.foreground }]}>新建业务域 Bot</Text>
+                </Pressable>
+              </View>
+            )
           ) : null}
 
           {/* Bot Fleet Tree (grouped by business domain when configured) */}
@@ -457,7 +416,71 @@ export function BotsSidebarHub({ theme, active, navigation, dismiss, openScreen 
               })}
             </View>
           ))}
-        </ScrollView>
+    </>
+  );
+
+  return (
+    <AvatarTheme dark={dark}>
+      <View style={embedded ? styles.embeddedRoot : styles.root}>
+        {/* Top Cockpit Strip */}
+        <View style={[styles.cockpitBar, { borderBottomColor: colors.border }]}>
+          <View style={styles.statusRow}>
+            {hostTitle ? (
+              <Text numberOfLines={1} style={[styles.hostHeading, { color: colors.foreground }]}>
+                {hostTitle}
+              </Text>
+            ) : null}
+            {attention.length > 0 ? (
+              <View style={[styles.pill, { backgroundColor: `${palette.warning}22`, borderColor: `${palette.warning}55` }]}>
+                <View style={[styles.dot, { backgroundColor: palette.warning }]} />
+                <Text style={[styles.pillText, { color: palette.warning }]}>待处理 {attention.length}</Text>
+              </View>
+            ) : null}
+            {totalRunning > 0 ? (
+              <View style={[styles.pill, { backgroundColor: `${palette.success}1f`, borderColor: `${palette.success}4d` }]}>
+                <View style={[styles.dot, { backgroundColor: palette.success }]} />
+                <Text style={[styles.pillText, { color: palette.success }]}>并行 {totalRunning}</Text>
+              </View>
+            ) : null}
+            {attention.length === 0 && totalRunning === 0 ? (
+              <Text style={[styles.summaryText, { color: colors.foregroundMuted }]}>
+                {settings.status === "ready" ? `${bots.length} 个 Bot` : "加载中..."}
+              </Text>
+            ) : null}
+          </View>
+          <View style={styles.barActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="新建 Bot"
+              onPress={openNewBot}
+              style={(state) => [
+                styles.iconBtn,
+                isInteractiveState(state) && { backgroundColor: colors.surface2 },
+              ]}
+            >
+              <Icon name="Plus" size={14} color={colors.foregroundMuted} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="打开 Bot 工作台"
+              onPress={openBotsWorkbench}
+              style={(state) => [
+                styles.iconBtn,
+                isInteractiveState(state) && { backgroundColor: colors.surface2 },
+              ]}
+            >
+              <Icon name="LayoutGrid" size={14} color={colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        </View>
+
+        {embedded ? (
+          <View style={styles.scrollContent}>{listBody}</View>
+        ) : (
+          <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            {listBody}
+          </ScrollView>
+        )}
       </View>
     </AvatarTheme>
   );
@@ -467,6 +490,18 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     minHeight: 0,
+  },
+  embeddedRoot: {
+    minHeight: 0,
+  },
+  hostHeading: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  compactEmptyRow: {
+    paddingHorizontal: 8,
+    paddingVertical: 6,
   },
   cockpitBar: {
     flexDirection: "row",
