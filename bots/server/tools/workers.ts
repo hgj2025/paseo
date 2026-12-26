@@ -1,0 +1,106 @@
+import { z } from "zod";
+import { listWorkers, startWorker, workerSummary, type WorkerReports, type WorkerSummary } from "../workers";
+import { defineTool, type ToolCaller } from "./mcp";
+
+// Coding work goes to workers: sessions in fresh git worktrees that push a
+// branch and open a pull request. Their results come back to the asking chat.
+
+let workerReports: WorkerReports | null = null;
+
+export function setWorkerReports(next: WorkerReports | null): void {
+  workerReports = next;
+}
+
+const local = ({ bot }: ToolCaller) => !bot.hostId;
+
+function describe(worker: WorkerSummary, full: boolean): string {
+  const state = worker.archived ? "archived" : worker.waitingForPermission ? `${worker.status}, waiting for the user's approval in Paseo` : worker.status;
+  const lines = [`- ${worker.title} | ${state} | branch ${worker.branch ?? "unknown"} | ${worker.cwd} | id ${worker.id}`];
+  if (full) {
+    lines.push(worker.pullRequest ? `Pull request: ${worker.pullRequest}` : "No pull request link yet.");
+    if (worker.reply) lines.push("Last reply:", "~~~worker-reply", worker.reply.replaceAll("~~~", "~ ~ ~"), "~~~");
+  }
+  return lines.join("\n");
+}
+
+export const startWorkerTool = defineTool({
+  name: "start_worker",
+  description:
+    "Hand a coding task to a worker: a new coding session in a fresh git worktree of the repository, on its own branch. It makes the change, runs checks, pushes its branch and opens a pull request, and its result comes back to this chat. Use it for any change to code instead of editing the repository yourself. Describe the task fully: what to change, why, and how to verify it.",
+  input: z.object({
+    repo: z.string().min(1).max(4_096).describe("Absolute path of the repository on this host, or any folder inside it."),
+    task: z.string().min(1).max(20_000).describe("The full task for the worker."),
+    title: z.string().max(80).optional().describe("Concise task title shown under 主对话 (e.g. '新流程 合入 release/test')."),
+    branch: z.string().max(200).optional().describe("New branch name. Leave out to have one made from the task."),
+    base: z.string().max(200).optional().describe("Branch to start from. Defaults to the repository's base branch."),
+    provider: z.string().max(100).optional().describe("Agent provider for the worker, such as claude or codex. Defaults to yours."),
+    mode: z.enum(["branch", "in_place"]).optional().describe("branch (default): a fresh worktree on a new branch, for code changes. in_place: the project's own folder, to investigate and report without changing anything."),
+  }),
+  available: local,
+  async run(args, { bot, agentId, host }) {
+    const started = await startWorker(host.requirePaseo(), bot, agentId, args);
+    if (args.mode === "in_place") return `Started worker ${started.workerId} in ${started.repo}. Its findings will come to this chat when it finishes a turn.`;
+    return `Started worker ${started.workerId} on branch ${started.branch} of ${started.repo}. Its result will come to this chat when it finishes a turn; you don't need to wait for it. The user can open it in Paseo to follow along.`;
+  },
+});
+
+export const listWorkersTool = defineTool({
+  name: "list_workers",
+  description: "List your recent workers and continued child sessions: title, status, branch/folder and id.",
+  input: z.object({ include_archived: z.boolean().optional() }),
+  available: local,
+  async run({ include_archived }, { bot, host }) {
+    const paseo = host.requirePaseo();
+    const workers = await listWorkers(paseo, bot.id, include_archived ?? false);
+    const lines = workers.map((worker) => describe(worker, false));
+    const seen = new Set(workers.map((worker) => worker.id));
+    if (workerReports) {
+      const watches = await workerReports.listWatches(bot.id).catch(() => []);
+      for (const { agentId, origin } of watches) {
+        if (seen.has(agentId)) continue;
+        const agent = (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent;
+        if (!agent || (!include_archived && agent.archivedAt)) continue;
+        const state = agent.archivedAt ? "archived" : agent.pendingPermissions?.length ? `${agent.status}, waiting for the user's approval in Paseo` : agent.status;
+        lines.push(`- ${agent.title?.trim() || agentId} | ${state} | session (${origin.repo}) | id ${agent.id}`);
+      }
+    }
+    return lines.length ? lines.join("\n") : "You have no workers or tracked child sessions.";
+  },
+});
+
+export const checkWorkerTool = defineTool({
+  name: "check_worker",
+  description: "Read one of your workers' current state, its pull request link and its last reply.",
+  input: z.object({ worker_id: z.string().min(1).max(200) }),
+  available: local,
+  async run({ worker_id }, { bot, host }) {
+    const worker = await workerSummary(host.requirePaseo(), bot.id, worker_id);
+    if (!worker) throw new Error("That isn't one of your workers.");
+    return describe(worker, true);
+  },
+});
+
+export const messageWorkerTool = defineTool({
+  name: "message_worker",
+  description: "Send one of your idle workers or tracked child sessions a follow-up, such as review feedback or an answer to its question. The result comes back to this chat.",
+  input: z.object({ worker_id: z.string().min(1).max(200), message: z.string().min(1).max(20_000) }),
+  available: local,
+  async run({ worker_id, message }, { bot, host }) {
+    const paseo = host.requirePaseo();
+    const worker = await workerSummary(paseo, bot.id, worker_id);
+    if (worker) {
+      if (worker.archived) throw new Error("That worker is archived. Start a new one.");
+      // Sending to a busy session would steer or replace its turn; wait for its report instead.
+      if (worker.status === "running" || worker.status === "initializing") throw new Error("That worker is still working. Its result will come to this chat; send the follow-up after that.");
+      await paseo.agents.ref(worker_id).send(message);
+      return `Sent to worker ${worker_id}. Its result will come to this chat.`;
+    }
+    const watch = workerReports ? await workerReports.watchOf(worker_id) : null;
+    if (!watch || watch.botId !== bot.id) throw new Error("That isn't one of your workers.");
+    const agent = (await paseo.agents.ref(worker_id).refresh().catch(() => null))?.agent;
+    if (!agent || agent.archivedAt) throw new Error("That session is archived.");
+    if (agent.status === "running" || agent.status === "initializing") throw new Error("That worker is still working. Its result will come to this chat; send the follow-up after that.");
+    await paseo.agents.ref(worker_id).send(message);
+    return `Sent to session ${worker_id}. Its result will come to this chat.`;
+  },
+});
