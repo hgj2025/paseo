@@ -669,7 +669,18 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       colors={colors}
       bot={selectedBot}
       localHost={localHost}
+      history={settings.values.history}
+      library={library}
+      groups={groups}
       bottomInset={bottomInset}
+      onPatch={(patch) => patchBot(selectedBot.id, patch)}
+      flush={flush}
+      onRestore={(snapshot) => {
+        patchBot(selectedBot.id, snapshot);
+        setPanelVersion((version) => version + 1);
+        toast.show("Restored. Undo it from History if needed.", { variant: "success" });
+      }}
+      onSetup={() => select({ botId: selectedBot.id, chatId: null, prompt: SETUP_PROMPT, title: "Setup" })}
       onOpenMainChat={() => select({ botId: selectedBot.id, chatId: null, main: true })}
       onOpenChat={(chatId) => select({ botId: selectedBot.id, chatId })}
       onOpenAgent={(() => {

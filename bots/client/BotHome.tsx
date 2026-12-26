@@ -4,37 +4,55 @@ import { ScrollView, SettingsCard, SettingsSection } from "@getpaseo/plugin/clie
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { Bot } from "../shared/bot";
+import type { Bot, BotGroup, HistoryEntry, Library } from "../shared/bot";
 import { displayTitle } from "../shared/chat";
 import { chatBucket, chatKind, relativeTime, SECTION_LABELS, sidebarTitle, type ChatSection } from "../shared/sidebar";
-import { describeSchedule, nextRun } from "../shared/routines";
 import { duration } from "../shared/telemetry";
-import { channelListRpc, draftListRpc, routineStatusRpc, statsTodayRpc, stewardListRpc, stewardRemoveRpc, workersListRpc } from "../shared/rpc";
+import { channelListRpc, draftListRpc, statsTodayRpc, stewardListRpc, stewardRemoveRpc, workersListRpc } from "../shared/rpc";
 import { Avatar } from "./Avatar";
 import type { BotChat } from "./chat-directory";
 import { useBotChats, useBotHost, type LocalHost } from "./data";
-import { errorText } from "./native";
+import { errorText, nativeTokens } from "./native";
+import { AccessSection, ModelSection, PermissionsSection } from "./panel/AgentSections";
+import type { PanelProps } from "./panel/BotPanel";
 import { Button, CardNote, PressableRow, RowText, StatusBadge, type BadgeVariant } from "./panel/controls";
 import { DraftsSection } from "./panel/DraftsSection";
+import { IdentitySection } from "./panel/IdentitySection";
+import { MemorySection, PlaybooksSection, SkillsSection, SoulSection } from "./panel/KnowledgeSections";
+import { HistorySection, OverviewSection, UsageSection } from "./panel/OverviewSections";
+import { RoutinesSection } from "./panel/RoutinesSection";
+import { WorkersSection } from "./panel/WorkersSection";
+import { WorkspaceSection } from "./panel/WorkspaceSection";
 import { ui } from "./typography";
 
 type Colors = PluginTheme["colors"];
+type HomeTab = "home" | "chats" | "routines" | "memory" | "config";
+type ConfigTab = "workspace" | "model" | "identity" | "tools" | "permissions" | "more";
+
+const CONFIG_TABS: readonly { id: ConfigTab; label: string }[] = [
+  { id: "workspace", label: "业务域与仓库" },
+  { id: "model", label: "模型" },
+  { id: "identity", label: "人设与指令" },
+  { id: "tools", label: "技能与工具" },
+  { id: "permissions", label: "权限" },
+  { id: "more", label: "提示词与历史" },
+];
 
 interface BotHomeProps {
   colors: Colors;
   bot: Bot;
   localHost: LocalHost;
+  history?: HistoryEntry[];
+  library?: Library;
+  groups?: readonly BotGroup[];
   bottomInset?: number;
+  onPatch?(patch: Partial<Bot>): void;
+  flush?(): Promise<void>;
+  onRestore?(snapshot: Bot): void;
+  onSetup?(): void;
   onOpenMainChat?(): void;
   onOpenChat(chatId: string): void;
   onOpenAgent?(agentId: string): void;
-}
-
-const RUN_STATUS: Record<string, string> = { running: "运行中", succeeded: "完成", completed: "完成", failed: "失败", canceled: "已取消", "skipped-busy": "跳过（上次还在跑）", "skipped-missed": "错过", "skipped-missed-catchup": "已补跑" };
-
-function ago(at: string | undefined): string {
-  const text = relativeTime(at);
-  return text === "刚刚" ? text : `${text}前`;
 }
 
 function startOfToday(): number {
@@ -66,7 +84,22 @@ function workerBadge(status: string, waiting: boolean): { label: string; variant
  * progress, what finished today, and today's numbers. Everything is read from
  * the chats, drafts, workers and turn data that already exist.
  */
-export function BotHome({ colors, bot, localHost, bottomInset = 0, onOpenMainChat, onOpenChat, onOpenAgent }: BotHomeProps) {
+export function BotHome({
+  colors,
+  bot,
+  localHost,
+  history = [],
+  library = { skills: [], mcpServers: [] },
+  groups = [],
+  bottomInset = 0,
+  onPatch,
+  flush,
+  onRestore,
+  onSetup,
+  onOpenMainChat,
+  onOpenChat,
+  onOpenAgent,
+}: BotHomeProps) {
   const host = useBotHost(bot.hostId, localHost);
   const chats = useBotChats(host, bot.id);
   const listWorkers = useRpc(workersListRpc);
@@ -120,28 +153,58 @@ export function BotHome({ colors, bot, localHost, bottomInset = 0, onOpenMainCha
   );
   const time = (value: string) => new Date(value).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
   const s = stats.data;
-  const [tab, setTab] = useState<"home" | "chats" | "routines">("home");
+  const [tab, setTab] = useState<HomeTab>("home");
+  const [configTab, setConfigTab] = useState<ConfigTab>("workspace");
+  const modelSummary = bot.provider ? `${bot.provider}${bot.model ? `/${bot.model}` : ""}` : "未选模型";
+  const repoCount = bot.repos?.length ?? 0;
+  const canConfigure = Boolean(onPatch);
+  const panelProps: PanelProps = {
+    colors,
+    bot,
+    localHost,
+    history,
+    library,
+    groups,
+    onPatch: onPatch ?? (() => {}),
+    flush: flush ?? (async () => {}),
+    onRestore: onRestore ?? (() => {}),
+    onSetup: onSetup ?? (() => {}),
+    onOpenChat,
+    onOpenAgent,
+  };
   const header = (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 16 }}>
-        <Avatar avatar={bot.avatar} size={36} />
-        <View style={{ flex: 1 }}>
-          <Text style={{ fontSize: ui(20), fontWeight: "600", color: colors.foreground }}>{bot.name}</Text>
-          <Text style={{ fontSize: ui(13), color: colors.foregroundMuted }}>
-            {needCount ? `${needCount} 件事需要你` : "没有需要你的事"}
-            {` · ${running.length + activeWorkers.length} 件进行中 · 今天完成 ${done.length}`}
+      <Avatar avatar={bot.avatar} size={36} />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Text numberOfLines={1} style={{ fontSize: ui(20), fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
+            {bot.name}
           </Text>
+          {bot.domain?.trim() ? <StatusBadge colors={colors} label={bot.domain.trim()} variant="muted" /> : null}
         </View>
-        {onOpenMainChat ? <Button colors={colors} size="sm" variant="default" label="主对话" onPress={onOpenMainChat} /> : null}
+        <Text numberOfLines={1} style={{ fontSize: ui(13), color: colors.foregroundMuted, marginTop: 2 }}>
+          {needCount ? `${needCount} 件事需要你` : "没有需要你的事"}
+          {` · ${running.length + activeWorkers.length} 件进行中 · ${modelSummary}`}
+          {repoCount > 0 ? ` · ${repoCount} 仓` : ""}
+        </Text>
       </View>
+      {onOpenMainChat ? <Button colors={colors} size="sm" variant="default" label="主对话" onPress={onOpenMainChat} /> : null}
+    </View>
   );
   const [showAllDone, setShowAllDone] = useState(false);
-  const routineStatus = useRpc(routineStatusRpc);
-  const records = useQuery({ queryKey: ["paseo-bots", "routines-status"], enabled: local && tab === "routines", queryFn: () => routineStatus({}), refetchInterval: 30_000 });
   const routineIds = new Set(bot.routines.map((routine) => routine.id));
 
+  const tabItems: readonly (readonly [HomeTab, string])[] = [
+    ["home", needCount ? `主页 · ${needCount}` : "主页"],
+    ["chats", `对话 · ${all.length}`],
+    ["routines", bot.routines.length ? `自动任务 · ${bot.routines.length}` : "自动任务"],
+    ["memory", "记忆"],
+    ...(canConfigure ? ([["config", "配置"]] as const) : []),
+  ];
+
   const tabs = (
-    <View style={{ flexDirection: "row", gap: 4, marginBottom: 16, borderBottomWidth: 1, borderBottomColor: colors.border }}>
-      {([["home", needCount ? `主页 · ${needCount}` : "主页"], ["chats", `对话 · ${all.length}`], ["routines", `自动任务 · ${bot.routines.length}`]] as const).map(([id, label]) => (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, marginBottom: 16, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+      {tabItems.map(([id, label]) => (
         <Pressable key={id} accessibilityRole="tab" accessibilityState={{ selected: tab === id }} onPress={() => setTab(id)} style={{ paddingVertical: 8, paddingHorizontal: 12, borderBottomWidth: 2, borderBottomColor: tab === id ? colors.foreground : "transparent", marginBottom: -1 }}>
           <Text style={{ fontSize: ui(14), fontWeight: tab === id ? "600" : "400", color: tab === id ? colors.foreground : colors.foregroundMuted }}>{label}</Text>
         </Pressable>
@@ -166,28 +229,85 @@ export function BotHome({ colors, bot, localHost, bottomInset = 0, onOpenMainCha
   }
 
   if (tab === "routines") {
-    const now = new Date();
     return (
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 24, paddingBottom: 32 + bottomInset, gap: 8, maxWidth: 760, width: "100%", alignSelf: "center" }}>
+      <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1 }} contentContainerStyle={{ padding: 24, paddingBottom: 32 + bottomInset, gap: 16, maxWidth: 760, width: "100%", alignSelf: "center" }}>
         {header}
         {tabs}
-        <SettingsSection title="自动任务" info="在 bot 设置的“自动任务”里新建、修改或手动运行。">
-          <SettingsCard>
-            {bot.routines.length === 0 ? <CardNote colors={colors} text="还没有自动任务" /> : null}
-            {bot.routines.map((routine) => {
-              const record = records.data?.routines[routine.id];
-              const last = record?.runs.at(-1);
-              const next = routine.enabled ? nextRun(routine.schedule, new Date(record?.lastRunAt ?? routine.createdAt), now) : null;
-              const parts = [describeSchedule(routine.schedule), next ? `下次 ${next.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}` : routine.enabled ? "" : "已暂停", last ? `上次 ${ago(last.endedAt ?? last.startedAt)} · ${RUN_STATUS[last.status] ?? last.status}` : "还没运行过"].filter(Boolean);
-              const open = last?.agentId;
-              return (
-                <PressableRow key={routine.id} colors={colors} accessibilityLabel={routine.name} onPress={() => { if (open) onOpenChat(open); }}>
-                  {() => <RowText colors={colors} label={routine.name || "未命名任务"} hint={parts.join(" · ")} hintLines={2} />}
-                </PressableRow>
-              );
-            })}
-          </SettingsCard>
-        </SettingsSection>
+        <RoutinesSection {...panelProps} />
+        <WorkersSection {...panelProps} />
+      </ScrollView>
+    );
+  }
+
+  if (tab === "memory") {
+    return (
+      <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1 }} contentContainerStyle={{ padding: 24, paddingBottom: 32 + bottomInset, gap: 16, maxWidth: 760, width: "100%", alignSelf: "center" }}>
+        {header}
+        {tabs}
+        <MemorySection {...panelProps} />
+      </ScrollView>
+    );
+  }
+
+  if (tab === "config" && canConfigure) {
+    const tokens = nativeTokens(colors);
+    return (
+      <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1 }} contentContainerStyle={{ padding: 24, paddingBottom: 32 + bottomInset, gap: 16, maxWidth: 760, width: "100%", alignSelf: "center" }}>
+        {header}
+        {tabs}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {CONFIG_TABS.map((item) => {
+            const active = configTab === item.id;
+            return (
+              <Pressable
+                key={item.id}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                onPress={() => setConfigTab(item.id)}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: active ? tokens.borderAccent : colors.border,
+                  backgroundColor: active ? colors.surface2 : colors.surface1,
+                }}
+              >
+                <Text style={{ fontSize: ui(12), fontWeight: active ? "600" : "400", color: active ? colors.foreground : colors.foregroundMuted }}>
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        {configTab === "workspace" ? <WorkspaceSection {...panelProps} /> : null}
+        {configTab === "model" ? (
+          <>
+            <ModelSection {...panelProps} />
+            <CardNote colors={colors} text={`可选模型来自 ${host.label} 主机已启用的提供商；如需新增网关或开启其他提供商，请在 Paseo 左下角「设置 → ${host.label} → 提供商」中启用。`} />
+          </>
+        ) : null}
+        {configTab === "identity" ? (
+          <>
+            <IdentitySection {...panelProps} />
+            <SoulSection {...panelProps} />
+          </>
+        ) : null}
+        {configTab === "tools" ? (
+          <>
+            <SkillsSection {...panelProps} />
+            <PlaybooksSection {...panelProps} />
+            <AccessSection {...panelProps} />
+          </>
+        ) : null}
+        {configTab === "permissions" ? <PermissionsSection {...panelProps} /> : null}
+        {configTab === "more" ? (
+          <>
+            <OverviewSection {...panelProps} />
+            <UsageSection {...panelProps} />
+            <HistorySection {...panelProps} />
+          </>
+        ) : null}
       </ScrollView>
     );
   }
