@@ -160,24 +160,27 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
       return sessionLatestTimestamp(b, bSessions).localeCompare(sessionLatestTimestamp(a, aSessions));
     });
 
-    const anyDomain = ordered.some((bot) => Boolean((bot.domain ?? "").trim()));
+    // Only draw domain sub-headings when a host has multiple bots sharing a domain;
+    // avoid burning an extra header line above a lone bot.
+    const byDomain = new Map<string, Bot[]>();
+    for (const bot of ordered) {
+      const key = (bot.domain ?? "").trim() || "其他";
+      const bucket = byDomain.get(key);
+      if (bucket) bucket.push(bot);
+      else byDomain.set(key, [bot]);
+    }
+    const showDomainHeaders =
+      ordered.length >= 3 && [...byDomain.values()].some((list) => list.length >= 2);
     const groups: { domain: string; bots: Bot[] }[] = [];
-    if (!anyDomain) {
+    if (!showDomainHeaders) {
       if (ordered.length > 0) groups.push({ domain: "", bots: ordered });
     } else {
-      const byDomain = new Map<string, Bot[]>();
-      for (const bot of ordered) {
-        const key = (bot.domain ?? "").trim() || "其他";
-        const bucket = byDomain.get(key);
-        if (bucket) bucket.push(bot);
-        else byDomain.set(key, [bot]);
-      }
       for (const [domain, list] of byDomain.entries()) {
         groups.push({ domain, bots: list });
       }
     }
 
-    return { attention: attentionList, groupedBots: groups, hasDomains: anyDomain, totalRunning: running };
+    return { attention: attentionList, groupedBots: groups, hasDomains: showDomainHeaders, totalRunning: running };
   }, [bots, byBotId]);
 
   const colors = theme.colors;
@@ -419,63 +422,58 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
     </>
   );
 
+  const showHeader = embedded || attention.length > 0 || totalRunning > 0 || bots.length > 0;
+
   return (
     <AvatarTheme dark={dark}>
       <View style={embedded ? styles.embeddedRoot : styles.root}>
-        {/* Top Cockpit Strip */}
-        <View style={[styles.cockpitBar, { borderBottomColor: colors.border }]}>
-          <View style={styles.statusRow}>
-            {hostTitle ? (
-              <Text numberOfLines={1} style={[styles.hostHeading, { color: colors.foreground }]}>
-                {hostTitle}
-              </Text>
-            ) : null}
-            {attention.length > 0 ? (
-              <View style={[styles.pill, { backgroundColor: `${palette.warning}22`, borderColor: `${palette.warning}55` }]}>
-                <View style={[styles.dot, { backgroundColor: palette.warning }]} />
-                <Text style={[styles.pillText, { color: palette.warning }]}>待处理 {attention.length}</Text>
-              </View>
-            ) : null}
-            {totalRunning > 0 ? (
-              <View style={[styles.pill, { backgroundColor: `${palette.success}1f`, borderColor: `${palette.success}4d` }]}>
-                <View style={[styles.dot, { backgroundColor: palette.success }]} />
-                <Text style={[styles.pillText, { color: palette.success }]}>并行 {totalRunning}</Text>
-              </View>
-            ) : null}
-            {attention.length === 0 && totalRunning === 0 ? (
-              <Text style={[styles.summaryText, { color: colors.foregroundMuted }]}>
-                {settings.status === "ready" ? `${bots.length} 个 Bot` : "加载中..."}
-              </Text>
-            ) : null}
+        {/* Minimal Cockpit Header */}
+        {showHeader ? (
+          <View style={styles.cockpitBar}>
+            <View style={styles.statusRow}>
+              {hostTitle ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`打开 ${hostTitle} Bot 工作台`}
+                  onPress={openBotsWorkbench}
+                  style={styles.hostHeadingBtn}
+                >
+                  <Text numberOfLines={1} style={[styles.hostHeading, { color: colors.foregroundMuted }]}>
+                    {hostTitle}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {attention.length > 0 ? (
+                <View style={[styles.pill, { backgroundColor: `${palette.warning}22`, borderColor: `${palette.warning}55` }]}>
+                  <View style={[styles.dot, { backgroundColor: palette.warning }]} />
+                  <Text style={[styles.pillText, { color: palette.warning }]}>待处理 {attention.length}</Text>
+                </View>
+              ) : null}
+              {totalRunning > 0 ? (
+                <View style={[styles.pill, { backgroundColor: `${palette.success}1f`, borderColor: `${palette.success}4d` }]}>
+                  <View style={[styles.dot, { backgroundColor: palette.success }]} />
+                  <Text style={[styles.pillText, { color: palette.success }]}>并行 {totalRunning}</Text>
+                </View>
+              ) : null}
+            </View>
+            <View style={styles.barActions}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={hostTitle ? `在 ${hostTitle} 新建 Bot` : "新建 Bot"}
+                onPress={openNewBot}
+                style={(state) => [
+                  styles.iconBtn,
+                  isInteractiveState(state) && { backgroundColor: colors.surface2 },
+                ]}
+              >
+                <Icon name="Plus" size={14} color={colors.foregroundMuted} />
+              </Pressable>
+            </View>
           </View>
-          <View style={styles.barActions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="新建 Bot"
-              onPress={openNewBot}
-              style={(state) => [
-                styles.iconBtn,
-                isInteractiveState(state) && { backgroundColor: colors.surface2 },
-              ]}
-            >
-              <Icon name="Plus" size={14} color={colors.foregroundMuted} />
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="打开 Bot 工作台"
-              onPress={openBotsWorkbench}
-              style={(state) => [
-                styles.iconBtn,
-                isInteractiveState(state) && { backgroundColor: colors.surface2 },
-              ]}
-            >
-              <Icon name="LayoutGrid" size={14} color={colors.foregroundMuted} />
-            </Pressable>
-          </View>
-        </View>
+        ) : null}
 
         {embedded ? (
-          <View style={styles.scrollContent}>{listBody}</View>
+          <View style={styles.embeddedContent}>{listBody}</View>
         ) : (
           <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
             {listBody}
@@ -494,23 +492,34 @@ const styles = StyleSheet.create({
   embeddedRoot: {
     minHeight: 0,
   },
+  hostHeadingBtn: {
+    flexShrink: 1,
+    paddingHorizontal: 2,
+    paddingVertical: 1,
+  },
   hostHeading: {
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: "600",
+    letterSpacing: 0.3,
     flexShrink: 1,
   },
   compactEmptyRow: {
     paddingHorizontal: 8,
-    paddingVertical: 6,
+    paddingVertical: 4,
   },
   cockpitBar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingTop: 2,
+    paddingBottom: 2,
     gap: 6,
+  },
+  embeddedContent: {
+    paddingHorizontal: 6,
+    paddingTop: 2,
+    gap: 2,
   },
   statusRow: {
     flexDirection: "row",
@@ -553,8 +562,8 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingHorizontal: 6,
-    paddingVertical: 8,
-    gap: 6,
+    paddingVertical: 4,
+    gap: 4,
   },
   attentionBox: {
     borderRadius: 8,
