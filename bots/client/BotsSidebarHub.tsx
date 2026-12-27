@@ -10,6 +10,7 @@ import type { ManagedSessionSummary } from "../shared/rpc";
 import { Avatar, AvatarTheme } from "./Avatar";
 import { RenameDialog } from "./BotDialogs";
 import { useAllManagedSessions, useChatInvalidation } from "./data";
+import { hostIsOffline } from "../shared/sidebar";
 import { confirmDialog } from "./native";
 import { NewBotFlow } from "./NewBotFlow";
 import { SearchField } from "./panel/controls";
@@ -164,6 +165,9 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
     return map;
   }, [hosts]);
 
+  /** The list stays from before the connection dropped, so it has to say it's old. */
+  const offline = hostIsOffline(hosts, localHostId);
+
   const { attention, groupedBots, totalRunning } = useMemo(() => {
     const attentionList: AttentionEntry[] = [];
     let running = 0;
@@ -296,12 +300,17 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
   };
 
   const openManagedSession = (bot: Bot, session: ManagedSessionSummary) => {
+    const targetHostId = bot.hostId || localHostId;
+    const downHostId = [localHostId, targetHostId].find((id) => hostIsOffline(hosts, id));
+    if (downHostId) {
+      toast.error(`${hostLabels.get(downHostId) ?? "这台主机"} 已离线，连上后才能打开会话`);
+      return;
+    }
     if (session.kind === "bot_chat" && session.targetBotId) {
       openScreen(chatScreen({ botId: session.targetBotId, chatId: session.id }, session.subtitle || bot.name));
       dismiss();
       return;
     }
-    const targetHostId = bot.hostId || localHostId;
     if (!targetHostId) {
       openBotHome(bot);
       return;
@@ -323,7 +332,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
           {attention.length > 0 ? (
             <View style={[styles.attentionBox, { backgroundColor: `${palette.warning}12`, borderColor: `${palette.warning}38` }]}>
               <View style={styles.sectionHeader}>
-                <Text style={[styles.sectionTitle, { color: palette.warning }]}>需立即处理 ({attention.length})</Text>
+                <Text style={[styles.sectionTitle, { color: palette.warning }]}>{offline ? "离线前待处理" : "需立即处理"} ({attention.length})</Text>
               </View>
               {attention.map(({ bot, session }) => {
                 const isPerm = session.waitingForPermission;
@@ -554,13 +563,19 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                   </Text>
                 </Pressable>
               ) : null}
-              {attention.length > 0 ? (
+              {offline ? (
+                <View style={[styles.pill, { backgroundColor: colors.surface2, borderColor: colors.border }]}>
+                  <View style={[styles.dot, { backgroundColor: colors.foregroundMuted }]} />
+                  <Text style={[styles.pillText, { color: colors.foregroundMuted }]}>离线</Text>
+                </View>
+              ) : null}
+              {!offline && attention.length > 0 ? (
                 <View style={[styles.pill, { backgroundColor: `${palette.warning}22`, borderColor: `${palette.warning}55` }]}>
                   <View style={[styles.dot, { backgroundColor: palette.warning }]} />
                   <Text style={[styles.pillText, { color: palette.warning }]}>待处理 {attention.length}</Text>
                 </View>
               ) : null}
-              {totalRunning > 0 ? (
+              {!offline && totalRunning > 0 ? (
                 <View style={[styles.pill, { backgroundColor: `${palette.success}1f`, borderColor: `${palette.success}4d` }]}>
                   <View style={[styles.dot, { backgroundColor: palette.success }]} />
                   <Text style={[styles.pillText, { color: palette.success }]}>并行 {totalRunning}</Text>

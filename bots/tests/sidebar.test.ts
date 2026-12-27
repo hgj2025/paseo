@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { pixelAvatar } from "../shared/avatar";
 import { darkBackground } from "../shared/pixel";
 import { botSettings, BotListUiSchema, DEFAULT_BOT_LIST_UI } from "../shared/bot";
-import { aggregateBuckets, applyStoredOrdering, chatBucket, moveKey, orderChats } from "../shared/sidebar";
+import { aggregateBuckets, applyStoredOrdering, chatBucket, hostIsOffline, moveKey, orderChats } from "../shared/sidebar";
 
 describe("chatBucket", () => {
   const base = { status: "idle", pendingPermissions: [], requiresAttention: false, attentionReason: null };
@@ -166,5 +166,18 @@ describe("activity ignores viewing metadata", () => {
     const recent = { id: "recent", createdAt: "2026-01-02", lastUserMessageAt: "2026-01-10", updatedAt: "2026-01-11" };
     expect(orderChats([old, recent], "activity").map(x => x.id)).toEqual(["recent", "viewed"]);
     expect(orderChats([{ ...old, updatedAt: "2026-02-01" }, recent], "activity").map(x => x.id)).toEqual(["recent", "viewed"]);
+  });
+});
+
+describe("hostIsOffline", () => {
+  const hosts = [
+    { serverId: "a", status: "online" },
+    { serverId: "b", status: "offline" },
+    { serverId: "c", status: "error" },
+    { serverId: "d", status: "connecting" },
+  ];
+
+  it("only calls a host offline once its connection is known to be down", () => {
+    expect(["a", "b", "c", "d", "unknown"].filter((id) => hostIsOffline(hosts, id))).toEqual(["b", "c"]);
   });
 });

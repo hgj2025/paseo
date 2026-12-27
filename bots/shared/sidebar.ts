@@ -237,3 +237,9 @@ export function findMainChat<
   }
   return best;
 }
+
+/** Whether a host is known to have lost its connection. One that isn't listed, or is still connecting, isn't called offline. */
+export function hostIsOffline(hosts: readonly { serverId: string; status: string }[], hostId: string): boolean {
+  const status = hosts.find((host) => host.serverId === hostId)?.status;
+  return status === "offline" || status === "error";
+}
