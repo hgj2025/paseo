@@ -16,6 +16,7 @@ import { requestIntent } from "./client/intent";
 import { RoutinesScreen } from "./client/RoutinesScreen";
 import { PaseoBotsSidebar } from "./client/PaseoSidebar";
 import { BotsSidebarHub, type SidebarHubProps } from "./client/BotsSidebarHub";
+import { markBotListInSidebar } from "./client/sidebar-link";
 import { BackBar } from "./client/library/parts";
 import { useTypeScale } from "./client/typography";
 import { installTooltips } from "./client/ui/Tooltip";
@@ -31,7 +32,7 @@ const BOTS_SCREEN = "bots";
 
 function BotsPage({ props, title, onBack, children }: { props: PluginScreenProps; title: string; onBack(): void; children: ReactNode }) {
   useTypeScale();
-  return <View style={{ flex: 1, backgroundColor: props.theme.colors.surface0 }}><BackBar colors={props.theme.colors} title={title} backLabel="Back to Bots" onBack={onBack} />{children}</View>;
+  return <View style={{ flex: 1, backgroundColor: props.theme.colors.surface0 }}><BackBar colors={props.theme.colors} title={title} backLabel="返回 Bot" onBack={onBack} />{children}</View>;
 }
 
 function registerBotScreen(client: PluginClientContext, definition: typeof BOT_SCREENS[number]) {
@@ -59,6 +60,7 @@ export default function contribute(client: PluginClientContext) {
   const registerSidebarView = (client as unknown as {
     addSidebarView?: (contribution: { id: string; title: string; Component: (props: Omit<SidebarHubProps, "openScreen">) => ReactNode }) => void;
   }).addSidebarView;
+  if (registerSidebarView) markBotListInSidebar();
   registerSidebarView?.({
     id: "bots-cockpit",
     title: "Bots",
@@ -71,10 +73,10 @@ export default function contribute(client: PluginClientContext) {
     return null;
   }
   client.addScreen({ id: "bot-preferences", title: "Bots", Component: PreviousSettingsRoute });
-  client.addScreen({ id: "bot-routines", title: "Bots", Component: (props) => <BotsPage props={props} title="Routines" onBack={backToBots}><RoutinesScreen {...props} openScreen={(input) => client.openScreen(input)} /></BotsPage> });
+  client.addScreen({ id: "bot-routines", title: "Bots", Component: (props) => <BotsPage props={props} title="自动任务" onBack={backToBots}><RoutinesScreen {...props} openScreen={(input) => client.openScreen(input)} /></BotsPage> });
   client.addCommandCenterItem({
     id: "open-bots",
-    title: "Open Bots",
+    title: "打开 Bot",
     icon: "Bot",
     keywords: ["bot", "assistant", "persona"],
     context: "global",
@@ -84,7 +86,7 @@ export default function contribute(client: PluginClientContext) {
   });
   client.addCommandCenterItem({
     id: "new-bot",
-    title: "New bot",
+    title: "新建 Bot",
     icon: "Plus",
     keywords: ["bot", "create", "assistant"],
     context: "global",
@@ -105,7 +107,7 @@ export default function contribute(client: PluginClientContext) {
   // Orca hands work to a bot by mentioning it; here, /bot in any session hands that session over.
   client.addSlashCommand({
     name: "bot",
-    description: "Hand this session to a bot to follow up",
+    description: "把这个会话交给 Bot 跟进",
     argumentHint: "<bot name> [goal]",
     context: "agent",
     async onSubmit({ agent, args, rpc, openScreen }) {

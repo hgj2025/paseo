@@ -114,6 +114,9 @@ describe("fitColumns", () => {
     expect(tight).toEqual({ list: 320, panel: 280 });
     expect(1000 - tight.list - tight.panel!).toBeGreaterThanOrEqual(CENTER_MIN_WIDTH);
     expect(fitColumns(800, 320, 320)).toEqual({ list: 200, panel: 240 });
+    // Without a list the settings panel may use its space.
+    expect(fitColumns(1000, null, 513)).toEqual({ list: 0, panel: 513 });
+    expect(fitColumns(700, null, 513)).toEqual({ list: 0, panel: 300 });
     expect(fitColumns(900, 700, null)).toEqual({ list: 500, panel: null });
   });
 });

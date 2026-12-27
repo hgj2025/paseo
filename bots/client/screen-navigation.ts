@@ -6,13 +6,13 @@ import { newUuid } from "../shared/uuid";
 export type BotScreen = "bots" | "bot-chat" | "bot-settings" | "bot-section" | "bot-library" | "bot-library-item" | "bot-teams";
 
 export const BOT_SCREENS: { id: BotScreen; title: string }[] = [
-  { id: "bots", title: "Bots" },
-  { id: "bot-chat", title: "Chat" },
-  { id: "bot-settings", title: "Bot settings" },
-  { id: "bot-section", title: "Bot settings" },
-  { id: "bot-library", title: "Skills & Tools" },
-  { id: "bot-library-item", title: "Skills & Tools" },
-  { id: "bot-teams", title: "Team map" },
+  { id: "bots", title: "Bot" },
+  { id: "bot-chat", title: "对话" },
+  { id: "bot-settings", title: "Bot 设置" },
+  { id: "bot-section", title: "Bot 设置" },
+  { id: "bot-library", title: "技能与工具" },
+  { id: "bot-library-item", title: "技能与工具" },
+  { id: "bot-teams", title: "团队图" },
 ];
 
 /** Layout changes rebuild selection objects but must not invalidate the same in-flight draft. */
@@ -62,17 +62,17 @@ export function resolveBotScreen(screen: BotScreen, params: PluginScreenParams):
 export function parentScreen(screen: BotScreen, params: PluginScreenParams): { label: string; target: PluginOpenScreenInput } | null {
   if (screen === "bots") return null;
   if (screen === "bot-section" && params.botId) {
-    return { label: "Bot settings", target: { screenId: "bot-settings", params: { botId: params.botId, title: "Bot settings" } } };
+    return { label: "Bot 设置", target: { screenId: "bot-settings", params: { botId: params.botId, title: "Bot 设置" } } };
   }
-  if (screen === "bot-library-item") return { label: "Skills & Tools", target: { screenId: "bot-library" } };
-  return { label: "Bots", target: { screenId: "bots" } };
+  if (screen === "bot-library-item") return { label: "技能与工具", target: { screenId: "bot-library" } };
+  return { label: "Bot", target: { screenId: "bots" } };
 }
 
 export function libraryScreen(target: LibraryTarget | null, title?: string): PluginOpenScreenInput {
   if (!target) return { screenId: "bot-library" };
   return {
     screenId: "bot-library-item",
-    params: { kind: target.kind, ...("id" in target ? { itemId: target.id } : {}), title: title || (target.kind === "apps" ? "Connected apps" : "id" in target ? target.id : "Skills & Tools") },
+    params: { kind: target.kind, ...("id" in target ? { itemId: target.id } : {}), title: title || (target.kind === "apps" ? "已连接的应用" : "id" in target ? target.id : "技能与工具") },
   };
 }
 

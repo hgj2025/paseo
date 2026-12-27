@@ -26,7 +26,7 @@ interface TeamTabsProps {
 }
 
 function tabLabel(tab: TeamTab): string {
-  return tab.group ? tab.group.name || "Untitled team" : "Other bots";
+  return tab.group ? tab.group.name || "未命名团队" : "其他 Bot";
 }
 
 /** The tab's icon: the team's logo, or a bot for the bots without a team. */
@@ -47,8 +47,8 @@ export function TeamTabsRow({ colors, tabs, openTab, onTab, onTeamMenu, onNewTea
       <View style={{ paddingHorizontal: 4 }}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="New team"
-          {...tooltip("New team", "bottom")}
+          accessibilityLabel="新建团队"
+          {...tooltip("新建团队", "bottom")}
           onPress={onNewTeam}
           {...add.hoverProps}
           style={({ pressed }) => ({ width: 28, height: 28, borderRadius: 6, alignItems: "center", justifyContent: "center", backgroundColor: add.hovered || pressed ? nativeTokens(colors).interactionHighlight : "transparent" })}
@@ -97,11 +97,11 @@ export function TeamTabSwitcher({ colors, tabs, openTab, onTab, onNewTeam }: Tea
     void measureAnchor(ref).then((anchor) =>
       menu.open({
         anchor: anchor ?? { x: 0, y: 0, width: 0, height: 0 },
-        title: "Teams",
+        title: "团队",
         entries: [
           ...tabs.map((tab) => ({ label: tabLabel(tab), leading: <TabIcon colors={colors} tab={tab} highlighted />, selected: tab.id === openTab.id, onSelect: () => onTab(tab.id) })),
           { kind: "separator" as const },
-          { label: "New team", icon: "Plus", onSelect: onNewTeam },
+          { label: "新建团队", icon: "Plus", onSelect: onNewTeam },
         ],
       }),
     );

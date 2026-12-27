@@ -118,7 +118,7 @@ export function BotSidebar(props: BotSidebarProps) {
   }
   return (
     <View style={{ flex: 1, paddingBottom: bottomInset, backgroundColor: tokens.surfaceSidebar }}>
-      {available.length || query ? <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 6 }}><SearchField colors={colors} value={query} onChangeText={setQuery} placeholder="Find bots…" /></View> : null}
+      {available.length || query ? <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 6 }}><SearchField colors={colors} value={query} onChangeText={setQuery} placeholder="查找 Bot…" /></View> : null}
       <ScrollView
         ref={listRef}
         testID="bots-chat-list"
@@ -132,18 +132,18 @@ export function BotSidebar(props: BotSidebarProps) {
         {shown.map((bot) => (
           <BotGroup key={bot.id} {...rowProps} tokens={tokens} bot={bot} lead={bot.id === leadId} pinnedIds={pinnedIds} />
         ))}
-        {terms.length > 0 && shown.length === 0 ? <EmptyState colors={colors} title="No matching bots" description="Search by name, role or description." action={{ icon: "X", label: "Clear search", onPress: () => setQuery("") }} /> : openTab?.group && shown.length === 0 ? (
-          <EmptyState colors={colors} title="No bots on this team" description="Add bots to it in the team's settings." action={{ icon: "Pencil", label: "Edit team", onPress: () => onEditTeam(openTab.group!) }} />
+        {terms.length > 0 && shown.length === 0 ? <EmptyState colors={colors} title="没有匹配的 Bot" description="可按名称、职责或描述查找" action={{ icon: "X", label: "清除", onPress: () => setQuery("") }} /> : openTab?.group && shown.length === 0 ? (
+          <EmptyState colors={colors} title="这个团队还没有 Bot" description="在团队设置里添加" action={{ icon: "Pencil", label: "编辑团队", onPress: () => onEditTeam(openTab.group!) }} />
         ) : bots.length === 0 ? (
           hiddenArchivedCount > 0 ? (
             <EmptyState
               colors={colors}
-              title="All bots are archived"
-              description="Show archived bots to see them here."
-              action={{ icon: "Archive", label: "Show archived", onPress: onShowArchived }}
+              title="Bot 都已归档"
+              description="显示已归档的 Bot 后可在这里看到"
+              action={{ icon: "Archive", label: "显示已归档", onPress: onShowArchived }}
             />
           ) : (
-            <EmptyState colors={colors} title="No bots yet" description="Create a bot to get started" action={{ icon: "Plus", label: "New bot", onPress: onNewBot }} />
+            <EmptyState colors={colors} title="还没有 Bot" description="新建一个开始使用" action={{ icon: "Plus", label: "新建 Bot", onPress: onNewBot }} />
           )
         ) : null}
       </ScrollView>
@@ -163,8 +163,8 @@ function SectionHeader({ colors, onDisplayMenu }: { colors: Colors; onDisplayMen
       <Pressable
         ref={ref}
         accessibilityRole="button"
-        accessibilityLabel="Bot list options"
-        {...tooltip("Bot list options", "bottom")}
+        accessibilityLabel="Bot 列表选项"
+        {...tooltip("Bot 列表选项", "bottom")}
         onPress={() => void measureAnchor(ref).then((anchor) => anchor && onDisplayMenu(anchor))}
         {...hoverProps}
         style={{ width: 28, height: 28, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: hovered ? colors.surface1 : "transparent" }}
@@ -182,7 +182,7 @@ function Footer({ colors, onNewBot, onTeamMap }: { colors: Colors; onNewBot(): v
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8, paddingVertical: 12, borderTopWidth: 1, borderTopColor: colors.border }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="New bot"
+        accessibilityLabel="新建 Bot"
         onPress={onNewBot}
         {...hoverProps}
         style={({ pressed }) => [
@@ -203,11 +203,11 @@ function Footer({ colors, onNewBot, onTeamMap }: { colors: Colors; onNewBot(): v
       >
         <Icon name="Plus" size={14} color={hovered ? colors.foreground : colors.foregroundMuted} />
         <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: ui(14), color: hovered ? colors.foreground : colors.foregroundMuted }}>
-          New bot
+          新建 Bot
         </Text>
       </Pressable>
-      <FooterIconButton colors={colors} icon="Network" label="Team map" onPress={onTeamMap} />
-      <FooterIconButton colors={colors} icon="Blocks" label="Skills & Tools" onPress={() => openLibrary()} />
+      <FooterIconButton colors={colors} icon="Network" label="团队图" onPress={onTeamMap} />
+      <FooterIconButton colors={colors} icon="Blocks" label="技能与工具" onPress={() => openLibrary()} />
     </View>
   );
 }
@@ -286,13 +286,13 @@ function PinnedSection(props: PinnedProps) {
     <View style={{ marginBottom: 4 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="Pinned"
+        accessibilityLabel="已置顶"
         accessibilityState={{ expanded: !collapsed }}
         onPress={onTogglePinnedSection}
         {...hoverProps}
         style={[{ minHeight: 36, flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 4, paddingHorizontal: 8, paddingVertical: 4 }, noSelect]}
       >
-        <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>Pinned</Text>
+        <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>已置顶</Text>
         {hovered || touch ? <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={12} color={colors.foregroundMuted} /> : null}
       </Pressable>
       {collapsed ? null : (
@@ -540,8 +540,8 @@ function BotRow({ colors, tokens, bot, lead, touch, isOpen, aggregate, hostLabel
         <View style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center", flexShrink: 0, opacity: actionsVisible ? 1 : 0 }} pointerEvents={actionsVisible ? "auto" : "none"}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`New chat with ${bot.name}`}
-            {...tooltip("New chat", "bottom")}
+            accessibilityLabel={`和 ${bot.name} 新建对话`}
+            {...tooltip("新建对话", "bottom")}
             hitSlop={8}
             onPress={() => onSelect({ botId: bot.id, chatId: null })}
             {...plus.hoverProps}
@@ -561,7 +561,7 @@ function BotRow({ colors, tokens, bot, lead, touch, isOpen, aggregate, hostLabel
           <KebabButton
             colors={colors}
             buttonRef={kebabRef}
-            label="Bot actions"
+            label="Bot 操作"
             box
             onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onBotMenu(bot, anchor, "kebab"))}
           />
@@ -669,7 +669,7 @@ const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, kind, selecte
           {/* A short scrim in the row's colour hides the title's tail under the kebab, as native does. */}
           {touch ? null : <View pointerEvents="none" style={{ width: 16, backgroundColor: hovered ? colors.surface1 : "transparent" }} />}
           <View style={{ backgroundColor: selected ? tokens.surfaceSidebarSelected : colors.surface1 }}>
-            <KebabButton colors={colors} buttonRef={kebabRef} label="Chat actions" onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onMenu(anchor, "kebab"))} />
+            <KebabButton colors={colors} buttonRef={kebabRef} label="对话操作" onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onMenu(anchor, "kebab"))} />
           </View>
         </View>
       ) : null}
@@ -754,7 +754,7 @@ function MainChatRow({ colors, tokens, chat, childCount = 0, selected, touch, on
       {showKebab && onMenu ? (
         <View style={{ position: "absolute", top: 8, right: 12, flexDirection: "row" }}>
           <View style={{ backgroundColor: selected ? tokens.surfaceSidebarSelected : colors.surface1 }}>
-            <KebabButton colors={colors} buttonRef={kebabRef} label="Main chat actions" onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onMenu(anchor, "kebab"))} />
+            <KebabButton colors={colors} buttonRef={kebabRef} label="主对话操作" onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onMenu(anchor, "kebab"))} />
           </View>
         </View>
       ) : null}
@@ -856,7 +856,7 @@ const ManagedSessionRow = memo(function ManagedSessionRow({ colors, tokens, sess
             </Pressable>
           ) : null}
           {onMenu ? (
-            <KebabButton colors={colors} buttonRef={kebabRef} label="Child session actions" onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onMenu(anchor, "kebab"))} />
+            <KebabButton colors={colors} buttonRef={kebabRef} label="子会话操作" onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onMenu(anchor, "kebab"))} />
           ) : null}
         </View>
       ) : null}
@@ -933,7 +933,7 @@ function NewChatGhostRow({ colors, tokens, selected, onPress }: { colors: Colors
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel="New chat"
+      accessibilityLabel="新建对话"
       accessibilityState={{ selected }}
       onPress={onPress}
       {...hoverProps}
@@ -959,7 +959,7 @@ function NewChatGhostRow({ colors, tokens, selected, onPress }: { colors: Colors
             <Icon name="Plus" size={14} color={hovered || pressed || selected ? colors.foreground : colors.foregroundMuted} />
           </View>
           <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: ui(14), color: hovered || pressed || selected ? colors.foreground : colors.foregroundMuted }}>
-            New chat
+            新建对话
           </Text>
         </>
       )}
@@ -970,7 +970,7 @@ function NewChatGhostRow({ colors, tokens, selected, onPress }: { colors: Colors
 /** Paseo's SidebarGroupToggleRow. */
 function ShowMoreRow({ colors, expanded, onPress }: { colors: Colors; expanded: boolean; onPress(): void }) {
   const { hovered, hoverProps } = useHover();
-  const label = expanded ? "Show less" : "Show more";
+  const label = expanded ? "收起" : "显示更多";
   return (
     <Pressable
       accessibilityRole="button"
@@ -1012,7 +1012,7 @@ function ShowMoreRow({ colors, expanded, onPress }: { colors: Colors; expanded: 
  * Kebab triggers. Chat rows use Paseo's workspace trigger (padding 2, radius 4, pulled
  * onto the rail with marginRight -7); bot rows use the 24pt project kebab (`box`).
  */
-function KebabButton({ colors, buttonRef, label, box, onPress }: { colors: Colors; buttonRef: RefObject<View | null>; label: string; box?: boolean; onPress(): void }) {
+export function KebabButton({ colors, buttonRef, label, box, onPress }: { colors: Colors; buttonRef: RefObject<View | null>; label: string; box?: boolean; onPress(): void }) {
   const { hovered, hoverProps } = useHover();
   return (
     <Pressable
@@ -1185,7 +1185,7 @@ function SkeletonRows({ colors }: { colors: Colors }) {
   }, [pulse]);
   const opacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.4, 0.8] });
   return (
-    <View accessibilityLabel="Loading chats" style={{ gap: 4 }}>
+    <View accessibilityLabel="正在加载对话" style={{ gap: 4 }}>
       {[1, 0.7].map((rowOpacity) => (
         <View key={rowOpacity} style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8, paddingHorizontal: 12, marginLeft: 4, opacity: rowOpacity }}>
           <Animated.View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors.surface2, opacity }} />

@@ -43,7 +43,7 @@ const cache=new Map(),overlays=new Map();let browser,clientSocket,page;const soc
  });
  await page.goto(process.env.PASEO_UI_URL||'http://localhost:6767/');
  await page.getByText('Bots',{exact:true}).first().click();
- const find=()=>page.getByPlaceholder('Find bots…').filter({visible:true});await find().waitFor();
+ const find=()=>page.getByPlaceholder('查找 Bot…').filter({visible:true});await find().waitFor();
  const surfaceURL=new URL(page.url());surfaceURL.pathname=surfaceURL.pathname.replace(/\/surface\/[^/]+$/,'/surface/bot-chat');
  const link=item=>{const url=new URL(surfaceURL);url.search=new URLSearchParams({'param.botId':item.botId,'param.chatId':item.agentId,'param.title':fixture.botLabel}).toString();return url.href};
  const visibleText=title=>page.getByText(title,{exact:true}).filter({visible:true});

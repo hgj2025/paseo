@@ -7,22 +7,22 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, BackHandler, type LayoutRectangle, Platform, Pressable, Text, View } from "react-native";
 import { randomSeed } from "../shared/avatar";
-import { applyDefaults, DEFAULT_BOT_DEFAULTS, DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type Library } from "../shared/bot";
-import { saveTeam, tabOf, teamTabs, withoutBot } from "../shared/groups";
-import { addImportedBots } from "../shared/library";
+import { DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type Library } from "../shared/bot";
+import { removeBot, saveTeam, tabOf, teamTabs } from "../shared/groups";
 import { displayTitle, MAIN_CHAT_LABEL, MAIN_CHAT_TITLE, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
 import { findMainChat, moveKey } from "../shared/sidebar";
 import { chatTranscript } from "../shared/transcript";
-import { ensureBotHomeRpc, mountRpc, exportBotRpc, importBotRpc, importTeamRpc, systemPromptRpc, unwatchSessionRpc, type ManagedSessionSummary } from "../shared/rpc";
-import { botFromPreset, newBot } from "../shared/templates";
+import { ensureBotHomeRpc, mountRpc, exportBotRpc, importBotRpc, systemPromptRpc, unwatchSessionRpc, type ManagedSessionSummary } from "../shared/rpc";
 import { AvatarTheme } from "./Avatar";
-import { botMenuEntries, chatMenuEntries, ExportDialog, NewBotDialog, RenameDialog } from "./BotDialogs";
+import { botMenuEntries, chatMenuEntries, ExportDialog, RenameDialog } from "./BotDialogs";
 import { BotSidebar, type ChatMenuContext, type MenuSource, type Selection } from "./BotSidebar";
 import { ChatPane, type OutgoingMessage } from "./ChatPane";
 import { BotHome } from "./BotHome";
-import { useBotChats, useBotHost, useChatInvalidation, useHostResolver, useManagedSessions, useProviders, type LocalHost } from "./data";
+import { useBotChats, useBotHost, useChatInvalidation, useHostResolver, useManagedSessions, type LocalHost } from "./data";
 import { takeIntent } from "./intent";
 import { LibraryView } from "./library/LibraryView";
+import { NewBotFlow } from "./NewBotFlow";
+import { botListInSidebar, usePublishOpenBot } from "./sidebar-link";
 import { LibraryNavigation, type LibraryTarget } from "./navigation";
 import { chatScreen, chatSelectionKey, libraryScreen as libraryRoute, libraryTarget, startedChat, rememberStartedChat, claimAutomaticChat, retryAutomaticChat, parentScreen, teamMapScreen, type BotScreen } from "./screen-navigation";
 import { Splash } from "./Splash";
@@ -84,15 +84,15 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const surfaceVisibility = useSurfaceVisibility();
   const queryClient = useQueryClient();
   const localHost: LocalHost = { id: host.id, label: host.label };
-  const localProviders = useProviders(useBotHost(null, localHost));
   const resolveHost = useHostResolver(localHost);
   const exportBot = useRpc(exportBotRpc);
   const importBot = useRpc(importBotRpc);
-  const importTeam = useRpc(importTeamRpc);
   const unwatchSession = useRpc(unwatchSessionRpc);
   const composerDrafts = useDraftStore();
 
   const routed = layout.compact && !!openScreen;
+  /** Paseo's main sidebar already lists the bots next to this screen, so a second list here would repeat it. */
+  const ownList = layout.compact || !botListInSidebar();
   const initialSelection = (): Selection | null =>
     params.botId
       ? params.home === "1"
@@ -129,6 +129,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   // List state (collapsed groups, pins, order, display options) applies at once and saves behind.
   const [uiOverride, setUiOverride] = useState<BotListUi | null>(null);
   const uiRef = useRef<BotListUi | null>(null);
+  const uiSaves = useRef(0);
   const paneRef = useRef<View>(null);
   const keyboardHeight = useKeyboardHeight();
   /** The home indicator on phones; the keyboard covers it while it's up. */
@@ -189,7 +190,14 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     const next = mutate(currentUi());
     uiRef.current = next;
     setUiOverride(next);
-    void commit((values) => ({ ...values, ui: uiRef.current ?? next }));
+    uiSaves.current += 1;
+    // The main sidebar edits the same state, so change what's saved now instead of writing back this copy.
+    void commit((values) => ({ ...values, ui: mutate(values.ui ?? DEFAULT_BOT_LIST_UI) })).finally(() => {
+      uiSaves.current -= 1;
+      if (uiSaves.current) return;
+      uiRef.current = null;
+      setUiOverride(null);
+    });
   };
 
   /** Applies a patch to the saved bot and to any unsaved draft of it, so autosave can't undo it. */
@@ -276,17 +284,19 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     setSelection({ botId: defaultBotId, chatId: null, main: true });
   }, [layout.compact, routed, selection, teamMap, libraryView, defaultBotId]);
 
+  usePublishOpenBot(teamMap || libraryView ? null : (selection?.botId ?? null), selection?.home === true, surfaceVisibility.visible);
+
   if (settings.status !== "ready") {
     return (
       <View style={{ flex: 1, padding: 24, gap: 12, backgroundColor: colors.surface0, justifyContent: settings.status === "loading" ? "center" : "flex-start", alignItems: settings.status === "loading" ? "center" : "stretch" }}>
         {settings.status === "loading" ? (
-          <ActivityIndicator size="large" color={colors.foregroundMuted} accessibilityLabel="Loading bots" />
+          <ActivityIndicator size="large" color={colors.foregroundMuted} accessibilityLabel="正在加载 Bot" />
         ) : (
-          <Text style={{ fontSize: ui(14), color: colors.statusDanger }}>Couldn't read bots: {settings.error}</Text>
+          <Text style={{ fontSize: ui(14), color: colors.statusDanger }}>读取 Bot 失败：{settings.error}</Text>
         )}
         {settings.status === "invalid" ? (
           <SettingsCard>
-            <SettingsAction label="Reset bots" hint="Replaces the unreadable bot list with an empty one." actionLabel="Reset" onPress={() => void confirmDialog({ title: "Reset bot settings?", message: "This replaces all saved bot definitions, teams and preferences on this host with empty settings. Existing chats and memory files stay on the host.", confirmLabel: "Reset settings", destructive: true }).then((confirmed) => confirmed && settings.reset())} />
+            <SettingsAction label="重置 Bot" hint="把读不出来的 Bot 列表换成空列表" actionLabel="重置" onPress={() => void confirmDialog({ title: "重置 Bot 配置？", message: "这台主机上保存的所有 Bot、团队和偏好都会清空。已有的对话和记忆文件会保留。", confirmLabel: "重置配置", destructive: true }).then((confirmed) => confirmed && settings.reset())} />
           </SettingsCard>
         ) : null}
       </View>
@@ -296,7 +306,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const listUi = uiOverride ?? settings.values.ui ?? DEFAULT_BOT_LIST_UI;
   const columns = fitColumns(
     surfaceWidth || 1600,
-    dragWidths.list ?? listUi.listWidth,
+    ownList ? (dragWidths.list ?? listUi.listWidth) : null,
     panel.open && selection ? (dragWidths.panel ?? listUi.panelWidth) : null,
   );
   const commitWidth = (key: "listWidth" | "panelWidth", width: number) => {
@@ -320,7 +330,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const select = (next: Selection, nextPanel = panel) => {
     const bot = allBots.find((entry) => entry.id === next.botId);
     const tab = openTab && tabOf(next.botId, groups) !== openTab.id ? tabOf(next.botId, groups) : null;
-    if (tab || currentUi().collapsed.includes(next.botId)) {
+    if (ownList && (tab || currentUi().collapsed.includes(next.botId))) {
       updateUi((current) => ({ ...current, tab: tab ?? current.tab, collapsed: current.collapsed.filter((id) => id !== next.botId) }));
     }
     if (openScreen) {
@@ -342,21 +352,11 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     setPanel({ open: true, section });
   };
 
-  /** Saves a new bot and opens it with its settings. */
-  const addBot = async (bot: Bot, section: SectionId = "identity") => {
-    const saved = await commit((values) => ({ ...values, bots: [...values.bots, bot] }));
-    if (saved) {
-      if (routed) openPanel(bot, section);
-      else {
-        select({ botId: bot.id, chatId: null }, { open: true, section });
-        setPanel({ open: true, section });
-      }
-    }
-  };
-
-  const defaultProvider = () => {
-    const ready = (localProviders.data ?? []).filter((entry) => entry.status === "ready");
-    return (ready.find((entry) => entry.provider === "claude") ?? ready[0])?.provider ?? "";
+  /** Opens a bot that was just saved, with its settings. */
+  const showNewBot = (bot: Bot, section: SectionId) => {
+    if (routed) return openPanel(bot, section);
+    select({ botId: bot.id, chatId: null }, { open: true, section });
+    setPanel({ open: true, section });
   };
 
   const duplicate = async (bot: Bot) => {
@@ -364,7 +364,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     const { json } = await exportBot({ bot, includeMemory: false });
     const { bot: copy } = await importBot({ botId: newBotId(), json });
     // Same library items as the original; the copy's own file only carries redacted server settings.
-    await addBot({
+    const added: Bot = {
       ...copy,
       name: `${bot.name} copy`,
       hostId: bot.hostId,
@@ -373,28 +373,13 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       skillIds: bot.skillIds,
       mcpServerIds: bot.mcpServerIds,
       avatar: { ...bot.avatar, seed: randomSeed() },
-    });
+    };
+    if (await commit((values) => ({ ...values, bots: [...values.bots, added] }))) showNewBot(added, "identity");
   };
 
   const remove = async (bot: Bot) => {
-    const ok = await commit((values) => ({
-      ...values,
-      bots: values.bots.filter((entry) => entry.id !== bot.id),
-      history: values.history.filter((entry) => entry.botId !== bot.id),
-      bookmarks: values.bookmarks?.filter((entry) => entry.botId !== bot.id),
-      groups: withoutBot(values.groups ?? [], bot.id, new Date().toISOString()),
-    }));
-    if (!ok) return;
-    if (selection?.botId === bot.id) setSelection(null);
-    updateUi((current) => {
-      const { [bot.id]: _order, ...chatOrder } = current.chatOrder;
-      return {
-        ...current,
-        collapsed: current.collapsed.filter((id) => id !== bot.id),
-        pinnedChats: current.pinnedChats.filter((pin) => pin.botId !== bot.id),
-        chatOrder,
-      };
-    });
+    const ok = await commit((values) => removeBot(values, bot.id, new Date().toISOString()));
+    if (ok && selection?.botId === bot.id) setSelection(null);
   };
 
   /**
@@ -428,7 +413,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const copy = (text: string, done: string) =>
     void copyText(text)
       .then(() => toast.show(done, { variant: "success" }))
-      .catch(() => toast.error("Unable to copy"));
+      .catch(() => toast.error("复制失败"));
 
   const openBotMenu = (bot: Bot, anchor: LayoutRectangle, source: MenuSource) => {
     const botHost = resolveHost(bot.hostId);
@@ -439,7 +424,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       anchor,
       align: source === "kebab" ? "end" : "start",
       width: 220,
-      title: "Bot actions",
+      title: "Bot 操作",
       entries: botMenuEntries({
         bot,
         onOpenInPaseo: openWorkspace && workspaceId && botHost.online ? () => openWorkspace({ workspaceId, serverId: botHost.key }) : undefined,
@@ -448,20 +433,20 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         onMoveUp: moveBot(bot, -1),
         onMoveDown: moveBot(bot, 1),
         onRename: () => setRenaming(bot),
-        onDuplicate: () => duplicate(bot).catch((error: unknown) => toast.error(`Couldn't duplicate: ${errorText(error)}`)),
+        onDuplicate: () => duplicate(bot).catch((error: unknown) => toast.error(`复制失败：${errorText(error)}`)),
         onExport: () => setExporting(bot),
-        onCopyId: () => copy(bot.id, "Bot ID copied"),
+        onCopyId: () => copy(bot.id, "已复制 Bot ID"),
         onSaveAsPreset: () =>
           void flush()
             .then(() => commit((values) => ({ ...values, presets: [...(values.presets ?? []), presetFromBot(values.bots.find((entry) => entry.id === bot.id) ?? bot)] })))
-            .then((saved) => saved && toast.show(`Saved ${bot.name} as a preset. It's under New bot.`, { variant: "success" })),
+            .then((saved) => saved && toast.show(`已把 ${bot.name} 存为预设，新建 Bot 时可选`, { variant: "success" })),
         onToggleArchive: () => void updateBot(bot.id, { archived: !bot.archived }),
         onDelete: async () => {
           const confirmed = await confirmDialog({
-            title: "Delete bot?",
-            message: `Delete "${bot.name}"?\n\nIts chats stay on the host and remain in Paseo's history.`,
-            confirmLabel: "Delete",
-            cancelLabel: "Cancel",
+            title: "删除 Bot？",
+            message: `删除「${bot.name}」？\n\n它的对话仍保留在主机上，可在 Paseo 历史里找到。`,
+            confirmLabel: "删除",
+            cancelLabel: "取消",
             destructive: true,
           });
           if (confirmed) await remove(bot);
@@ -471,7 +456,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   };
 
   const deleteTeam = async (group: BotGroup) => {
-    const confirmed = await confirmDialog({ title: "Delete team?", message: `Delete the "${group.name}" team? Its bots stay, without a team.`, confirmLabel: "Delete", cancelLabel: "Cancel", destructive: true });
+    const confirmed = await confirmDialog({ title: "删除团队？", message: `删除团队「${group.name}」？里面的 Bot 会保留。`, confirmLabel: "删除", cancelLabel: "取消", destructive: true });
     if (!confirmed) return false;
     await commit((values) => ({ ...values, groups: (values.groups ?? []).filter((entry) => entry.id !== group.id) }));
     return true;
@@ -482,19 +467,20 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       anchor,
       align: "end",
       width: 200,
-      title: "Team actions",
+      title: "团队操作",
       entries: [
-        { label: "Edit team", icon: "Pencil", onSelect: () => setEditingTeam(group) },
-        { label: "Team map", icon: "Network", onSelect: () => setTeamMap(true) },
+        { label: "编辑团队", icon: "Pencil", onSelect: () => setEditingTeam(group) },
+        { label: "团队图", icon: "Network", onSelect: () => setTeamMap(true) },
         { kind: "separator" },
-        { label: "Delete team", icon: "Trash2", destructive: true, onSelect: () => void deleteTeam(group) },
+        { label: "删除团队", icon: "Trash2", destructive: true, onSelect: () => void deleteTeam(group) },
       ],
     });
 
-  const openChatMenu = (bot: Bot, chat: PaseoAgent, anchor: LayoutRectangle, source: MenuSource, context: ChatMenuContext) => {
+  const openChatMenu = (bot: Bot, chat: PaseoAgent, anchor: LayoutRectangle, source: MenuSource, context: ChatMenuContext | null) => {
+    // No context: the menu opened outside the list, where pinning and ordering mean nothing.
     const botHost = resolveHost(bot.hostId);
     const move = (delta: -1 | 1) => {
-      const order = moveKey(context.siblings, chat.id, delta);
+      const order = moveKey(context?.siblings ?? [], chat.id, delta);
       return order ? () => updateUi((current) => ({ ...current, chatOrder: { ...current.chatOrder, [bot.id]: order } })) : undefined;
     };
     const unpin = (current: BotListUi) => ({ ...current, pinnedChats: current.pinnedChats.filter((pin) => pin.chatId !== chat.id) });
@@ -503,42 +489,42 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       anchor,
       align: source === "kebab" ? "end" : "start",
       width: 260,
-      title: "Chat actions",
+      title: "对话操作",
       entries: chatMenuEntries({
-        pinned: context.pinned,
-        onCopyPath: () => (chat.cwd ? copy(chat.cwd, "Path copied") : toast.error("Chat path not available")),
-        onCopyId: () => copy(chat.id, "Chat ID copied"),
+        pinned: context?.pinned ?? false,
+        onCopyPath: () => (chat.cwd ? copy(chat.cwd, "已复制路径") : toast.error("没有这个对话的路径")),
+        onCopyId: () => copy(chat.id, "已复制对话 ID"),
         onCopyTranscript: async () => {
           if (!botHost.api) {
-            toast.error("Host is not connected");
+            toast.error("主机未连接");
             return;
           }
           try {
             const entries = await fullTimeline(botHost.api, chat.id);
             await copyText(chatTranscript({ title: displayTitle(chat.title), botName: bot.name, entries, exportedAt: new Date() }));
-            toast.show("Transcript copied", { variant: "success" });
+            toast.show("已复制对话全文", { variant: "success" });
           } catch (error) {
-            toast.error(`Couldn't copy the transcript: ${errorText(error)}`);
+            toast.error(`复制对话失败：${errorText(error)}`);
           }
         },
-        onTogglePin: () =>
+        onTogglePin: context ? () =>
           updateUi((current) =>
             context.pinned ? unpin(current) : { ...current, pinnedChats: [...current.pinnedChats, { botId: bot.id, chatId: chat.id }] },
-          ),
-        move: context.pinned || listUi.chatSort !== "manual" ? null : { up: move(-1), down: move(1) },
+          ) : undefined,
+        move: !context || context.pinned || listUi.chatSort !== "manual" ? null : { up: move(-1), down: move(1) },
         onOpenInPaseo: openAgent && botHost.online ? () => openAgent({ agentId: chat.id, serverId: botHost.key }) : undefined,
         onArchive: async () => {
           if (!botHost.api) {
-            toast.error("Host is not connected");
+            toast.error("主机未连接");
             return;
           }
           try {
             await botHost.api.agents.ref(chat.id).archive();
             if (selection?.chatId === chat.id && selectionRef.current === selectionKey) setSelection({ botId: bot.id, chatId: null });
-            if (context.pinned) updateUi(unpin);
+            if (listUi.pinnedChats.some((pin) => pin.chatId === chat.id)) updateUi(unpin);
             await queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", botHost.key, bot.id] });
           } catch (error) {
-            toast.error(`Failed to archive chat: ${errorText(error)}`);
+            toast.error(`归档对话失败：${errorText(error)}`);
           }
         },
       }),
@@ -550,19 +536,19 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       anchor,
       align: "end",
       width: 232,
-      title: "Bots",
+      title: "Bot 列表",
       entries: [
         {
-          label: "Archived bots",
-          trailing: listUi.showArchived ? "Shown" : archivedCount ? `Hidden (${archivedCount})` : "Hidden",
+          label: "已归档的 Bot",
+          trailing: listUi.showArchived ? "显示" : archivedCount ? `隐藏（${archivedCount}）` : "隐藏",
           onSelect: () => updateUi((current) => ({ ...current, showArchived: !current.showArchived })),
         },
         {
-          label: "Chat order",
-          trailing: listUi.chatSort === "manual" ? "Manual" : "Last activity",
+          label: "对话排序",
+          trailing: listUi.chatSort === "manual" ? "手动" : "最近活动",
           onSelect: () => updateUi((current) => ({ ...current, chatSort: current.chatSort === "manual" ? "activity" : "manual" })),
         },
-        ...(openScreen ? [{ kind: "separator" as const }, { label: "Manage routines", icon: "Clock", onSelect: () => openScreen({ screenId: "bot-routines" }) }] : []),
+        ...(openScreen ? [{ kind: "separator" as const }, { label: "管理自动任务", icon: "Clock", onSelect: () => openScreen({ screenId: "bot-routines" }) }] : []),
       ],
     });
   };
@@ -678,11 +664,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       onRestore={(snapshot) => {
         patchBot(selectedBot.id, snapshot);
         setPanelVersion((version) => version + 1);
-        toast.show("Restored. Undo it from History if needed.", { variant: "success" });
+        toast.show("已恢复，需要的话可在历史里撤销", { variant: "success" });
       }}
       onSetup={() => select({ botId: selectedBot.id, chatId: null, prompt: SETUP_PROMPT, title: "Setup" })}
       onOpenMainChat={() => select({ botId: selectedBot.id, chatId: null, main: true })}
       onOpenChat={(chatId) => select({ botId: selectedBot.id, chatId })}
+      onChatMenu={(chat, anchor) => openChatMenu(selectedBot, chat, anchor, "kebab", null)}
       onOpenAgent={(() => {
         const openAgent = navigation?.openAgent;
         const botHost = resolveHost(selectedBot.hostId);
@@ -749,7 +736,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   ) : selectedBot && selection ? (
     selectedChat()
     ) : (
-      <Splash colors={colors} />
+      <Splash colors={colors} onNewBot={ownList ? undefined : () => setCreating(true)} />
     );
 
   const settingsPanel =
@@ -773,7 +760,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         onRestore={(snapshot) => {
           patchBot(selectedBot.id, snapshot);
           setPanelVersion((version) => version + 1);
-          toast.show("Restored. Undo it from History if needed.", { variant: "success" });
+          toast.show("已恢复，需要的话可在历史里撤销", { variant: "success" });
         }}
         onSetup={() => select({ botId: selectedBot.id, chatId: null, prompt: SETUP_PROMPT, title: "Setup" })}
         onOpenChat={(chatId) => {
@@ -841,12 +828,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         </View>
       ) : (
         <>
-          {tabProps ? <TeamTabsRow {...tabProps} /> : null}
+          {ownList && tabProps ? <TeamTabsRow {...tabProps} /> : null}
           <View style={{ flex: 1, flexDirection: "row" }}>
-            <View style={{ width: columns.list, borderRightWidth: 1, borderRightColor: colors.border, backgroundColor: nativeTokens(colors).surfaceSidebar }}>
+            {ownList ? <View style={{ width: columns.list, borderRightWidth: 1, borderRightColor: colors.border, backgroundColor: nativeTokens(colors).surfaceSidebar }}>
               {sidebar}
               <ResizeHandle side="right" width={columns.list} onResize={(width) => setDragWidths((current) => ({ ...current, list: width }))} onCommit={(width) => commitWidth("listWidth", width)} />
-            </View>
+            </View> : null}
             <View ref={paneRef} collapsable={false} style={{ flex: 1, minWidth: 0 }}>{pane}</View>
             {settingsPanel && columns.panel !== null ? (
               <View style={{ width: columns.panel, borderLeftWidth: 1, borderLeftColor: colors.border }}>
@@ -876,39 +863,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         />
       ) : null}
       {creating ? (
-        <NewBotDialog
-          colors={colors}
-          onClose={() => setCreating(false)}
-          presets={settings.status === "ready" ? (settings.values.presets ?? []) : []}
-          defaults={settings.values.defaults ?? DEFAULT_BOT_DEFAULTS}
-          localHost={localHost}
-          onDefaultsChange={(patch) => { void commit((values) => ({ ...values, defaults: { ...(values.defaults ?? DEFAULT_BOT_DEFAULTS), ...patch } })); }}
-          onDeletePreset={async (preset) => {
-            if (await confirmDialog({ title: "Delete preset", message: `Delete the "${preset.name}" preset? Bots made from it stay.`, confirmLabel: "Delete", destructive: true })) {
-              await commit((values) => ({ ...values, presets: (values.presets ?? []).filter((entry) => entry.id !== preset.id) }));
-            }
-          }}
-          onCreate={(start, defaults) => {
-            setCreating(false);
-            const bot = start?.preset ? botFromPreset(defaultProvider(), start.preset) : newBot(defaultProvider(), start?.template);
-            const initialSection = start?.template?.id === "project-lead" ? "workspace" : start ? "overview" : "workspace";
-            void addBot(applyDefaults(bot, defaults, defaultProvider()), initialSection);
-          }}
-          onImport={async (json) => {
-            const { bots, teams } = await importTeam({ json });
-            setCreating(false);
-            const saved = await commit((values) => addImportedBots(values, bots, teams));
-            const first = bots[0]?.bot;
-            if (saved && first) {
-              if (routed) openPanel(first, "overview");
-              else {
-                select({ botId: first.id, chatId: null }, { open: true, section: "overview" });
-                setPanel({ open: true, section: "overview" });
-              }
-              if (bots.length > 1) toast.show(`Added ${bots.length} bots`, { variant: "success" });
-            }
-          }}
-        />
+        <NewBotFlow colors={colors} values={settings.values} commit={commit} localHost={localHost} onClose={() => setCreating(false)} onCreated={showNewBot} />
       ) : null}
 
       {teamFile ? <TeamFileDialog colors={colors} onClose={() => setTeamFile(false)} /> : null}
@@ -916,7 +871,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       {renaming ? (
         <RenameDialog
           colors={colors}
-          title="Rename bot"
+          title="重命名 Bot"
           initialValue={renaming.name}
           placeholder={renaming.name}
           onClose={() => setRenaming(null)}
@@ -945,7 +900,7 @@ function MobileNavigation({ colors, screen, params, openScreen }: {
   const link = (label: string, target: PluginOpenScreenInput) => (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Back to ${label.toLowerCase()}`}
+      accessibilityLabel={`返回 ${label}`}
       onPress={() => openScreen(target)}
       style={({ pressed }) => ({ minHeight: 44, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 8, backgroundColor: pressed ? colors.surface1 : "transparent" })}
     >
@@ -955,7 +910,7 @@ function MobileNavigation({ colors, screen, params, openScreen }: {
   );
   return (
     <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 4, backgroundColor: colors.surface0 }}>
-      {link("Bots", { screenId: "bots" })}
+      {link("Bot", { screenId: "bots" })}
       {parent && parent.target.screenId !== "bots" ? link(parent.label, parent.target) : null}
     </View>
   );
@@ -1070,7 +1025,7 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
     if (!claimAutomaticChat(selectionIdentity)) return;
     start({ text: selection.prompt, messageId: newMessageId(), images: [], attachments: [] }, selection.title).catch((error: unknown) => {
       retryAutomaticChat(selectionIdentity);
-      toast.error(`Couldn't start: ${errorText(error)}`);
+      toast.error(`启动失败：${errorText(error)}`);
     });
   }, [host.api, selection, selectionIdentity]);
 

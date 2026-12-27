@@ -57,7 +57,7 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
     } catch (error) {
       setResponding(false);
       setRespondingId(null);
-      toast.error(`Couldn't answer: ${errorText(error)}`);
+      toast.error(`提交失败：${errorText(error)}`);
     }
   };
 
@@ -65,8 +65,8 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
     if (permission.kind === "question") return [];
     if (permission.actions?.length) return permission.actions;
     return [
-      { id: "reject", label: "Deny", behavior: "deny", variant: "danger", intent: "dismiss" },
-      { id: "accept", label: isPlan ? "Implement" : "Accept", behavior: "allow", variant: "primary" },
+      { id: "reject", label: "拒绝", behavior: "deny", variant: "danger", intent: "dismiss" },
+      { id: "accept", label: isPlan ? "开始执行" : "允许", behavior: "allow", variant: "primary" },
     ];
   }, [permission, isPlan]);
 
@@ -98,7 +98,7 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
       await allowCommand(input);
     } catch (error) {
       setRespondingId(null);
-      toast.error(`Couldn't save the rule: ${errorText(error)}`);
+      toast.error(`规则保存失败：${errorText(error)}`);
       return;
     }
     await respond({ behavior: "allow" });
@@ -112,12 +112,12 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
     void respond(action.behavior === "allow" ? { behavior: "allow", selectedActionId: action.id } : { behavior: "deny", selectedActionId: action.id, message: "Denied by user" });
   };
 
-  const title = isPlan ? "Plan" : (permission.title ?? permissionTitle(permission) ?? "Permission Required");
+  const title = isPlan ? "方案" : (permission.title ?? permissionTitle(permission) ?? "需要你批准");
   const description = permission.description ?? "";
 
   const footer = (
     <>
-      <Text style={{ fontSize: ui(14), marginVertical: 4, color: colors.foregroundMuted }}>How would you like to proceed?</Text>
+      <Text style={{ fontSize: ui(14), marginVertical: 4, color: colors.foregroundMuted }}>要怎么处理？</Text>
       <View style={compact ? { gap: 8 } : { gap: 8, flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-start", alignItems: "center", width: "100%" }}>
         {actions.map((action) => (
           <CardButton
@@ -131,11 +131,11 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
             onPress={() => press(action)}
           />
         ))}
-        {shell ? alwaysButton("exact", "Always allow") : null}
-        {shell && prefix ? alwaysButton("prefix", `Always allow ${prefix.length > 28 ? `${prefix.slice(0, 27)}…` : prefix} …`) : null}
-        {tool ? alwaysButton("tool", "Always allow this tool here") : null}
+        {shell ? alwaysButton("exact", "以后都允许") : null}
+        {shell && prefix ? alwaysButton("prefix", `以后都允许 ${prefix.length > 28 ? `${prefix.slice(0, 27)}…` : prefix} …`) : null}
+        {tool ? alwaysButton("tool", "以后都允许在这里用这个工具") : null}
       </View>
-      {irreversible ? <Text style={{ fontSize: ui(13), color: colors.foregroundMuted }}>{`Always asks: this looks irreversible (${irreversible}).`}</Text> : null}
+      {irreversible ? <Text style={{ fontSize: ui(13), color: colors.foregroundMuted }}>{`这个操作可能无法撤销（${irreversible}），每次都会问你。`}</Text> : null}
     </>
   );
 
@@ -147,7 +147,7 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
     <View style={{ marginVertical: 12, padding: 12, borderRadius: 8, borderWidth: 1, gap: 8, backgroundColor: colors.surface1, borderColor: colors.border }}>
       <Text style={{ fontSize: ui(14), lineHeight: 22, color: colors.foreground }}>{title}</Text>
       {description ? <Text style={{ fontSize: ui(14), lineHeight: 20, color: colors.foregroundMuted }}>{description}</Text> : null}
-      {planText ? <PlanCard colors={colors} title="Proposed plan" text={planText} disableOuterSpacing /> : null}
+      {planText ? <PlanCard colors={colors} title="方案" text={planText} disableOuterSpacing /> : null}
       {!isPlan ? <ToolCallDetailsContent colors={colors} detail={detail} maxHeight={200} /> : null}
       {footer}
     </View>
@@ -158,6 +158,6 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
 function permissionTitle(permission: Permission): string | null {
   if (!permission.name) return null;
   const bot = permission.input?.bot;
-  if (botToolName(permission.name) === "ask_bot" && typeof bot === "string" && bot.trim()) return `Ask ${bot.trim()}`;
+  if (botToolName(permission.name) === "ask_bot" && typeof bot === "string" && bot.trim()) return `询问 ${bot.trim()}`;
   return humanizeToolName(permission.name);
 }

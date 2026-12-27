@@ -2,8 +2,8 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { ScrollView, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useRef, useState, type ReactNode } from "react";
+import { Pressable, Text, View, type LayoutRectangle } from "react-native";
 import { remoteBotNote, type Bot, type BotGroup, type HistoryEntry, type Library } from "../shared/bot";
 import { displayTitle } from "../shared/chat";
 import { chatBucket, chatKind, relativeTime, SECTION_LABELS, sidebarTitle, type ChatSection } from "../shared/sidebar";
@@ -11,6 +11,7 @@ import { duration } from "../shared/telemetry";
 import { isOpenWork, type WorkItem, type WorkStatus } from "../shared/work";
 import { channelListRpc, draftListRpc, statsTodayRpc, stewardListRpc, stewardRemoveRpc, workersListRpc, workListRpc } from "../shared/rpc";
 import { Avatar } from "./Avatar";
+import { KebabButton } from "./BotSidebar";
 import type { BotChat } from "./chat-directory";
 import { useBotChats, useBotHost, type LocalHost } from "./data";
 import { errorText, nativeTokens } from "./native";
@@ -25,6 +26,7 @@ import { RoutinesSection } from "./panel/RoutinesSection";
 import { WorkersSection } from "./panel/WorkersSection";
 import { WorkspaceSection } from "./panel/WorkspaceSection";
 import { ui } from "./typography";
+import { measureAnchor } from "./ui/Menu";
 
 type Colors = PluginTheme["colors"];
 type HomeTab = "home" | "chats" | "routines" | "memory" | "config";
@@ -53,6 +55,8 @@ interface BotHomeProps {
   onSetup?(): void;
   onOpenMainChat?(): void;
   onOpenChat(chatId: string): void;
+  /** The ⋮ beside each chat on the chats tab. */
+  onChatMenu?(chat: BotChat, anchor: LayoutRectangle): void;
   onOpenAgent?(agentId: string): void;
 }
 
@@ -108,6 +112,7 @@ export function BotHome({
   onSetup,
   onOpenMainChat,
   onOpenChat,
+  onChatMenu,
   onOpenAgent,
 }: BotHomeProps) {
   const host = useBotHost(bot.hostId, localHost);
@@ -256,7 +261,12 @@ export function BotHome({
         {groups.length === 0 ? <CardNote colors={colors} text={chats.isLoading ? "加载中…" : "还没有对话"} /> : null}
         {groups.map((group) => (
           <SettingsSection key={group.kind} title={`${SECTION_LABELS[group.kind as ChatSection]} · ${group.items.length}`}>
-            <SettingsCard>{group.items.map((chat) => chatRow(chat, relativeTime(chat.activityAt ?? chat.updatedAt)))}</SettingsCard>
+            <SettingsCard>
+              {group.items.map((chat) => {
+                const row = chatRow(chat, relativeTime(chat.activityAt ?? chat.updatedAt));
+                return onChatMenu ? <WithMenu key={chat.id} colors={colors} label={`${sidebarTitle(displayTitle(chat.title))} 的操作`} onMenu={(anchor) => onChatMenu(chat, anchor)}>{row}</WithMenu> : row;
+              })}
+            </SettingsCard>
           </SettingsSection>
         ))}
       </ScrollView>
@@ -477,5 +487,16 @@ export function BotHome({
         </SettingsSection>
       ) : null}
     </ScrollView>
+  );
+}
+
+/** A row with a ⋮ beside it rather than inside it, so opening the menu can't also open the row. */
+function WithMenu({ colors, label, onMenu, children }: { colors: Colors; label: string; onMenu(anchor: LayoutRectangle): void; children: ReactNode }) {
+  const button = useRef<View>(null);
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", paddingRight: 12 }}>
+      <View style={{ flex: 1, minWidth: 0 }}>{children}</View>
+      <KebabButton colors={colors} buttonRef={button} label={label} box onPress={() => void measureAnchor(button).then((anchor) => anchor && onMenu(anchor))} />
+    </View>
   );
 }

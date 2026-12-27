@@ -1,4 +1,4 @@
-import type { Bot, BotGroup, TeamLogo } from "./bot";
+import type { Bot, BotGroup, BotSettingsValues, TeamLogo } from "./bot";
 
 // OpenMausBot's teams: a bot belongs to at most one team, every member gets the
 // team's roster and shared instructions in its prompt, and the team's Chief of
@@ -108,4 +108,43 @@ export function teamTabs(groups: readonly BotGroup[], bots: readonly Bot[]): Tea
 /** The tab a bot is listed under. */
 export function tabOf(botId: string, groups: readonly BotGroup[]): string {
   return teamOf(botId, groups)?.id ?? OTHER_BOTS_TAB;
+}
+
+// ------------------------------------------------------------------ sidebar
+
+export interface DomainGroup {
+  /** Heading to draw; empty for the bots listed without one. */
+  domain: string;
+  bots: Bot[];
+}
+
+/** The sidebar's bots by business domain. A heading needs two bots under it, so the rest come first without one. */
+export function domainGroups(bots: readonly Bot[]): DomainGroup[] {
+  const byDomain = new Map<string, Bot[]>();
+  for (const bot of bots) {
+    const domain = (bot.domain ?? "").trim();
+    byDomain.set(domain, [...(byDomain.get(domain) ?? []), bot]);
+  }
+  const headed = [...byDomain].filter(([domain, list]) => domain && list.length > 1);
+  const headedIds = new Set(headed.flatMap(([, list]) => list.map((bot) => bot.id)));
+  const plain = bots.filter((bot) => !headedIds.has(bot.id));
+  return [...(plain.length ? [{ domain: "", bots: plain }] : []), ...headed.map(([domain, list]) => ({ domain, bots: list }))];
+}
+
+/** Deletes a bot with everything saved about it: history, bookmarks, its team place and its list state. */
+export function removeBot(values: BotSettingsValues, botId: string, now: string): BotSettingsValues {
+  const next: BotSettingsValues = {
+    ...values,
+    bots: values.bots.filter((entry) => entry.id !== botId),
+    history: values.history.filter((entry) => entry.botId !== botId),
+    // Settings refuse to save a key holding undefined.
+    ...(values.bookmarks ? { bookmarks: values.bookmarks.filter((entry) => entry.botId !== botId) } : {}),
+    groups: withoutBot(values.groups ?? [], botId, now),
+  };
+  if (!values.ui) return next;
+  const { [botId]: _order, ...chatOrder } = values.ui.chatOrder;
+  return {
+    ...next,
+    ui: { ...values.ui, chatOrder, collapsed: values.ui.collapsed.filter((id) => id !== botId), pinnedChats: values.ui.pinnedChats.filter((pin) => pin.botId !== botId) },
+  };
 }

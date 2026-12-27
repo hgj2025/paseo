@@ -57,45 +57,45 @@ export function TeamMap({
     <View style={{ flex: 1, backgroundColor: colors.surface0 }}>
       <View style={{ height: compact ? 56 : 36, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: compact ? 4 : 12, borderBottomWidth: 1, borderBottomColor: colors.border }}>
         {onBack && !hostHeader ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Back to bots" {...tooltip("Back to bots", "bottom")} onPress={onBack} style={({ pressed }) => ({ padding: 12, borderRadius: 8, backgroundColor: pressed ? tokens.interactionHighlight : "transparent" })}>
+          <Pressable accessibilityRole="button" accessibilityLabel="返回 Bot 列表" {...tooltip("返回 Bot 列表", "bottom")} onPress={onBack} style={({ pressed }) => ({ padding: 12, borderRadius: 8, backgroundColor: pressed ? tokens.interactionHighlight : "transparent" })}>
             <Icon name="ArrowLeft" size={20} color={colors.foregroundMuted} />
           </Pressable>
         ) : null}
-        {hostHeader ? null : <Text style={{ fontSize: ui(14), fontWeight: "300", color: colors.foreground }}>Team map</Text>}
-        {compact ? null : <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: ui(14), color: colors.foregroundMuted }}>Your bots, their teams and who leads them</Text>}
+        {hostHeader ? null : <Text style={{ fontSize: ui(14), fontWeight: "300", color: colors.foreground }}>团队图</Text>}
+        {compact ? null : <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: ui(14), color: colors.foregroundMuted }}>Bot、所属团队和负责人</Text>}
         <View style={{ flex: 1 }} />
-        <Button colors={colors} variant="ghost" label="Team file" icon="ArrowLeftRight" onPress={onTeamFile} />
-        <Button colors={colors} variant="ghost" label="New team" icon="Plus" onPress={onNewTeam} />
+        <Button colors={colors} variant="ghost" label="团队文件" icon="ArrowLeftRight" onPress={onTeamFile} />
+        <Button colors={colors} variant="ghost" label="新建团队" icon="Plus" onPress={onNewTeam} />
       </View>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: compact ? 16 : 24, paddingBottom: (compact ? 16 : 24) + bottomInset, alignItems: "center" }}>
         <View style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH, gap: 16 }}>
           {groups.length === 0 ? (
             <View style={{ padding: 24, borderRadius: 12, backgroundColor: colors.surface1, alignItems: "center", gap: 12 }}>
-              <Text style={{ fontSize: ui(14), color: colors.foreground }}>No teams yet</Text>
+              <Text style={{ fontSize: ui(14), color: colors.foreground }}>还没有团队</Text>
               <Text style={{ fontSize: ui(14), color: colors.foregroundMuted, textAlign: "center", maxWidth: 420 }}>
-                A team is a few bots with a Chief of Staff, who takes your requests and hands parts to the others.
+                团队由几个 Bot 组成，其中一个是负责人，接你的需求再分给其他 Bot。
               </Text>
-              <Button colors={colors} variant="default" label="New team" icon="Plus" onPress={onNewTeam} />
+              <Button colors={colors} variant="default" label="新建团队" icon="Plus" onPress={onNewTeam} />
             </View>
           ) : null}
           {groups.map((group) => {
             const { lead, members } = groupBots(group, live);
             return (
-              <Tile key={group.id} colors={colors} logo={<TeamLogo group={group} size={24} />} title={group.name || "Untitled team"} meta={`${members.length + (lead ? 1 : 0)} ${members.length + (lead ? 1 : 0) === 1 ? "bot" : "bots"}`} onEdit={() => onEditTeam(group)}>
+              <Tile key={group.id} colors={colors} logo={<TeamLogo group={group} size={24} />} title={group.name || "未命名团队"} meta={`${members.length + (lead ? 1 : 0)} ${members.length + (lead ? 1 : 0) === 1 ? "bot" : "bots"}`} onEdit={() => onEditTeam(group)}>
                 <View style={compact ? { gap: 8 } : { flexDirection: "row", alignItems: "center", gap: 12 }}>
                   <View style={compact ? undefined : { width: 240 }}>
-                    {lead ? card(lead, true) : <Placeholder colors={colors} text="No Chief of Staff yet" />}
+                    {lead ? card(lead, true) : <Placeholder colors={colors} text="还没有负责人" />}
                   </View>
                   <View style={{ alignItems: "center" }}>
                     <Icon name={compact ? "ArrowDown" : "ArrowRight"} size={16} color={colors.foregroundMuted} />
                   </View>
-                  <View style={{ flex: compact ? undefined : 1, gap: 8 }}>{members.length ? members.map((bot) => card(bot)) : <Placeholder colors={colors} text="No other members" />}</View>
+                  <View style={{ flex: compact ? undefined : 1, gap: 8 }}>{members.length ? members.map((bot) => card(bot)) : <Placeholder colors={colors} text="没有其他成员" />}</View>
                 </View>
               </Tile>
             );
           })}
           {groups.length > 0 && loose.length > 0 ? (
-            <Tile colors={colors} title="Bots without a team" meta={`${loose.length} ${loose.length === 1 ? "bot" : "bots"}`}>
+            <Tile colors={colors} title="不在团队里的 Bot" meta={`${loose.length} ${loose.length === 1 ? "bot" : "bots"}`}>
               <View style={{ gap: 8 }}>{loose.map((bot) => card(bot))}</View>
             </Tile>
           ) : null}
@@ -115,7 +115,7 @@ function Tile({ colors, logo, title, meta, onEdit, children }: { colors: Colors;
         </Text>
         <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{meta}</Text>
         <View style={{ flex: 1 }} />
-        {onEdit ? <Button colors={colors} variant="ghost" label="Edit" icon="Pencil" onPress={onEdit} /> : null}
+        {onEdit ? <Button colors={colors} variant="ghost" label="编辑" icon="Pencil" onPress={onEdit} /> : null}
       </View>
       {children}
     </View>
@@ -131,9 +131,9 @@ function Placeholder({ colors, text }: { colors: Colors; text: string }) {
 }
 
 const STATUS: Partial<Record<ReturnType<typeof chatBucket>, { label: string; color: (colors: Colors) => string }>> = {
-  running: { label: "Working", color: (colors) => colors.statusSuccess },
-  needs_input: { label: "Waiting for you", color: (colors) => colors.statusWarning },
-  failed: { label: "Failed", color: (colors) => colors.statusDanger },
+  running: { label: "进行中", color: (colors) => colors.statusSuccess },
+  needs_input: { label: "等你处理", color: (colors) => colors.statusWarning },
+  failed: { label: "出错", color: (colors) => colors.statusDanger },
 };
 
 function BotCard({ colors, bot, lead, localHost, onPress }: { colors: Colors; bot: Bot; lead: boolean; localHost: LocalHost; onPress(): void }) {
@@ -145,7 +145,7 @@ function BotCard({ colors, bot, lead, localHost, onPress }: { colors: Colors; bo
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Open ${bot.name}`}
+      accessibilityLabel={`打开 ${bot.name}`}
       onPress={onPress}
       {...hoverProps}
       style={({ pressed }) => ({

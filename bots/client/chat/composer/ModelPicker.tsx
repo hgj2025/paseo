@@ -41,7 +41,7 @@ export function ModelPicker({ colors, host, agent, compact }: { colors: Colors; 
     runtimeThinkingOptionId: agent.runtimeInfo?.thinkingOptionId,
     configuredThinkingOptionId: agent.thinkingOptionId,
   });
-  const label = modelChipLabel(selection) ?? (entry.isLoading ? "Loading..." : "Model");
+  const label = modelChipLabel(selection) ?? (entry.isLoading ? "加载中…" : "模型");
   const disabled = !host.api;
   const handle = host.api ? modelSwitch(host.api.agents.ref(agent)) : null;
 
@@ -65,10 +65,10 @@ export function ModelPicker({ colors, host, agent, compact }: { colors: Colors; 
       ? listed.map((model) => ({
           label: model.label,
           selected: model.id === selection.activeModelId,
-          pendingLabel: "Switching...",
+          pendingLabel: "切换中…",
           onSelect: () => (model.id === selection.activeModelId ? undefined : change({ model: model.id })),
         }))
-      : [{ label: entry.isError ? "Couldn't load models" : "Loading models...", disabled: true, onSelect: () => {} }];
+      : [{ label: entry.isError ? "模型加载失败" : "正在加载模型…", disabled: true, onSelect: () => {} }];
     const thinkingEntries: MenuEntry[] = selection.thinkingOptions.map((option) => ({
       label: formatThinkingLabel(option),
       icon: "Brain",
@@ -79,7 +79,7 @@ export function ModelPicker({ colors, host, agent, compact }: { colors: Colors; 
       anchor,
       align: "start",
       width: 240,
-      title: "Model",
+      title: "模型",
       entries: thinkingEntries.length ? [...modelEntries, { kind: "separator" }, ...thinkingEntries] : modelEntries,
     });
   };
@@ -88,8 +88,8 @@ export function ModelPicker({ colors, host, agent, compact }: { colors: Colors; 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Model: ${label}`}
-      {...tooltip("Model")}
+      accessibilityLabel={`模型：${label}`}
+      {...tooltip("模型")}
       disabled={disabled}
       onPress={() => void open()}
       {...hoverProps}

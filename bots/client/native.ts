@@ -147,8 +147,8 @@ export interface ConfirmInput {
 
 /** Paseo's confirmDialog (utils/confirm-dialog.ts): Alert on phones, the Electron dialog on desktop, confirm() on web. */
 export async function confirmDialog(input: ConfirmInput): Promise<boolean> {
-  const confirmLabel = input.confirmLabel ?? "Confirm";
-  const cancelLabel = input.cancelLabel ?? "Cancel";
+  const confirmLabel = input.confirmLabel ?? "确认";
+  const cancelLabel = input.cancelLabel ?? "取消";
   if (Platform.OS !== "web") {
     return new Promise<boolean>((resolve) => {
       Alert.alert(

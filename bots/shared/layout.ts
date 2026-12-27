@@ -18,9 +18,11 @@ const clamp = (value: number, min: number, max: number) => Math.min(max, Math.ma
 
 /**
  * Fits the list and settings columns into `total`, keeping the chat at least
- * CENTER_MIN_WIDTH wide: the settings panel gives way first, then the list.
+ * CENTER_MIN_WIDTH wide: the settings panel gives way first, then the list. A null list is
+ * absent (Paseo's main sidebar shows it).
  */
-export function fitColumns(total: number, list: number, panel: number | null): { list: number; panel: number | null } {
+export function fitColumns(total: number, list: number | null, panel: number | null): { list: number; panel: number | null } {
+  if (list === null) return { list: 0, panel: panel === null ? null : Math.max(PANEL_WIDTH.min, Math.min(panel, total - CENTER_MIN_WIDTH)) };
   let listWidth = clamp(list, LIST_WIDTH.min, LIST_WIDTH.max);
   if (panel === null) {
     return { list: Math.max(LIST_WIDTH.min, Math.min(listWidth, total - CENTER_MIN_WIDTH)), panel: null };

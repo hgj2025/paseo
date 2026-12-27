@@ -9,29 +9,29 @@ export function NewBotDefaults({ localHost, defaults, onChange, trailing }: { lo
   const models = (provider?.models ?? []).filter((model) => model.isSelectable !== false);
   const thinking = (models.find((model) => model.id === defaults.model) ?? models.find((model) => model.isDefault))?.thinkingOptions ?? [];
   return (
-    <SettingsSection title="Defaults for new bots" trailing={trailing} info="The agent a new bot starts with, whether it starts blank, from a role or from a preset. Change it per bot under Model and Permissions.">
+    <SettingsSection title="新 Bot 的默认配置" trailing={trailing} info="新 Bot 默认用的智能体，之后可在每个 Bot 的模型和权限里单独改。">
       <SettingsCard>
         <SettingsSelect
-          label="Provider"
-          hint={defaults.provider ? undefined : "Claude when it's ready, otherwise the first ready provider"}
+          label="提供商"
+          hint={defaults.provider ? undefined : "优先用 Claude，不可用时用第一个就绪的提供商"}
           value={defaults.provider}
-          options={[{ label: "Automatic", value: "" }, ...(providers.data ?? []).map((entry) => ({ label: (entry.label ?? entry.provider) + (entry.status === "ready" ? "" : ` (${entry.status})`), value: entry.provider }))]}
+          options={[{ label: "自动", value: "" }, ...(providers.data ?? []).map((entry) => ({ label: (entry.label ?? entry.provider) + (entry.status === "ready" ? "" : ` (${entry.status})`), value: entry.provider }))]}
           onValueChange={(value) => onChange({ provider: value, model: null, modeId: null, thinkingOptionId: null })}
         />
         {provider ? (
           <>
-            <SettingsSelect label="Model" value={defaults.model ?? ""} options={[{ label: "Default", value: "" }, ...models.map((entry) => ({ label: entry.label, value: entry.id }))]} onValueChange={(value) => onChange({ model: value || null, thinkingOptionId: null })} />
-            <SettingsSelect label="Mode" value={defaults.modeId ?? ""} options={[{ label: "Default", value: "" }, ...(provider.modes ?? []).map((mode) => ({ label: mode.label, value: mode.id }))]} onValueChange={(value) => onChange({ modeId: value || null })} />
-            {thinking.length ? <SettingsSelect label="Thinking" value={defaults.thinkingOptionId ?? ""} options={[{ label: "Default", value: "" }, ...thinking.map((option) => ({ label: option.label, value: option.id }))]} onValueChange={(value) => onChange({ thinkingOptionId: value || null })} /> : null}
+            <SettingsSelect label="模型" value={defaults.model ?? ""} options={[{ label: "默认", value: "" }, ...models.map((entry) => ({ label: entry.label, value: entry.id }))]} onValueChange={(value) => onChange({ model: value || null, thinkingOptionId: null })} />
+            <SettingsSelect label="权限模式" value={defaults.modeId ?? ""} options={[{ label: "默认", value: "" }, ...(provider.modes ?? []).map((mode) => ({ label: mode.label, value: mode.id }))]} onValueChange={(value) => onChange({ modeId: value || null })} />
+            {thinking.length ? <SettingsSelect label="思考强度" value={defaults.thinkingOptionId ?? ""} options={[{ label: "默认", value: "" }, ...thinking.map((option) => ({ label: option.label, value: option.id }))]} onValueChange={(value) => onChange({ thinkingOptionId: value || null })} /> : null}
           </>
         ) : null}
         <SettingsSelect
-          label="Contact other bots"
+          label="联系其他 Bot"
           value={defaults.contactBots}
           options={[
-            { label: "Ask first", value: "ask" },
-            { label: "Allowed", value: "allow" },
-            { label: "Off", value: "off" },
+            { label: "先问我", value: "ask" },
+            { label: "允许", value: "allow" },
+            { label: "关闭", value: "off" },
           ]}
           onValueChange={(contactBots) => onChange({ contactBots })}
         />

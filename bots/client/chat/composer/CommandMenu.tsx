@@ -30,7 +30,7 @@ export function CommandMenu({
   onSelect(command: SlashCommand): void;
 }) {
   const tokens = nativeTokens(colors);
-  const empty = loading ? "Loading..." : error ?? "No results found.";
+  const empty = loading ? "加载中…" : error ?? "没有匹配的命令";
   return (
     <View
       accessibilityRole="menu"

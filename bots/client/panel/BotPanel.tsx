@@ -37,37 +37,37 @@ const GROUPS: { label: string; sections: SectionEntry[] }[] = [
   {
     label: "Bot",
     sections: [
-      { id: "overview", label: "Overview", icon: "LayoutDashboard", rows: ["Set up with the bot", "System prompt"], keywords: "summary setup prompt preview tokens" },
-      { id: "workspace", label: "Workspace & Repos", icon: "FolderGit2", rows: ["业务域", "运行主机 (Host)", "默认工作目录", "关联仓库", "验证命令"], keywords: "domain host server folder directory cwd repo repository git worktree multi-repo 业务域 主机 目录 仓库" },
-      { id: "identity", label: "Identity", icon: "IdCard", rows: ["Avatar", "Colour", "Shape", "Image URL", "Name", "Title", "Blurb", "Voice", "Read replies aloud"], keywords: "description picture color face upload generate speech speak tts" },
-      { id: "soul", label: "Soul", icon: "ScrollText", rows: ["Standing instructions"], keywords: "system prompt soul behaviour behavior" },
+      { id: "overview", label: "概览", icon: "LayoutDashboard", rows: ["Set up with the bot", "System prompt"], keywords: "overview summary setup prompt preview tokens" },
+      { id: "workspace", label: "业务域与仓库", icon: "FolderGit2", rows: ["业务域", "运行主机 (Host)", "默认工作目录", "关联仓库", "验证命令"], keywords: "workspace & repos domain host server folder directory cwd repo repository git worktree multi-repo 业务域 主机 目录 仓库" },
+      { id: "identity", label: "人设", icon: "IdCard", rows: ["Avatar", "Colour", "Shape", "Image URL", "Name", "Title", "Blurb", "Voice", "Read replies aloud"], keywords: "identity description picture color face upload generate speech speak tts" },
+      { id: "soul", label: "长期指令", icon: "ScrollText", rows: ["Standing instructions"], keywords: "soul system prompt soul behaviour behavior" },
     ],
   },
   {
-    label: "Knowledge",
+    label: "知识",
     sections: [
-      { id: "skills", label: "Skills", icon: "Puzzle", rows: ["Library skills"], keywords: "skill github SKILL.md library" },
-      { id: "playbooks", label: "Playbooks", icon: "BookOpenCheck", rows: ["New playbook", "Trigger words", "Steps"], keywords: "playbook process guidance triggers steps procedure" },
-      { id: "memory", label: "Memory", icon: "Brain", rows: ["MEMORY.md", "Topic files", "Changes", "Daily log", "New topic file"], keywords: "memory notes remember undo journal log" },
+      { id: "skills", label: "技能", icon: "Puzzle", rows: ["Library skills"], keywords: "skills skill github SKILL.md library" },
+      { id: "playbooks", label: "操作手册", icon: "BookOpenCheck", rows: ["New playbook", "Trigger words", "Steps"], keywords: "playbooks playbook process guidance triggers steps procedure" },
+      { id: "memory", label: "记忆", icon: "Brain", rows: ["MEMORY.md", "Topic files", "Changes", "Daily log", "New topic file"], keywords: "memory memory notes remember undo journal log" },
     ],
   },
   {
-    label: "Automation",
-    sections: [{ id: "routines", label: "Routines", icon: "CalendarClock", rows: ["New routine", "Cadence", "Run now"], keywords: "schedule routine daily interval cron automation" }],
+    label: "自动化",
+    sections: [{ id: "routines", label: "自动任务", icon: "CalendarClock", rows: ["New routine", "Cadence", "Run now"], keywords: "routines schedule routine daily interval cron automation" }],
   },
   {
-    label: "Agent",
+    label: "智能体",
     sections: [
-      { id: "access", label: "Access", icon: "KeyRound", rows: ["Working folder", "Paseo tools", "MCP servers", "Connected apps", "Always allowed"], keywords: "folder directory path mcp tools apps composio gmail slack grants library" },
-      { id: "model", label: "Model", icon: "Sparkles", rows: ["Host", "Agent profile", "Provider", "Model", "Thinking"], keywords: "effort reasoning" },
-      { id: "permissions", label: "Permissions", icon: "Shield", rows: ["Mode", "Contact other bots", "Allowed commands"], keywords: "approval permissions ask auto bots contact delegate commands allowlist shell" },
+      { id: "access", label: "工具与访问", icon: "KeyRound", rows: ["Working folder", "Paseo tools", "MCP servers", "Connected apps", "Always allowed"], keywords: "access folder directory path mcp tools apps composio gmail slack grants library" },
+      { id: "model", label: "模型", icon: "Sparkles", rows: ["Host", "Agent profile", "Provider", "Model", "Thinking"], keywords: "model effort reasoning" },
+      { id: "permissions", label: "权限", icon: "Shield", rows: ["Mode", "Contact other bots", "Allowed commands"], keywords: "permissions approval permissions ask auto bots contact delegate commands allowlist shell" },
     ],
   },
   {
-    label: "Activity",
+    label: "活动",
     sections: [
-      { id: "history", label: "History", icon: "History", rows: ["Earlier versions"], keywords: "undo restore changes", modal: true },
-      { id: "usage", label: "Usage", icon: "ChartNoAxesColumn", rows: ["Chats", "Tokens", "Cost"], keywords: "usage", modal: true },
+      { id: "history", label: "历史", icon: "History", rows: ["Earlier versions"], keywords: "history undo restore changes", modal: true },
+      { id: "usage", label: "用量", icon: "ChartNoAxesColumn", rows: ["Chats", "Tokens", "Cost"], keywords: "usage usage", modal: true },
     ],
   },
 ];
@@ -145,11 +145,11 @@ export function BotPanel(props: BotPanelProps) {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface0 }}>
-      {props.hostHeader ? null : <PanelHeader colors={colors} compact={compact} title={bot.name || "Untitled bot"} onClose={onClose} />}
+      {props.hostHeader ? null : <PanelHeader colors={colors} compact={compact} title={bot.name || "未命名 Bot"} onClose={onClose} />}
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 24 + bottomInset }}>
         <View style={{ paddingHorizontal: 8, paddingTop: 8, gap: 8 }}>
-          <SearchField colors={colors} value={query} onChangeText={setQuery} placeholder="Search settings" />
-          {problems.length > 0 ? <Alert colors={colors} variant="warning" title="Needs attention" description={problems} /> : null}
+          <SearchField colors={colors} value={query} onChangeText={setQuery} placeholder="查找设置" />
+          {problems.length > 0 ? <Alert colors={colors} variant="warning" title="需要处理" description={problems} /> : null}
         </View>
         {needle ? (
           <View style={{ paddingVertical: 8, paddingHorizontal: 8, gap: 2 }}>
@@ -276,11 +276,11 @@ function PanelHeader({ colors, compact, title, onBack, onClose }: { colors: Colo
         backgroundColor: colors.surface0,
       }}
     >
-      {onBack ? <HeaderButton colors={colors} compact={compact} icon="ArrowLeft" label="Back to bot settings" iconSize={20} onPress={onBack} /> : null}
+      {onBack ? <HeaderButton colors={colors} compact={compact} icon="ArrowLeft" label="返回 Bot 设置" iconSize={20} onPress={onBack} /> : null}
       <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: ui(14), fontWeight: compact ? "400" : "300", color: colors.foreground }}>
         {title}
       </Text>
-      <HeaderButton colors={colors} compact={compact} icon="X" label="Close bot settings" iconSize={18} onPress={onClose} />
+      <HeaderButton colors={colors} compact={compact} icon="X" label="关闭 Bot 设置" iconSize={18} onPress={onClose} />
     </View>
   );
 }

@@ -48,21 +48,21 @@ export function NewBotDialog({
   const defaultsRef = useRef(defaults);
   const toast = useToast();
   return (
-    <Modal title="New bot" open onOpenChange={(open) => !open && onClose()}>
+    <Modal title="新建 Bot" open onOpenChange={(open) => !open && onClose()}>
       <Modal.Content>
-        <SettingsSection title="Start from">
+        <SettingsSection title="选择起点">
           <SettingsCard>
-            <StartRow colors={colors} label="Blank bot" hint="Set everything up yourself in the settings panel." onPress={() => onCreate(undefined, defaultsRef.current)} />
+            <StartRow colors={colors} label="空白 Bot" hint="从零开始，全部在设置里自己配" onPress={() => onCreate(undefined, defaultsRef.current)} />
             {BOT_TEMPLATES.map((template) => (
               <StartRow key={template.id} colors={colors} label={template.title} hint={template.description} avatar={{ seed: template.avatarSeed }} onPress={() => onCreate({ template }, defaultsRef.current)} />
             ))}
           </SettingsCard>
         </SettingsSection>
         {presets.length ? (
-          <SettingsSection title="Your presets" info="Bots you saved as presets from their menu. Deleting a preset leaves bots made from it unchanged." trailing={<SectionLink colors={colors} label={managingPresets ? "Done" : "Manage"} icon={managingPresets ? "Check" : "Pencil"} onPress={() => setManagingPresets(!managingPresets)} />}>
+          <SettingsSection title="我的预设" info="在 Bot 菜单里存下的预设。删除预设不影响用它创建的 Bot。" trailing={<SectionLink colors={colors} label={managingPresets ? "完成" : "管理"} icon={managingPresets ? "Check" : "Pencil"} onPress={() => setManagingPresets(!managingPresets)} />}>
             <SettingsCard>
               {presets.map((preset) => (
-                managingPresets ? <SettingsAction key={preset.id} label={preset.name} hint={preset.title || preset.description} actionLabel={pendingPreset === preset.id ? "Deleting…" : "Delete"} disabled={pendingPreset !== null} onPress={() => {
+                managingPresets ? <SettingsAction key={preset.id} label={preset.name} hint={preset.title || preset.description} actionLabel={pendingPreset === preset.id ? "删除中…" : "删除"} disabled={pendingPreset !== null} onPress={() => {
                   if (pendingPreset) return;
                   setPendingPreset(preset.id);
                   void onDeletePreset(preset).catch((error: unknown) => toast.error(errorText(error))).finally(() => setPendingPreset(null));
@@ -71,16 +71,16 @@ export function NewBotDialog({
             </SettingsCard>
           </SettingsSection>
         ) : null}
-        {editingDefaults ? <NewBotDefaults localHost={localHost} defaults={draftDefaults} trailing={<SectionLink colors={colors} label="Done" icon="Check" onPress={() => setEditingDefaults(false)} />} onChange={(patch) => {
+        {editingDefaults ? <NewBotDefaults localHost={localHost} defaults={draftDefaults} trailing={<SectionLink colors={colors} label="完成" icon="Check" onPress={() => setEditingDefaults(false)} />} onChange={(patch) => {
           defaultsRef.current = { ...defaultsRef.current, ...patch };
           setDraftDefaults(defaultsRef.current);
           onDefaultsChange(patch);
-        }} /> : <SettingsCard><SettingsAction label="Defaults for new bots" hint="Provider, model and permissions for new bots" actionLabel="Configure" onPress={() => setEditingDefaults(true)} /></SettingsCard>}
-        <SettingsSection title="Import" info="Paste a bot or team file from paseo-bots. Routines arrive paused, skills need a review and secrets must be filled in again.">
+        }} /> : <SettingsCard><SettingsAction label="新 Bot 的默认配置" hint="新 Bot 默认用的提供商、模型和权限" actionLabel="设置" onPress={() => setEditingDefaults(true)} /></SettingsCard>}
+        <SettingsSection title="导入" info="粘贴从 paseo-bots 导出的 Bot 或团队文件。导入后自动任务是暂停的，技能需要重新审核，密钥需要重新填写。">
           <FormTextArea
             colors={colors}
             monospace
-            accessibilityLabel="Bot or team file"
+            accessibilityLabel="Bot 或团队文件"
             value={json}
             onChangeText={setJson}
             autoCapitalize="none"
@@ -92,7 +92,7 @@ export function NewBotDialog({
             <Button
               colors={colors}
               variant="default"
-              label={importing ? "Importing..." : "Import"}
+              label={importing ? "导入中…" : "导入"}
               loading={importing}
               disabled={!json.trim()}
               onPress={() => {
@@ -115,7 +115,7 @@ function StartRow({ colors, label, hint, avatar, onPress }: { colors: Colors; la
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Create ${label}`}
+      accessibilityLabel={`创建 ${label}`}
       accessibilityHint={hint}
       onPress={onPress}
       {...hoverProps}
@@ -166,7 +166,7 @@ interface RenameDialogProps {
  * Paseo's AdaptiveRenameModal (components/rename-modal.tsx): the current name selected
  * in one input, the error inline, Cancel and Rename side by side. It stays open on errors.
  */
-export function RenameDialog({ colors, title, initialValue, placeholder, submitLabel = "Rename", onClose, onSubmit }: RenameDialogProps) {
+export function RenameDialog({ colors, title, initialValue, placeholder, submitLabel = "重命名", onClose, onSubmit }: RenameDialogProps) {
   const [draft, setDraft] = useState(initialValue);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -176,7 +176,7 @@ export function RenameDialog({ colors, title, initialValue, placeholder, submitL
   const submit = async () => {
     if (pending || draft === initialValue) return;
     if (invalid) {
-      setError("Name is required");
+      setError("请填写名称");
       return;
     }
     try {
@@ -186,7 +186,7 @@ export function RenameDialog({ colors, title, initialValue, placeholder, submitL
       onClose();
     } catch (err) {
       setPending(false);
-      setError(err instanceof Error && err.message ? err.message : "Unable to save");
+      setError(err instanceof Error && err.message ? err.message : "保存失败");
     }
   };
   const cancel = () => {
@@ -226,8 +226,8 @@ export function RenameDialog({ colors, title, initialValue, placeholder, submitL
           />
           {error ? <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: ui(14) }}>{error}</Text> : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <DialogButton colors={colors} label="Cancel" disabled={pending} onPress={cancel} />
-            <DialogButton colors={colors} label={pending ? "Saving..." : submitLabel} primary disabled={submitDisabled} onPress={() => void submit()} />
+            <DialogButton colors={colors} label="取消" disabled={pending} onPress={cancel} />
+            <DialogButton colors={colors} label={pending ? "保存中…" : submitLabel} primary disabled={submitDisabled} onPress={() => void submit()} />
           </View>
         </View>
       </Modal.Content>
@@ -286,22 +286,22 @@ export interface BotMenuActions {
 /** The bot menu, after Paseo's project menu (sidebar-workspace-list.tsx ProjectMenuItems). */
 export function botMenuEntries(actions: BotMenuActions): MenuEntry[] {
   const { bot } = actions;
-  const entries: MenuEntry[] = [{ label: "Open bot settings", icon: "Settings", onSelect: actions.onOpenSettings }];
-  if (actions.onOpenInPaseo) entries.push({ label: "Open in Paseo", icon: "ExternalLink", onSelect: actions.onOpenInPaseo });
-  entries.push({ label: bot.pinned ? "Unpin" : "Pin to top", icon: bot.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin });
+  const entries: MenuEntry[] = [{ label: "设置", icon: "Settings", onSelect: actions.onOpenSettings }];
+  if (actions.onOpenInPaseo) entries.push({ label: "在 Paseo 中打开", icon: "ExternalLink", onSelect: actions.onOpenInPaseo });
+  entries.push({ label: bot.pinned ? "取消置顶" : "置顶", icon: bot.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin });
   if (actions.onMoveUp || actions.onMoveDown) {
-    entries.push({ label: "Move up", icon: "ArrowUp", disabled: !actions.onMoveUp, onSelect: () => actions.onMoveUp?.() });
-    entries.push({ label: "Move down", icon: "ArrowDown", disabled: !actions.onMoveDown, onSelect: () => actions.onMoveDown?.() });
+    entries.push({ label: "上移", icon: "ArrowUp", disabled: !actions.onMoveUp, onSelect: () => actions.onMoveUp?.() });
+    entries.push({ label: "下移", icon: "ArrowDown", disabled: !actions.onMoveDown, onSelect: () => actions.onMoveDown?.() });
   }
   entries.push(
-    { label: "Rename bot", icon: "Pencil", onSelect: actions.onRename },
-    { label: "Duplicate", icon: "CopyPlus", pendingLabel: "Duplicating...", onSelect: actions.onDuplicate },
-    { label: "Save as preset", icon: "BookmarkPlus", onSelect: actions.onSaveAsPreset },
-    { label: "Export", icon: "Share", onSelect: actions.onExport },
-    { label: "Copy bot ID", icon: "Copy", onSelect: actions.onCopyId },
+    { label: "重命名", icon: "Pencil", onSelect: actions.onRename },
+    { label: "复制一份", icon: "CopyPlus", pendingLabel: "复制中…", onSelect: actions.onDuplicate },
+    { label: "存为预设", icon: "BookmarkPlus", onSelect: actions.onSaveAsPreset },
+    { label: "导出", icon: "Share", onSelect: actions.onExport },
+    { label: "复制 Bot ID", icon: "Copy", onSelect: actions.onCopyId },
     { kind: "separator" },
-    { label: bot.archived ? "Unarchive bot" : "Archive bot", icon: bot.archived ? "ArchiveRestore" : "Archive", onSelect: actions.onToggleArchive },
-    { label: "Delete bot", icon: "Trash2", destructive: true, pendingLabel: "Deleting...", onSelect: actions.onDelete },
+    { label: bot.archived ? "取消归档" : "归档", icon: bot.archived ? "ArchiveRestore" : "Archive", onSelect: actions.onToggleArchive },
+    { label: "删除", icon: "Trash2", destructive: true, pendingLabel: "删除中…", onSelect: actions.onDelete },
   );
   return entries;
 }
@@ -311,7 +311,8 @@ export interface ChatMenuActions {
   onCopyPath(): void;
   onCopyId(): void;
   onCopyTranscript(): Promise<void>;
-  onTogglePin(): void;
+  /** Absent outside the chat list. */
+  onTogglePin?(): void;
   /** Present in manual order; undefined at an edge. `null` hides the pair (pinned chats, activity order). */
   move: { up?: () => void; down?: () => void } | null;
   onOpenInPaseo?: () => void;
@@ -321,17 +322,17 @@ export interface ChatMenuActions {
 /** The chat menu, after Paseo's workspace menu (sidebar/sidebar-workspace-menu.tsx). */
 export function chatMenuEntries(actions: ChatMenuActions): MenuEntry[] {
   const entries: MenuEntry[] = [
-    { label: "Copy path", icon: "Copy", onSelect: actions.onCopyPath },
-    { label: "Copy chat ID", icon: "Copy", onSelect: actions.onCopyId },
-    { label: "Copy transcript", icon: "FileText", pendingLabel: "Copying...", onSelect: actions.onCopyTranscript },
-    { label: actions.pinned ? "Unpin" : "Pin to top", icon: actions.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin },
+    { label: "复制路径", icon: "Copy", onSelect: actions.onCopyPath },
+    { label: "复制对话 ID", icon: "Copy", onSelect: actions.onCopyId },
+    { label: "复制对话全文", icon: "FileText", pendingLabel: "复制中…", onSelect: actions.onCopyTranscript },
   ];
+  if (actions.onTogglePin) entries.push({ label: actions.pinned ? "取消置顶" : "置顶", icon: actions.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin });
   if (actions.move) {
-    entries.push({ label: "Move up", icon: "ArrowUp", disabled: !actions.move.up, onSelect: () => actions.move?.up?.() });
-    entries.push({ label: "Move down", icon: "ArrowDown", disabled: !actions.move.down, onSelect: () => actions.move?.down?.() });
+    entries.push({ label: "上移", icon: "ArrowUp", disabled: !actions.move.up, onSelect: () => actions.move?.up?.() });
+    entries.push({ label: "下移", icon: "ArrowDown", disabled: !actions.move.down, onSelect: () => actions.move?.down?.() });
   }
-  if (actions.onOpenInPaseo) entries.push({ label: "Open in Paseo", icon: "ExternalLink", onSelect: actions.onOpenInPaseo });
-  entries.push({ label: "Archive", icon: "Archive", pendingLabel: "Archiving...", onSelect: actions.onArchive });
+  if (actions.onOpenInPaseo) entries.push({ label: "在 Paseo 中打开", icon: "ExternalLink", onSelect: actions.onOpenInPaseo });
+  entries.push({ label: "归档", icon: "Archive", pendingLabel: "归档中…", onSelect: actions.onArchive });
   return entries;
 }
 
@@ -354,21 +355,21 @@ export function ExportDialog({ colors, bot, onClose }: { colors: Colors; bot: Bo
     // The bot is a snapshot for this dialog; rebuild only when the memory choice changes.
   }, [includeMemory]);
   return (
-    <Modal title={`Export ${bot.name}`} open onOpenChange={(open) => !open && onClose()}>
+    <Modal title={`导出 ${bot.name}`} open onOpenChange={(open) => !open && onClose()}>
       <Modal.Content>
         <SettingsCard>
           <SettingsSwitch
-            label="Include memory"
-            hint="MEMORY.md and topic files. Leave off when sharing with someone else."
+            label="包含记忆"
+            hint="MEMORY.md 和主题文件。分享给别人时不要打开。"
             value={includeMemory}
             onValueChange={setIncludeMemory}
           />
           <SettingsAction
-            label="Copy the bot file"
-            hint={json ? `${(json.length / 1000).toFixed(1)} KB · host, folder, tool grants, secrets and chats aren't included.` : "Building..."}
-            actionLabel="Copy"
+            label="复制 Bot 文件"
+            hint={json ? `${(json.length / 1000).toFixed(1)} KB · 不含主机、目录、工具授权、密钥和对话` : "生成中…"}
+            actionLabel="复制"
             disabled={!json}
-            onPress={() => void copyText(json!).then(() => toast.show("Bot file copied", { variant: "success" }))}
+            onPress={() => void copyText(json!).then(() => toast.show("已复制 Bot 文件", { variant: "success" }))}
           />
         </SettingsCard>
         <Text {...MONO_PROPS} selectable numberOfLines={16} style={{ fontFamily: MONO_FONT, fontSize: code(), lineHeight: codeLine(), color: colors.foregroundMuted }}>

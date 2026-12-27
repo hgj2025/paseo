@@ -1,13 +1,20 @@
 import { useHosts, usePaseo, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { useMemo } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View, type PressableStateCallbackType } from "react-native";
-import type { Bot } from "../shared/bot";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { useMemo, useRef, useState, type ReactNode } from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View, type LayoutRectangle, type PressableStateCallbackType } from "react-native";
+import { DEFAULT_BOT_LIST_UI, type Bot } from "../shared/bot";
+import { domainGroups, removeBot } from "../shared/groups";
 import type { ManagedSessionSummary } from "../shared/rpc";
 import { Avatar, AvatarTheme } from "./Avatar";
+import { RenameDialog } from "./BotDialogs";
 import { useAllManagedSessions, useChatInvalidation } from "./data";
-import { requestIntent } from "./intent";
-import { chatScreen } from "./screen-navigation";
+import { confirmDialog } from "./native";
+import { NewBotFlow } from "./NewBotFlow";
+import { SearchField } from "./panel/controls";
+import { chatScreen, libraryScreen, teamMapScreen } from "./screen-navigation";
+import { useOpenBot } from "./sidebar-link";
+import { contextMenuProps, measureAnchor, MenuProvider, useMenu } from "./ui/Menu";
 import { useBotSettings } from "./useBotSettings";
 
 export interface SidebarAgentRef {
@@ -19,13 +26,7 @@ export interface SidebarAgentRef {
 
 export interface SidebarHubTheme {
   isDark?: boolean;
-  colors: {
-    surface0: string;
-    surface1: string;
-    surface2: string;
-    foreground: string;
-    foregroundMuted: string;
-    border: string;
+  colors: PluginTheme["colors"] & {
     accent?: string;
     primary?: string;
     destructive?: string;
@@ -94,10 +95,45 @@ function sessionLatestTimestamp(bot: Bot, sessions: readonly ManagedSessionSumma
  * Surfaces blocked/pending-approval workers first (exception-driven supervision)
  * and organizes parallel git worktree workers directly under their owning Bot.
  */
-export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, openScreen }: SidebarHubProps) {
+export function BotsSidebarHub(props: SidebarHubProps) {
+  return (
+    <MenuProvider colors={props.theme.colors} compact={Boolean(props.layout?.compact)} overWindow>
+      <SidebarHubContent {...props} />
+    </MenuProvider>
+  );
+}
+
+function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScreen }: SidebarHubProps) {
+  const menu = useMenu();
+  const toast = useToast();
+  const openBot = useOpenBot();
+  const headerMenuRef = useRef<View>(null);
+  const [creating, setCreating] = useState(false);
+  const [renaming, setRenaming] = useState<Bot | null>(null);
+  /** Null while the search field is closed. */
+  const [query, setQuery] = useState<string | null>(null);
   const embedded = Boolean(layout?.embedded);
   const hostTitle = layout?.hostLabel?.trim() || "";
-  const { settings } = useBotSettings();
+  const { settings, commit } = useBotSettings();
+  // Collapsed bots are shared with the Bots screen's list. A click shows at once and saves behind.
+  const [pendingCollapse, setPendingCollapse] = useState<Record<string, boolean>>({});
+  const savedCollapsed = settings.status === "ready" ? (settings.values.ui?.collapsed ?? []) : [];
+  const isCollapsed = (botId: string) => pendingCollapse[botId] ?? savedCollapsed.includes(botId);
+  const toggleCollapsed = async (botId: string) => {
+    const next = !isCollapsed(botId);
+    setPendingCollapse((current) => ({ ...current, [botId]: next }));
+    await commit((values) => {
+      const ui = values.ui ?? DEFAULT_BOT_LIST_UI;
+      const others = ui.collapsed.filter((id) => id !== botId);
+      return { ...values, ui: { ...ui, collapsed: next ? [...others, botId] : others } };
+    });
+    // Saved or refused, the settings are the truth again, unless a later click is still saving.
+    setPendingCollapse((current) => {
+      if (current[botId] !== next) return current;
+      const { [botId]: _done, ...rest } = current;
+      return rest;
+    });
+  };
   const paseo = usePaseo();
   const hosts = useHosts();
   useChatInvalidation();
@@ -110,9 +146,11 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
     }
   }, [paseo, hosts]);
 
+  const showArchived = settings.status === "ready" && settings.values.ui?.showArchived === true;
+  const archivedCount = settings.status === "ready" ? settings.values.bots.filter((bot) => bot.archived).length : 0;
   const bots = useMemo(
-    () => (settings.status === "ready" ? settings.values.bots.filter((bot) => !bot.archived) : []),
-    [settings],
+    () => (settings.status === "ready" ? settings.values.bots.filter((bot) => showArchived || !bot.archived) : []),
+    [settings, showArchived],
   );
   const managedQuery = useAllManagedSessions(settings.status === "ready" && bots.length > 0);
   const byBotId = managedQuery.data ?? {};
@@ -125,7 +163,7 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
     return map;
   }, [hosts]);
 
-  const { attention, groupedBots, hasDomains, totalRunning } = useMemo(() => {
+  const { attention, groupedBots, totalRunning } = useMemo(() => {
     const attentionList: AttentionEntry[] = [];
     let running = 0;
     for (const bot of bots) {
@@ -160,28 +198,13 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
       return sessionLatestTimestamp(b, bSessions).localeCompare(sessionLatestTimestamp(a, aSessions));
     });
 
-    // Only draw domain sub-headings when a host has multiple bots sharing a domain;
-    // avoid burning an extra header line above a lone bot.
-    const byDomain = new Map<string, Bot[]>();
-    for (const bot of ordered) {
-      const key = (bot.domain ?? "").trim() || "其他";
-      const bucket = byDomain.get(key);
-      if (bucket) bucket.push(bot);
-      else byDomain.set(key, [bot]);
-    }
-    const showDomainHeaders =
-      ordered.length >= 3 && [...byDomain.values()].some((list) => list.length >= 2);
-    const groups: { domain: string; bots: Bot[] }[] = [];
-    if (!showDomainHeaders) {
-      if (ordered.length > 0) groups.push({ domain: "", bots: ordered });
-    } else {
-      for (const [domain, list] of byDomain.entries()) {
-        groups.push({ domain, bots: list });
-      }
-    }
-
-    return { attention: attentionList, groupedBots: groups, hasDomains: showDomainHeaders, totalRunning: running };
-  }, [bots, byBotId]);
+    const terms = (query ?? "").trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const matching = ordered.filter((bot) => {
+      const text = `${bot.name} ${bot.title} ${bot.description} ${bot.domain ?? ""}`.toLocaleLowerCase();
+      return terms.every((term) => text.includes(term));
+    });
+    return { attention: attentionList, groupedBots: domainGroups(matching), totalRunning: running };
+  }, [bots, byBotId, query]);
 
   const colors = theme.colors;
   const dark = theme.isDark ?? true;
@@ -198,11 +221,72 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
     dismiss();
   };
 
-  const openNewBot = () => {
-    requestIntent({ kind: "new-bot" });
-    openScreen({ screenId: "bots" });
+  const openMainChat = (bot: Bot) => {
+    openScreen(chatScreen({ botId: bot.id, chatId: null, main: true }, bot.name));
     dismiss();
   };
+
+  const openNewBot = () => setCreating(true);
+
+  const openSettings = (bot: Bot, section = "workspace") => {
+    if (layout?.compact) openScreen({ screenId: "bot-settings", params: { botId: bot.id, section: "", title: `${bot.name} 设置` } });
+    else openScreen(chatScreen({ botId: bot.id, chatId: null, main: true }, bot.name, { open: true, section }));
+    dismiss();
+  };
+
+  const patchBot = (botId: string, patch: Partial<Bot>) =>
+    commit((values) => ({ ...values, bots: values.bots.map((bot) => (bot.id === botId ? { ...bot, ...patch, updatedAt: new Date().toISOString() } : bot)) }));
+
+  const openBotMenu = (bot: Bot, anchor: LayoutRectangle) =>
+    menu.open({
+      anchor,
+      align: anchor.width ? "end" : "start",
+      width: 200,
+      title: bot.name,
+      entries: [
+        { label: "打开主对话", icon: "MessageSquare", onSelect: () => openMainChat(bot) },
+        { label: "打开主页", icon: "House", onSelect: () => openBotHome(bot) },
+        { label: "新建对话", icon: "Plus", onSelect: () => { openScreen(chatScreen({ botId: bot.id, chatId: null }, bot.name)); dismiss(); } },
+        { label: "设置", icon: "Settings", onSelect: () => openSettings(bot) },
+        { kind: "separator" },
+        { label: bot.pinned ? "取消置顶" : "置顶", icon: bot.pinned ? "PinOff" : "Pin", onSelect: () => void patchBot(bot.id, { pinned: !bot.pinned }) },
+        { label: "重命名", icon: "Pencil", onSelect: () => setRenaming(bot) },
+        { label: "复制 Bot ID", icon: "Copy", onSelect: () => void copyText(bot.id).then(() => toast.show("已复制 Bot ID", { variant: "success" }), () => toast.error("复制失败")) },
+        { kind: "separator" },
+        { label: bot.archived ? "取消归档" : "归档", icon: bot.archived ? "ArchiveRestore" : "Archive", onSelect: () => void patchBot(bot.id, { archived: !bot.archived }) },
+        {
+          label: "删除",
+          icon: "Trash2",
+          destructive: true,
+          onSelect: async () => {
+            const confirmed = await confirmDialog({ title: "删除 Bot？", message: `删除「${bot.name}」？\n\n它的对话仍保留在主机上，可在 Paseo 历史里找到。`, confirmLabel: "删除", cancelLabel: "取消", destructive: true });
+            if (confirmed) await commit((values) => removeBot(values, bot.id, new Date().toISOString()));
+          },
+        },
+      ],
+    });
+
+  const openHeaderMenu = () =>
+    void measureAnchor(headerMenuRef).then((anchor) => anchor && menu.open({
+      anchor,
+      align: "end",
+      width: 200,
+      title: hostTitle || "Bot",
+      entries: [
+        { label: "查找 Bot", icon: "Search", onSelect: () => setQuery("") },
+        {
+          label: showArchived ? "隐藏已归档" : "显示已归档",
+          icon: "Archive",
+          ...(archivedCount ? { trailing: String(archivedCount) } : {}),
+          disabled: archivedCount === 0,
+          onSelect: () => void commit((values) => ({ ...values, ui: { ...(values.ui ?? DEFAULT_BOT_LIST_UI), showArchived: !showArchived } })),
+        },
+        { kind: "separator" },
+        { label: "自动任务", icon: "Clock", onSelect: () => { openScreen({ screenId: "bot-routines" }); dismiss(); } },
+        { label: "团队图", icon: "Network", onSelect: () => { openScreen(teamMapScreen()); dismiss(); } },
+        { label: "技能与工具", icon: "Blocks", onSelect: () => { openScreen(libraryScreen(null)); dismiss(); } },
+      ],
+    }));
 
   const openBotsWorkbench = () => {
     openScreen({ screenId: "bots" });
@@ -229,6 +313,7 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
   };
 
   const activeAgentId = active?.agent?.id ?? null;
+  const searching = Boolean(query?.trim());
 
   const listBody = (
     <>
@@ -297,10 +382,22 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
             )
           ) : null}
 
-          {/* Bot Fleet Tree (grouped by business domain when configured) */}
+          {query !== null ? (
+            <View style={styles.searchLine}>
+              <View style={styles.rowMain}>
+                <SearchField colors={colors} value={query} onChangeText={setQuery} placeholder="查找 Bot…" autoFocus />
+              </View>
+              <Pressable accessibilityRole="button" accessibilityLabel="关闭查找" onPress={() => setQuery(null)} style={(state) => [styles.iconBtn, isInteractiveState(state) && { backgroundColor: colors.surface2 }]}>
+                <Icon name="X" size={14} color={colors.foregroundMuted} />
+              </Pressable>
+            </View>
+          ) : null}
+          {searching && groupedBots.length === 0 ? <Text style={[styles.metaText, styles.compactEmptyRow, { color: colors.foregroundMuted }]}>没有匹配的 Bot</Text> : null}
+
+          {/* Bot Fleet Tree (grouped by business domain when several bots share one) */}
           {groupedBots.map((group) => (
             <View key={group.domain || "__default__"} style={styles.domainSection}>
-              {hasDomains ? (
+              {group.domain ? (
                 <Text numberOfLines={1} style={[styles.domainHeader, { color: colors.foregroundMuted }]}>
                   {group.domain}
                 </Text>
@@ -319,24 +416,36 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
                     : repoCount === 1
                       ? (bot.repos[0]!.name.trim() || folderLabel(bot.repos[0]!.path))
                       : folderLabel(bot.cwd);
-                const scopeTag = [hostTag, repoTag].filter(Boolean).join(" · ") || null;
+                const collapsed = sessions.length > 0 && isCollapsed(bot.id);
+                // A folder named after the bot says nothing new.
+                const ownName = repoTag?.toLowerCase() === bot.name.trim().toLowerCase();
+                const scopeTag = [bot.archived ? "已归档" : null, hostTag, ownName ? null : repoTag].filter(Boolean).join(" · ") || null;
+                const pageOpen = openBot?.botId === bot.id;
+                // An open child session without a visible row of its own marks its bot instead.
+                const childOpen = !!activeAgentId && sessions.some((s) => s.id === activeAgentId) && (collapsed || !visibleSessions.some((s) => s.id === activeAgentId));
+                const selectedRow = pageOpen || childOpen;
 
                 return (
                   <View key={bot.id} style={styles.botGroup}>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => openBotHome(bot)}
-                      style={(state) => [
-                        styles.botRow,
-                        isInteractiveState(state) && { backgroundColor: colors.surface2 },
-                      ]}
+                    <BotLine
+                      selected={selectedRow}
+                      highlight={colors.surface2}
+                      compact={Boolean(layout?.compact)}
+                      muted={colors.foregroundMuted}
+                      name={bot.name}
+                      onMenu={(anchor) => openBotMenu(bot, anchor)}
+                      onHome={() => openBotHome(bot)}
+                      homeColor={pageOpen && openBot?.home ? colors.foreground : colors.foregroundMuted}
+                      toggle={sessions.length > 0 ? { collapsed, onPress: () => void toggleCollapsed(bot.id) } : null}
+                      onPress={() => openMainChat(bot)}
                     >
                       <Avatar avatar={bot.avatar} size={20} dark={dark} />
                       <View style={styles.rowMain}>
                         <View style={styles.botTitleLine}>
-                          <Text numberOfLines={1} style={[styles.botName, { color: colors.foreground }]}>
+                          <Text numberOfLines={1} style={[styles.botName, { color: colors.foreground }, bot.archived && { opacity: 0.6 }]}>
                             {bot.name}
                           </Text>
+                          {bot.pinned ? <Icon name="Pin" size={11} color={colors.foregroundMuted} /> : null}
                           {scopeTag ? (
                             <Text numberOfLines={1} style={[styles.scopeTag, { color: colors.foregroundMuted }]}>
                               {scopeTag}
@@ -359,9 +468,9 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
                           <Text style={[styles.idleCount, { color: colors.foregroundMuted }]}>{sessions.length}</Text>
                         ) : null}
                       </View>
-                    </Pressable>
+                    </BotLine>
 
-                    {visibleSessions.length > 0 ? (
+                    {visibleSessions.length > 0 && !collapsed ? (
                       <View style={[styles.workerList, { borderLeftColor: colors.border }]}>
                         {visibleSessions.map((session) => {
                           const dotColor = sessionDotColor(session, palette);
@@ -457,6 +566,16 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
               ) : null}
             </View>
             <View style={styles.barActions}>
+              <View ref={headerMenuRef} collapsable={false}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={hostTitle ? `${hostTitle} 的 Bot 列表选项` : "Bot 列表选项"}
+                  onPress={openHeaderMenu}
+                  style={(state) => [styles.iconBtn, isInteractiveState(state) && { backgroundColor: colors.surface2 }]}
+                >
+                  <Icon name="Ellipsis" size={14} color={colors.foregroundMuted} />
+                </Pressable>
+              </View>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={hostTitle ? `在 ${hostTitle} 新建 Bot` : "新建 Bot"}
@@ -480,11 +599,126 @@ export function BotsSidebarHub({ theme, layout, active, navigation, dismiss, ope
           </ScrollView>
         )}
       </View>
+      {creating && settings.status === "ready" ? (
+        <NewBotFlow
+          colors={colors}
+          values={settings.values}
+          commit={commit}
+          localHost={{ id: localHostId, label: hostLabels.get(localHostId) ?? hostTitle }}
+          onClose={() => setCreating(false)}
+          onCreated={openSettings}
+        />
+      ) : null}
+      {renaming ? (
+        <RenameDialog
+          colors={colors}
+          title="重命名 Bot"
+          initialValue={renaming.name}
+          placeholder={renaming.name}
+          onClose={() => setRenaming(null)}
+          onSubmit={async (name) => {
+            if (!(await patchBot(renaming.id, { name }))) throw new Error("保存失败");
+          }}
+        />
+      ) : null}
     </AvatarTheme>
   );
 }
 
+/**
+ * One bot: the chevron folds its child sessions, the name opens its main chat, the house its
+ * home. The buttons are siblings, not children, so pressing one can't also open the chat.
+ */
+function BotLine({ selected, highlight, compact, muted, name, toggle, homeColor, onPress, onMenu, onHome, children }: {
+  selected: boolean;
+  highlight: string;
+  compact: boolean;
+  muted: string;
+  name: string;
+  /** Null without child sessions to fold; the space stays so names line up. */
+  toggle: { collapsed: boolean; onPress(): void } | null;
+  homeColor: string;
+  onPress(): void;
+  onMenu(anchor: LayoutRectangle): void;
+  onHome(): void;
+  children: ReactNode;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const menuRef = useRef<View>(null);
+  const openMenu = () => void measureAnchor(menuRef).then((anchor) => anchor && onMenu(anchor));
+  const showMenu = hovered || compact;
+  return (
+    <View
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      style={[styles.botLine, (selected || hovered) && { backgroundColor: highlight }]}
+    >
+      {toggle ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${toggle.collapsed ? "展开" : "收起"} ${name} 的子会话`}
+          accessibilityState={{ expanded: !toggle.collapsed }}
+          hitSlop={4}
+          onPress={toggle.onPress}
+          style={styles.chevronBtn}
+        >
+          <Icon name={toggle.collapsed ? "ChevronRight" : "ChevronDown"} size={12} color={muted} />
+        </Pressable>
+      ) : (
+        <View style={styles.chevronBtn} />
+      )}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`打开 ${name} 主对话`}
+        accessibilityState={{ selected }}
+        onPress={onPress}
+        onLongPress={openMenu}
+        {...contextMenuProps(onMenu)}
+        style={[styles.botRow, styles.botRowMain]}
+      >
+        {children}
+      </Pressable>
+      <View ref={menuRef} collapsable={false} pointerEvents={showMenu ? "auto" : "none"} style={{ opacity: showMenu ? 1 : 0 }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={`${name} 的操作`} onPress={openMenu} style={styles.rowBtn}>
+          <Icon name="MoreVertical" size={13} color={muted} />
+        </Pressable>
+      </View>
+      <Pressable accessibilityRole="button" accessibilityLabel={`打开 ${name} 主页`} onPress={onHome} style={styles.rowBtn}>
+        <Icon name="House" size={13} color={homeColor} />
+      </Pressable>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
+  chevronBtn: {
+    width: 18,
+    alignSelf: "stretch",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  rowBtn: {
+    width: 22,
+    height: 24,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  searchLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingVertical: 4,
+  },
+  botLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 7,
+    paddingRight: 2,
+  },
+  botRowMain: {
+    flex: 1,
+    minWidth: 0,
+  },
   root: {
     flex: 1,
     minHeight: 0,
@@ -651,7 +885,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    paddingHorizontal: 8,
+    paddingRight: 4,
     paddingVertical: 6,
     borderRadius: 7,
   },
@@ -697,7 +931,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
   },
   workerList: {
-    marginLeft: 17,
+    marginLeft: 27,
     paddingLeft: 8,
     borderLeftWidth: 1.5,
     gap: 2,

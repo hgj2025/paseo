@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
-import { ActivityIndicator, Platform, Pressable, ScrollView, Text, View, type LayoutRectangle } from "react-native";
+import { ActivityIndicator, Modal as WindowModal, Platform, Pressable, ScrollView, Text, useWindowDimensions, View, type LayoutRectangle } from "react-native";
 import { nativeTokens, useHover } from "../native";
 import { ui } from "../typography";
 
@@ -82,7 +82,12 @@ const dom = globalThis as unknown as {
   removeEventListener?: (type: "keydown", listener: (event: { key: string; stopPropagation(): void }) => void, capture?: boolean) => void;
 };
 
-export function MenuProvider({ colors, compact, children }: { colors: Colors; compact: boolean; children: ReactNode }) {
+/**
+ * `overWindow` is for a surface narrower than its menus, e.g. the main sidebar: the popover
+ * opens over the whole window, and the children get no filling wrapper.
+ */
+export function MenuProvider({ colors, compact, overWindow = false, children }: { colors: Colors; compact: boolean; overWindow?: boolean; children: ReactNode }) {
+  const screen = useWindowDimensions();
   const [spec, setSpec] = useState<MenuSpec | null>(null);
   const [origin, setOrigin] = useState<LayoutRectangle>({ x: 0, y: 0, width: 0, height: 0 });
   const root = useRef<View>(null);
@@ -109,10 +114,21 @@ export function MenuProvider({ colors, compact, children }: { colors: Colors; co
 
   return (
     <MenuContext.Provider value={api}>
-      <View ref={root} collapsable={false} style={{ flex: 1 }}>
-        {children}
-        {spec && !compact ? <Popover colors={colors} spec={spec} origin={origin} onClose={close} /> : null}
-      </View>
+      {overWindow ? (
+        <>
+          {children}
+          {spec && !compact ? (
+            <WindowModal transparent visible animationType="none" onRequestClose={close}>
+              <Popover colors={colors} spec={spec} origin={{ x: 0, y: 0, width: screen.width, height: screen.height }} onClose={close} />
+            </WindowModal>
+          ) : null}
+        </>
+      ) : (
+        <View ref={root} collapsable={false} style={{ flex: 1 }}>
+          {children}
+          {spec && !compact ? <Popover colors={colors} spec={spec} origin={origin} onClose={close} /> : null}
+        </View>
+      )}
       {spec && compact ? (
         <Modal title={spec.title} open onOpenChange={(value) => !value && close()}>
           <Modal.Content contentContainerStyle={{ padding: 8, gap: 0 }}>

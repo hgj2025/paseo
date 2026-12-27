@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { promptSections, type BotGroup } from "../shared/bot";
-import { groupBots, OTHER_BOTS_TAB, saveTeam, tabOf, teamLogoOf, teamOf, teamPrompt, teamTabs, withoutBot } from "../shared/groups";
+import { DEFAULT_BOT_LIST_UI, promptSections, type BotGroup, type BotSettingsValues } from "../shared/bot";
+import { domainGroups, groupBots, OTHER_BOTS_TAB, removeBot, saveTeam, tabOf, teamLogoOf, teamOf, teamPrompt, teamTabs, withoutBot } from "../shared/groups";
 import { LOGO_SIZE, MOTIF_NAMES, teamLogo, type TeamLogoImage } from "../shared/team-logo";
 import { makeBot } from "./helpers";
 
@@ -90,5 +90,27 @@ describe("team logos", () => {
       for (const y of [0, LOGO_SIZE - 1]) expect(rows[y]!.every((run) => run.color === null), `${motif} row ${y}`).toBe(true);
       for (const runs of rows) expect(runs[0]!.x === 0 && runs[0]!.color === null && runs[runs.length - 1]!.color === null, motif).toBe(true);
     }
+  });
+});
+
+describe("the sidebar's bots", () => {
+  it("draws a domain heading only over two or more bots, after the rest", () => {
+    const list = [makeBot({ id: "a", domain: "pay" }), makeBot({ id: "b" }), makeBot({ id: "c", domain: "solo" }), makeBot({ id: "d", domain: " pay " })];
+    expect(domainGroups(list).map((group) => [group.domain, group.bots.map((bot) => bot.id)])).toEqual([["", ["b", "c"]], ["pay", ["a", "d"]]]);
+    expect(domainGroups([])).toEqual([]);
+  });
+
+  it("deletes a bot with its list state and team place, and nobody else's", () => {
+    const values = {
+      bots,
+      history: [],
+      groups: [team()],
+      ui: { ...DEFAULT_BOT_LIST_UI, collapsed: ["scout", "solo"], pinnedChats: [{ botId: "scout", chatId: "x" }], chatOrder: { scout: ["x"], solo: ["y"] } },
+    } as unknown as BotSettingsValues;
+    const next = removeBot(values, "scout", NOW);
+    expect(next.bots.map((bot) => bot.id)).toEqual(["chief", "inbox", "solo"]);
+    expect(next.groups![0]!.memberIds).toEqual(["chief", "inbox"]);
+    expect("bookmarks" in next).toBe(false);
+    expect(next.ui).toMatchObject({ collapsed: ["solo"], pinnedChats: [], chatOrder: { solo: ["y"] } });
   });
 });

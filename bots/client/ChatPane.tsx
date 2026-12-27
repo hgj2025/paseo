@@ -68,7 +68,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
   const running = chat.agent?.status === "running" || chat.agent?.status === "initializing";
   const empty = chat.entries.length === 0 && !chat.loading && !chat.error && (chat.agent?.pendingPermissions.length ?? 0) === 0;
   const mainMode = isMain || chat.agent?.labels?.[MAIN_CHAT_LABEL] === "true";
-  const title = mainMode ? MAIN_CHAT_TITLE : chatId ? displayTitle(chat.agent?.title) : "New chat";
+  const title = mainMode ? MAIN_CHAT_TITLE : chatId ? displayTitle(chat.agent?.title) : "新对话";
   const canFind = chatId !== null && !empty;
   const toast = useToast();
   const saved = useMessageBookmarks(bot.id, host.key, chatId);
@@ -187,7 +187,7 @@ function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onBack
       {onBack && !hostHeader ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Back to bots"
+          accessibilityLabel="返回 Bot 列表"
           onPress={onBack}
           style={({ pressed }) => ({ padding: compact ? 12 : 8, borderRadius: 8, backgroundColor: pressed ? tokens.interactionHighlight : "transparent" })}
         >
@@ -220,21 +220,21 @@ function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onBack
       )}
       {compact ? null : (
         <View ref={menuButton} collapsable={false}>
-          <HeaderButton colors={colors} compact={false} icon="Ellipsis" label="Bot actions" onPress={openMenu} />
+          <HeaderButton colors={colors} compact={false} icon="Ellipsis" label="Bot 操作" onPress={openMenu} />
         </View>
       )}
       <View style={{ flex: 1 }} />
       {compact ? (
         <View ref={menuButton} collapsable={false}>
-          <HeaderButton colors={colors} compact icon="Ellipsis" label="Bot actions" onPress={openMenu} />
+          <HeaderButton colors={colors} compact icon="Ellipsis" label="Bot 操作" onPress={openMenu} />
         </View>
       ) : null}
-      {onFind ? <HeaderButton colors={colors} compact={compact} icon="Search" label="Find in chat" onPress={onFind} /> : null}
+      {onFind ? <HeaderButton colors={colors} compact={compact} icon="Search" label="在对话中查找" onPress={onFind} /> : null}
       {onResetMain ? <HeaderButton colors={colors} compact={compact} icon="RotateCcw" label="新开主对话（清空上下文）" onPress={onResetMain} /> : null}
-      <HeaderButton colors={colors} compact={compact} icon="Bookmark" label="Saved messages" onPress={onBookmarks} />
+      <HeaderButton colors={colors} compact={compact} icon="Bookmark" label="收藏的消息" onPress={onBookmarks} />
       {/* On desktop the open panel owns its close button, so the toggle hides (workspace-explorer-toggle.tsx). */}
       {compact || !panelOpen ? (
-        <HeaderButton colors={colors} compact={compact} icon="PanelRight" label="Show bot settings" expanded={panelOpen} onPress={onTogglePanel} />
+        <HeaderButton colors={colors} compact={compact} icon="PanelRight" label="Bot 设置" expanded={panelOpen} onPress={onTogglePanel} />
       ) : null}
     </View>
   );

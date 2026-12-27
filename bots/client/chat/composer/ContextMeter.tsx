@@ -35,7 +35,7 @@ export function ContextMeter({ colors, usage, pending, glyphSize }: { colors: Co
   const progress = tone === "danger" ? colors.statusDanger : tone === "warning" ? AMBER_500 : colors.foregroundMuted;
   const cost = usage.costUsd !== null ? formatSessionCost(usage.costUsd) : null;
   const tokensLine = `${formatTokenCount(usage.used)} / ${formatTokenCount(usage.max)} tokens`;
-  const costLine = cost ? `Session cost ${cost}` : null;
+  const costLine = cost ? `会话成本 ${cost}` : null;
   const open = async () => {
     if (tooltipsShown()) return;
     const rect = await measureAnchor(anchor);
@@ -45,9 +45,9 @@ export function ContextMeter({ colors, usage, pending, glyphSize }: { colors: Co
       anchor: rect,
       align: "end",
       width: 220,
-      title: "Context window",
+      title: "上下文用量",
       entries: [
-        { label: `${rounded}% used`, onSelect: noop },
+        { label: `已用 ${rounded}%`, onSelect: noop },
         { label: tokensLine, onSelect: noop },
         ...(costLine ? [{ label: costLine, onSelect: noop }] : []),
       ],
@@ -57,8 +57,8 @@ export function ContextMeter({ colors, usage, pending, glyphSize }: { colors: Co
     <Pressable
       ref={anchor}
       accessibilityRole="button"
-      accessibilityLabel={`Context window ${rounded}% used`}
-      {...tooltip("Context window", "top", { lines: [`${rounded}% used`], details: costLine ? [tokensLine, costLine] : [tokensLine], delay: 0 })}
+      accessibilityLabel={`上下文已用 ${rounded}%`}
+      {...tooltip("上下文用量", "top", { lines: [`已用 ${rounded}%`], details: costLine ? [tokensLine, costLine] : [tokensLine], delay: 0 })}
       onPress={() => void open()}
       style={{ width: 28, height: 28, borderRadius: 14, alignItems: "center", justifyContent: "center" }}
     >
