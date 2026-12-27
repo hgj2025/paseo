@@ -35,11 +35,16 @@ import { setTelemetry } from "./server/tools/stats";
 import { setSessionReports } from "./server/tools/projects";
 import { setWorkerReports } from "./server/tools/workers";
 import { setWorkBoard } from "./server/tools/work";
+import { setMainGuard } from "./server/tools/edit";
+import { MainGuard } from "./server/main-guard";
+import { readHandover } from "./server/handover";
+import { tidyAll } from "./server/tidy";
 import { WorkBoard } from "./server/work-board";
 import { TurnTelemetry } from "./server/telemetry";
 import { restoreBotModes } from "./server/mode-guard";
 import { PermissionWatchdog } from "./server/permission-watchdog";
 import { summarize } from "./shared/telemetry";
+import { workerOrigin } from "./shared/workers";
 import {
   allManagedSessionsRpc,
   commandAllowRpc,
@@ -178,6 +183,11 @@ export default function contribute(server: PluginServerContext) {
   const reports = new WorkerReports(host, undefined, board);
   setSessionReports(reports);
   setWorkerReports(reports);
+  const guard = new MainGuard();
+  setMainGuard(guard);
+  // Pull requests are often merged after the work was closed.
+  const tidyTimer = setInterval(() => { void tidyAll(host, board).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); }, 30 * 60_000);
+  tidyTimer.unref();
   let lastReportRetry = 0;
   const retryReports = (force = false) => {
     if (!force && Date.now() - lastReportRetry < 5_000) return;
@@ -225,7 +235,10 @@ export default function contribute(server: PluginServerContext) {
     attach(context);
     return ensureBotHome(input);
   });
-  server.handle(systemPromptRpc, async (input, context) => systemPrompt(input, await library(), context.paseo, await host.values()));
+  server.handle(systemPromptRpc, async ({ continues, ...input }, context) => {
+    const handover = continues && input.local ? await readHandover(context.paseo, input.bot, continues, await host.bots(), await stewardships.list(), reports) : null;
+    return systemPrompt({ ...input, handover }, await library(), context.paseo, await host.values());
+  });
   server.handle(memoryListRpc, ({ botId }) => listMemory(botId));
   server.handle(memoryReadRpc, ({ botId, name }) => readMemory(botId, name));
   server.handle(memoryWriteRpc, async ({ botId, name, text, expectedRevision }) => {
@@ -424,11 +437,16 @@ export default function contribute(server: PluginServerContext) {
     host.attach(context.paseo);
     const subject = permissionSubject(request, agent.cwd);
     const chat = subject ? await host.chatOf(agent.id) : null;
-    if (subject && chat && (shouldAutoApproveMainChat(chat.labels, subject) || (await commands.approves(chat.botId, subject)))) {
+    const bot = chat ? await host.bot(chat.botId) : null;
+    const verdict = subject && chat && bot ? guard.decide(bot, { id: agent.id, provider: agent.provider, labels: chat.labels }, request, subject) : null;
+    if (verdict && verdict.type !== "ask") return verdict as unknown as void;
+    if (subject && chat && ((verdict === null && shouldAutoApproveMainChat(chat.labels, subject)) || (await commands.approves(chat.botId, subject)))) {
       // Upstream Paseo evaluates `agent.permission.before` synchronously before registering
       // pendingPermissions, so returning `{ type: "allow" }` approves cleanly without racing.
       return { type: "allow" } as unknown as void;
     }
+    const origin = subject && !chat ? workerOrigin(agent.metadata) : null;
+    if (subject && origin && (await host.bot(origin.botId)) && guard.approvesWorker(origin, agent.cwd, request, subject)) return { type: "allow" } as unknown as void;
     // Defer non-blocking observers so the daemon finishes adding the request to
     // pendingPermissions before stewards/watchdogs inspect it. Use the persistent
     // service client because hook-scoped `context.paseo` closes when the hook returns.
@@ -443,6 +461,7 @@ export default function contribute(server: PluginServerContext) {
     timer.unref?.();
   });
   server.addHook("agent.turn.after", async (event, context) => {
+    guard.turnEnded(event.agent.id);
     host.attach(context.paseo);
     await turnEnded(host, journal, scheduler, event).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn", error));
     const stats = await telemetry.onEnd(event, context.paseo).catch((error: unknown) => {
@@ -458,6 +477,8 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     clearInterval(stewardTimer);
+    clearInterval(tidyTimer);
+    setMainGuard(null);
     detachSteward();
     detachReports();
     detachModes();

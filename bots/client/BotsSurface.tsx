@@ -8,6 +8,8 @@ import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, BackHandler, type LayoutRectangle, Platform, Pressable, Text, View } from "react-native";
 import { randomSeed } from "../shared/avatar";
 import { DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type Library } from "../shared/bot";
+import { askingModeId, type ModelChoice } from "../shared/model-choice";
+import { coordinates } from "../shared/coordination";
 import { removeBot, saveTeam, tabOf, teamTabs } from "../shared/groups";
 import { displayTitle, MAIN_CHAT_LABEL, MAIN_CHAT_TITLE, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
 import { findMainChat, moveKey } from "../shared/sidebar";
@@ -702,6 +704,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         else setSelection(next);
       }}
       onResetMain={() => select({ botId: selectedBot.id, chatId: null, main: true })}
+      onSetDefaultModel={(choice) => patchBot(selectedBot.id, choice)}
       onOpenManaged={(session) => openManagedSession(selectedBot, session)}
       onFollowUpManaged={(session) => followUpManagedSession(selectedBot, session)}
       onOpenAgent={(() => {
@@ -932,6 +935,7 @@ interface SelectedChatProps {
   onBotMenu(anchor: LayoutRectangle | null): void;
   onTogglePanel(): void;
   onStarted(chatId: string): void;
+  onSetDefaultModel(choice: ModelChoice): void;
   onResetMain(): void;
   onOpenManaged?(session: ManagedSessionSummary): void;
   onFollowUpManaged?(session: ManagedSessionSummary): void;
@@ -940,7 +944,7 @@ interface SelectedChatProps {
   onOpenBotChat?(botId: string, chatId: string): void;
 }
 
-function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, onBack, onBotMenu, onTogglePanel, onStarted, onResetMain, onOpenManaged, onFollowUpManaged, onOpenAgent, onOpenChat, onOpenBotChat }: SelectedChatProps) {
+function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, onBack, onBotMenu, onTogglePanel, onStarted, onSetDefaultModel, onResetMain, onOpenManaged, onFollowUpManaged, onOpenAgent, onOpenChat, onOpenBotChat }: SelectedChatProps) {
   const host = useBotHost(bot.hostId, localHost);
   const botChats = useBotChats(host, bot.id);
   const managedSessions = useManagedSessions(host, bot.id);
@@ -961,24 +965,37 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       // The bot's folder holds its memory and skills even when it works elsewhere.
       const home = await ensureHome({ botId: bot.id });
       const placement = bot.cwd ? { path: bot.cwd, projectRoot: null } : { path: home.path, projectRoot: home.root };
-      const { systemPrompt } = await compose({ bot, local: host.isLocal, message: message.text });
+      const chatBot = message.choice ? { ...bot, ...message.choice } : { ...bot };
+      const main = selection.main || Boolean(message.continues);
+      if (main && host.isLocal && coordinates(bot)) {
+        // Asking mode, so edits reach the plugin, which answers in the person's place (server/main-guard.ts).
+        const { entries } = await host.api.providers.snapshot();
+        const asking = askingModeId(entries.find((entry) => entry.provider === chatBot.provider));
+        if (asking) chatBot.modeId = asking;
+      }
+      const { systemPrompt } = await compose({ bot: chatBot, local: host.isLocal, message: message.text, ...(message.continues ? { continues: message.continues } : {}) });
       // The plugin's tools and connected apps go through this host's relay, so only bots here get them.
       const agentId = newUuid();
       const plugin = host.isLocal ? await mountServers({ botId: bot.id, agentId }) : {};
       const id = await startBotChat(host.api, {
-        bot,
+        bot: chatBot,
         library,
         ...(host.isLocal ? { agentId } : {}),
         plugin,
         placement,
         prompt: message.text,
-        title: title ?? (selection.main ? MAIN_CHAT_TITLE : undefined),
-        labels: selection.main ? { [MAIN_CHAT_LABEL]: "true" } : undefined,
+        title: title ?? (main ? MAIN_CHAT_TITLE : undefined),
+        labels: main ? { [MAIN_CHAT_LABEL]: "true" } : undefined,
         systemPrompt,
         images: message.images,
         attachments: message.attachments,
         clientMessageId: message.messageId,
       });
+      if (message.continues) {
+        // Already running at this point, so a failure here must not send the message again.
+        await host.api.agents.ref(message.continues).archive().catch((error: unknown) => toast.error(`旧的主对话没能归档：${errorText(error)}`));
+        toast.show("主对话较长，已自动换新并接着聊；之前的内容在历史里", { variant: "info" });
+      }
       await queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", host.key, bot.id] });
       onStarted(id);
     } finally {
@@ -1037,6 +1054,7 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       chat={chat}
       chatId={effectiveChatId}
       isMain={selection.main}
+      onSetDefaultModel={onSetDefaultModel}
       onResetMain={selection.main || chat.agent?.labels?.[MAIN_CHAT_LABEL] === "true" ? () => void handleResetMain() : undefined}
       managedSessions={managedSessions.data ?? []}
       onOpenManaged={onOpenManaged}

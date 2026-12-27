@@ -329,7 +329,7 @@ export function BotHome({
         {configTab === "model" ? (
           <>
             <ModelSection {...panelProps} />
-            <CardNote colors={colors} text={`可选模型来自 ${host.label} 主机已启用的提供商；如需新增网关或开启其他提供商，请在 Paseo 左下角「设置 → ${host.label} → 提供商」中启用。`} />
+            <CardNote colors={colors} text="这里的设置用于以后新开的对话。已有对话要换模型，点聊天输入框左下角的模型名。" />
           </>
         ) : null}
         {configTab === "identity" ? (

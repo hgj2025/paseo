@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { describeWork, WorkStatusSchema, type WorkItem } from "../../shared/work";
+import { describeWork, isOpenWork, WorkStatusSchema, type WorkItem } from "../../shared/work";
+import { tidyWork } from "../tidy";
 import type { WorkBoard } from "../work-board";
 import { listWorkers } from "../workers";
 import { defineTool, type ToolCaller } from "./mcp";
@@ -38,7 +39,7 @@ export const planWorkTool = defineTool({
 
 export const updateWorkTool = defineTool({
   name: "update_work",
-  description: "Update a work item. done needs a note saying how it was verified; waiting_user needs a note with the question and your recommendation.",
+  description: "Update a work item. done needs a note saying how it was verified, and puts the item's sessions away; waiting_user needs a note with the question and your recommendation.",
   input: z.object({
     id: z.string().min(1).max(40),
     status: WorkStatusSchema.optional(),
@@ -48,8 +49,21 @@ export const updateWorkTool = defineTool({
     link: z.string().max(2_000).optional().describe("A pull request or other result to add."),
   }),
   available: local,
-  async run({ id, ...patch }, { bot }) {
-    return describeWork(await requireBoard().update(bot.id, id, patch));
+  async run({ id, ...patch }, { bot, host }) {
+    const board = requireBoard();
+    const item = await board.update(bot.id, id, patch);
+    if (!patch.status || isOpenWork(item) || !item.workers.length) return describeWork(item);
+    // The item is already closed, so a session that can't be put away is reported, not thrown.
+    const tidied = await tidyWork(host.requirePaseo(), bot, board).catch((error: unknown) => {
+      console.error("paseo-bots: couldn't put finished work away", error);
+      return null;
+    });
+    const lines = [
+      ...(tidied?.archived.length ? [`Archived sessions: ${tidied.archived.join(", ")}.`] : []),
+      ...(tidied?.removed.length ? [`Removed merged worktrees: ${tidied.removed.join(", ")}.`] : []),
+      ...(tidied?.kept.length ? [`Kept worktrees that aren't merged yet or have uncommitted files; they're checked again later: ${tidied.kept.join(", ")}.`] : []),
+    ];
+    return [describeWork(item), ...lines].join("\n");
   },
 });
 

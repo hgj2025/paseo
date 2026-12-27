@@ -99,6 +99,8 @@ export function RowContent({ row, context, compactBottom }: { row: StreamRow; co
       return <Notification colors={colors} level={row.level} message={row.message} />;
     case "compaction":
       return <CompactionMarker colors={colors} status={row.status} trigger={row.trigger} preTokens={row.preTokens} />;
+    case "model-switch":
+      return <Marker colors={colors} icon={<Icon name="ArrowLeftRight" size={12} color="#a1a1aa" />} label={`已切换到 ${[row.provider, row.model].filter(Boolean).join(" · ")}`} />;
     case "routine-run":
       return <RoutineRunCard colors={colors} card={row.card} onOpenChat={context.openChat} />;
     case "interaction":
@@ -457,17 +459,22 @@ function compactionLabel(status: "loading" | "completed", trigger?: "auto" | "ma
 }
 
 const CompactionMarker = memo(function CompactionMarker({ colors, status, trigger, preTokens }: { colors: Colors; status: "loading" | "completed"; trigger?: "auto" | "manual"; preTokens?: number }) {
+  return <Marker colors={colors} icon={status === "loading" ? <Spinner color="#a1a1aa" /> : <Icon name="Scissors" size={12} color="#a1a1aa" />} label={compactionLabel(status, trigger, preTokens)} />;
+});
+
+/** A line across the chat with what happened at that point. */
+function Marker({ colors, icon, label }: { colors: Colors; icon: ReactNode; label: string }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 12, paddingHorizontal: 16, gap: 8 }}>
       <View style={{ flex: 1, height: 1, backgroundColor: colors.border }} />
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        {status === "loading" ? <Spinner color="#a1a1aa" /> : <Icon name="Scissors" size={12} color="#a1a1aa" />}
-        <Text style={{ fontSize: METADATA_SIZE, color: colors.foregroundMuted }}>{compactionLabel(status, trigger, preTokens)}</Text>
+      <View style={{ flexShrink: 1, flexDirection: "row", alignItems: "center", gap: 8 }}>
+        {icon}
+        <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: METADATA_SIZE, color: colors.foregroundMuted }}>{label}</Text>
       </View>
       <View style={{ flex: 1, height: 1, backgroundColor: colors.border }} />
     </View>
   );
-});
+}
 
 // ---------------------------------------------------------------- turn footer
 

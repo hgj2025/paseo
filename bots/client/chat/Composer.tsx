@@ -1,3 +1,4 @@
+import { mainChatIsFull } from "../../shared/coordination";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PaseoAgent, PaseoAgentSendOptions } from "../paseo";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -6,6 +7,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } 
 import { ActivityIndicator, Platform, Pressable, Text, View, useWindowDimensions, type TextInput as NativeTextInput } from "react-native";
 import { newAttachmentId, normalizeMimeType, preflightFile, toWire, type ComposerAttachment } from "../../shared/attachments";
 import type { Bot } from "../../shared/bot";
+import type { ModelChoice } from "../../shared/model-choice";
 import { uploadRpc } from "../../shared/rpc";
 import { expandLearn, LEARN_COMMAND } from "../../shared/skills";
 import { AttachmentPill, PendingAttachmentPill } from "../AttachmentPill";
@@ -23,6 +25,7 @@ import { ContextMeter } from "./composer/ContextMeter";
 import { ModelPicker } from "./composer/ModelPicker";
 import { queueMessage, requeueFront, takeQueuedMessage, useDraftAttachmentPending, useDraftCreationPending, useDraftStore, useQueue, useQueuePaused } from "./composer/drafts";
 import { listenForDraftMutation, mutateDraft } from "./composer/draft-mutations";
+import { getModelChoice, settleModelChoice } from "./composer/model-choice";
 import { beginDraftAttachments, draftCreationGuard, isDraftAttachmentPending, isDraftCreationPending } from "./composer/draft-creation";
 import { setQueuePaused } from "./composer/queue-pause";
 import { useInputHeight } from "./composer/height";
@@ -65,17 +68,31 @@ const RED_600 = "#dc2626";
 const RED_500 = "#ef4444";
 const FAILED_TO_SEND = "发送失败";
 
+interface ProviderSwitch {
+  switchProvider(options: ModelChoice & Omit<PaseoAgentSendOptions, "activeTurnBehavior"> & { text: string; activeTurnBehavior?: "queue" }): Promise<{ deliveryStatus: "switched" | "queued" }>;
+}
+
+/** The plugin updates separately from the app: an older app's agent handle can't move a chat to another provider. */
+function providerSwitch(handle: object): ProviderSwitch {
+  if (!("switchProvider" in handle)) throw new Error("这个版本的 Paseo 不能在对话中更换提供商，请先更新 Paseo。");
+  return handle as ProviderSwitch;
+}
+
 interface ComposerProps {
   colors: Colors;
   bot: Bot;
   host: BotHost;
   agentId: string | null;
   running: boolean;
+  /** A main chat that a fresh one may take over from once it has grown too long. */
+  renewable?: boolean;
   layout: ChatPaneProps["layout"];
   keyboardOpen: boolean;
   /** The chat's live agent snapshot: pending permissions (stop), last usage (context meter), model. */
   agent?: PaseoAgent | null;
   onStart(message: OutgoingMessage): Promise<void>;
+  /** Saves a model as the bot's own, for the chats it starts from now on. */
+  onSetDefaultModel?(choice: ModelChoice): void;
 }
 
 /** One composer per chat, so each chat keeps its own draft, height and queue. */
@@ -93,7 +110,7 @@ const commandCache = new Map<string, Promise<{ commands: SlashCommand[]; error: 
 // send error above a surface1 card with a borderAccent frame, radius 16; attachment tray,
 // auto-growing input, then a toolbar with "添加附件" and the model control on the left
 // and the context meter and send/stop button on the right.
-function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpen, agent, onStart, draftKey }: ComposerProps & { draftKey: string }) {
+function ChatComposer({ colors, bot, host, agentId, running, renewable = false, layout, keyboardOpen, agent, onStart, onSetDefaultModel, draftKey }: ComposerProps & { draftKey: string }) {
   const toast = useToast();
   const menu = useMenu();
   const upload = useRpc(uploadRpc);
@@ -314,7 +331,30 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     const messageId = newMessageId();
     const wire = toWire(message.attachments);
     rememberSent(messageId, outgoing, message.attachments);
-    if (agentId && host.api) {
+    const choice = getModelChoice(draftKey);
+    // Commands such as /compact and /learn are about this chat, so they stay in it.
+    if (agentId && agent && renewable && !agent.archivedAt && queue.length === 0 && !typed.startsWith("/") && mainChatIsFull(agent)) {
+      // The fresh chat keeps the model this one was on.
+      const current: ModelChoice = { provider: agent.provider, model: agent.model ?? null, thinkingOptionId: agent.thinkingOptionId ?? null, modeId: agent.currentModeId ?? null };
+      await onStart({ text: outgoing, messageId, ...wire, choice: choice ?? current, continues: agentId });
+      if (choice) settleModelChoice(draftKey, choice);
+      return;
+    }
+    if (agentId && host.api && choice && choice.provider !== agent?.provider) {
+      const { deliveryStatus } = await providerSwitch(host.api.agents.ref(agentId)).switchProvider({
+        ...choice,
+        text: outgoing,
+        messageId,
+        // A switch can't cut into a running turn.
+        ...(running ? { activeTurnBehavior: "queue" as const } : {}),
+        ...(wire.images.length ? { images: wire.images } : {}),
+        ...(wire.attachments.length ? { attachments: wire.attachments } : {}),
+      });
+      // The new provider has its own commands.
+      commandCache.delete(agentId);
+      if (mounted.current) setCommandState(null);
+      if (deliveryStatus === "queued") toast.show("当前这轮结束后切换模型并发送这条消息", { variant: "info" });
+    } else if (agentId && host.api) {
       // `activeTurnBehavior` is forwarded to the daemon as-is (send_agent_message_request).
       const options = {
         messageId,
@@ -324,8 +364,9 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
       } as PaseoAgentSendOptions;
       await host.api.agents.ref(agentId).send(outgoing, options);
     } else {
-      await onStart({ text: outgoing, messageId, ...wire });
+      await onStart({ text: outgoing, messageId, ...wire, ...(choice ? { choice } : {}) });
     }
+    if (choice) settleModelChoice(draftKey, choice);
   };
 
   const errorMessage = (error: unknown) => (error instanceof Error && error.message ? error.message : FAILED_TO_SEND);
@@ -589,7 +630,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
             <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", marginHorizontal: -6 }}>
               <View style={{ minWidth: 0, flexShrink: 1, flexGrow: 1, flexDirection: "row", alignItems: "flex-end" }}>
                 <AttachButton colors={colors} anchorRef={attachRef} iconSize={buttonIconSize} disabled={!host.api || creationPending} onPress={() => void openAttachMenu()} />
-                {agentId && agent ? <ModelPicker colors={colors} host={host} agent={agent} compact={layout.compact} /> : null}
+                {!agentId || agent ? <ModelPicker colors={colors} host={host} bot={bot} agent={agentId ? (agent ?? null) : null} choiceKey={draftKey} compact={layout.compact} onSetDefault={onSetDefaultModel} /> : null}
               </View>
               <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
                 {agentId ? (

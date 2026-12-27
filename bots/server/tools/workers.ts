@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { z } from "zod";
 import { cleanSessionTitle } from "../../shared/workers";
 import { listWorkers, startWorker, workerSummary, type WorkerReports, type WorkerSummary } from "../workers";
@@ -99,7 +100,11 @@ export const messageWorkerTool = defineTool({
     const paseo = host.requirePaseo();
     const worker = await workerSummary(paseo, bot.id, worker_id);
     if (worker) {
-      if (worker.archived) throw new Error("That worker is archived. Start a new one.");
+      // Closing its work item archived it; it can go on while its folder is still there.
+      if (worker.archived) {
+        if (!existsSync(worker.cwd)) throw new Error("That worker's worktree is gone. Start a new one.");
+        await (paseo.agents.ref(worker_id) as unknown as { unarchive(): Promise<void> }).unarchive();
+      }
       // Sending to a busy session would steer or replace its turn; wait for its report instead.
       if (worker.status === "running" || worker.status === "initializing") throw new Error("That worker is still working. Its result will come to this chat; send the follow-up after that.");
       await paseo.agents.ref(worker_id).send(message);

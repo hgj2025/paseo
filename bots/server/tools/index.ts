@@ -1,5 +1,6 @@
 import { askBot, checkChat, listBots } from "./bots";
 import { searchChats } from "./chats";
+import { editHereTool } from "./edit";
 import type { BotTool } from "./mcp";
 import { cancelRoutineRun, listRoutines, proposeRoutine, runRoutine } from "./routines";
 import { getSetup, proposeChanges } from "./setup";
@@ -13,4 +14,4 @@ import { checkWorkerTool, listWorkersTool, messageWorkerTool, startWorkerTool } 
 import { listWorkTool, planWorkTool, updateWorkTool } from "./work";
 
 /** Every tool the "bots" MCP server offers, in the order agents see them. */
-export const BOT_TOOLS: readonly BotTool[] = [listBots, askBot, checkChat, searchChats, searchChannelMessagesTool, getSetup, proposeSkill, proposeRoutine, listRoutines, runRoutine, cancelRoutineRun, proposeChanges, showCard, sessionOverview, startWorkerTool, listWorkersTool, checkWorkerTool, messageWorkerTool, draftReplyTool, sessionStatsTool, listProjectsTool, continueSessionTool, planWorkTool, updateWorkTool, listWorkTool];
+export const BOT_TOOLS: readonly BotTool[] = [listBots, askBot, checkChat, searchChats, searchChannelMessagesTool, getSetup, proposeSkill, proposeRoutine, listRoutines, runRoutine, cancelRoutineRun, proposeChanges, showCard, sessionOverview, startWorkerTool, listWorkersTool, checkWorkerTool, messageWorkerTool, draftReplyTool, sessionStatsTool, listProjectsTool, continueSessionTool, planWorkTool, updateWorkTool, listWorkTool, editHereTool];

@@ -1,0 +1,192 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { readHandover } from "../server/handover";
+import { MainGuard } from "../server/main-guard";
+import { isMerged, tidyWork } from "../server/tidy";
+import { WorkBoard } from "../server/work-board";
+import { BOT_LABEL, promptSections } from "../shared/bot";
+import { MAIN_CHAT_LABEL } from "../shared/chat";
+import { handoverText, LOOKUPS_PER_TURN, MAIN_CHAT_MAX_TOKENS, mainChatIsFull, writtenPaths } from "../shared/coordination";
+import { askingModeId } from "../shared/model-choice";
+import { permissionSubject } from "../shared/rules";
+import { WORKER_LABEL, WORKER_METADATA } from "../shared/workers";
+import { makeBot } from "./helpers";
+
+// Not under the system temp folder: the guard leaves that one alone.
+let base: string;
+let repo: string;
+beforeAll(() => {
+  base = realpathSync(mkdtempSync(join(homedir(), ".paseo-bots-test-")));
+  repo = join(base, "repo");
+  mkdirSync(repo);
+  execFileSync("git", ["init", "-q", repo]);
+});
+afterAll(() => rmSync(base, { recursive: true, force: true }));
+
+const shell = (command: string) => ({ kind: "tool", name: "Bash", detail: { type: "shell", command } });
+const edit = (filePath: string) => ({ kind: "tool", name: "Edit", detail: { type: "edit", filePath } });
+
+function setup(patch: Parameters<typeof makeBot>[0] = {}, provider = "claude", main = true) {
+  const guard = new MainGuard({ data: () => join(base, "home/plugin-data/paseo-bots"), home: () => join(base, "me") });
+  const bot = makeBot({ cwd: repo, modeId: "auto", ...patch });
+  const labels: Record<string, string> = main ? { [MAIN_CHAT_LABEL]: "true" } : {};
+  const decide = (request: { kind: string; name: string; detail?: unknown }) => guard.decide(bot, { id: "chat", provider, labels }, request, permissionSubject(request, repo)!)?.type ?? null;
+  return { guard, decide };
+}
+
+describe("files a command writes", () => {
+  const paths = (command: string) => writtenPaths(command, "/p", "/me");
+  it("finds redirects, in-place edits, tee and patches", () => {
+    expect(paths("echo hi > a.txt")).toEqual(["/p/a.txt"]);
+    expect(paths("cd src && cat x >> 'b c.txt'")).toEqual(["/p/src/b c.txt"]);
+    expect(paths("cat > a.ts <<'EOF'\nif (a > b) {}\nEOF")).toEqual(["/p/a.ts"]);
+    expect(paths("sed -i '' 's/a/b/' ../q/f.ts")).toEqual(["/q/f.ts"]);
+    expect(paths("perl -pi -e 's/a/b/' f.ts")).toEqual(["/p/f.ts"]);
+    expect(paths("ls | tee ~/log.txt")).toEqual(["/me/log.txt"]);
+    expect(paths("git -C sub apply fix.diff")).toEqual(["/p/sub"]);
+  });
+  it("doesn't mistake reading for writing", () => {
+    for (const command of ["npm test 2>&1 | tail -5", "ls >/dev/null 2>/dev/null", "grep -rn '=> x' . | head", "echo \"a > b\"", "sed -n '1,20p' a.ts", "awk '$1 > 3' f", "git log --oneline", "grep -i foo a"]) expect(paths(command), command).toEqual([]);
+  });
+});
+
+describe("a project bot's main chat", () => {
+  it("is refused project edits however they're made, but keeps its memory and scratch files", () => {
+    const { decide } = setup();
+    expect(decide(edit(join(repo, "a.ts")))).toBe("deny");
+    expect(decide(edit("a.ts"))).toBe("deny");
+    expect(decide(shell("echo x > a.ts"))).toBe("deny");
+    expect(decide(edit(join(base, "home/plugin-data/paseo-bots/bot-1/MEMORY.md")))).toBe(null);
+    expect(decide(shell("npm test > /tmp/out.txt"))).toBe(null);
+  });
+  it("can edit after the person agreed, until the turn ends", () => {
+    const { guard, decide } = setup();
+    expect(decide({ kind: "tool", name: "mcp__bots__edit_here" })).toBe("ask");
+    guard.allowEdits("chat");
+    expect(decide(edit("a.ts"))).toBe(null);
+    guard.turnEnded("chat");
+    expect(decide(edit("a.ts"))).toBe("deny");
+  });
+  it("is told once per turn to hand long digging over, where the reason reaches the model", () => {
+    const { guard, decide } = setup();
+    const many = () => Array.from({ length: LOOKUPS_PER_TURN + 3 }, () => decide(shell("git log")));
+    expect(many().filter((entry) => entry === "deny")).toHaveLength(1);
+    guard.turnEnded("chat");
+    expect(many()[LOOKUPS_PER_TURN]).toBe("deny");
+    const other = setup({}, "antigravity");
+    expect(Array.from({ length: 30 }, () => other.decide(shell("git log")))).not.toContain("deny");
+  });
+  it("still runs freely when the bot is set to, except for project edits and edit_here", () => {
+    const { decide } = setup({ modeId: "full-access" }, "antigravity");
+    expect(decide(shell("git push origin main"))).toBe("allow");
+    expect(decide(edit("a.ts"))).toBe("deny");
+    expect(decide({ kind: "tool", name: "bots_edit_here" })).toBe("ask");
+  });
+  it("leaves other chats, bots without a project and folders without git alone", () => {
+    expect(setup({}, "claude", false).decide(edit("a.ts"))).toBe(null);
+    expect(setup({ cwd: null }).decide(edit("a.ts"))).toBe(null);
+    const plain = join(base, "plain");
+    mkdirSync(plain);
+    expect(setup({ cwd: plain }).decide(edit(join(plain, "a.md")))).toBe(null);
+  });
+  it("starts in the provider's asking mode", () => {
+    expect(askingModeId({ modes: [{ id: "plan" }, { id: "default" }, { id: "bypassPermissions", isUnattended: true }] })).toBe("default");
+    expect(askingModeId({ modes: [{ id: "full", isUnattended: true }] })).toBe(null);
+  });
+});
+
+describe("a worker's requests", () => {
+  const origin = { botId: "bot-1", chatId: "c", branch: "b", repo: "/repo" };
+  const may = (cwd: string, request: { kind: string; name: string; detail?: unknown }) => new MainGuard({ data: () => "/data", home: () => "/me" }).approvesWorker(origin, cwd, request, permissionSubject(request, cwd)!);
+  it("are answered for the person when they can be taken back and stay in its worktree", () => {
+    for (const request of [edit("/wt/a.ts"), edit("a.ts"), shell("git add . && git commit -m x"), shell("npm test > out.txt"), shell("git push origin topic")]) expect(may("/wt", request), JSON.stringify(request)).toBe(true);
+    for (const request of [edit("/repo/a.ts"), edit("/wt/../repo/a.ts"), { kind: "tool", name: "Edit" }, shell("echo x > /repo/a.ts"), shell("git push --force origin topic"), shell("git push origin main"), shell("gh pr merge 3")]) expect(may("/wt", request), JSON.stringify(request)).toBe(false);
+  });
+  it("in the project's own folder never cover a change to it", () => {
+    expect(may("/repo", shell("npm test"))).toBe(true);
+    expect(may("/repo", edit("/repo/a.ts"))).toBe(false);
+    expect(may("/repo", shell("sed -i '' s/a/b/ a.ts"))).toBe(false);
+  });
+});
+
+describe("a main chat that grew too long", () => {
+  it("is replaced only when idle and over the limit", () => {
+    const at = (contextWindowUsedTokens: number, status = "idle", pendingPermissions: unknown[] = []) => mainChatIsFull({ status, pendingPermissions, lastUsage: { contextWindowUsedTokens } });
+    expect(at(MAIN_CHAT_MAX_TOKENS - 1)).toBe(false);
+    expect(at(MAIN_CHAT_MAX_TOKENS)).toBe(true);
+    expect(at(MAIN_CHAT_MAX_TOKENS, "running")).toBe(false);
+    expect(at(MAIN_CHAT_MAX_TOKENS, "idle", [{}])).toBe(false);
+    expect(mainChatIsFull(null)).toBe(false);
+  });
+  it("hands over the end of the conversation and the open sessions, in bounded size", () => {
+    const items = Array.from({ length: 40 }, (_, i) => ({ type: i % 2 ? "assistant_message" : "user_message", text: `m${i} ${"x".repeat(5_000)} end${i}` }));
+    const text = handoverText({ chatId: "old", items: [...items, { type: "tool_call", text: "secret output" }], sessions: ["- Fix login | running | id w1"] })!;
+    expect(text).toContain("end39");
+    expect(text).toContain("Fix login");
+    expect(text).not.toContain("m0 ");
+    expect(text).not.toContain("secret output");
+    expect(text.length).toBeLessThan(18_000);
+    expect(handoverText({ chatId: "old", items: [], sessions: [] })).toBe(null);
+  });
+  it("reads only the bot's own main chat, and reaches the next chat's prompt", async () => {
+    const paseo = (botId: string) => ({
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: () => ({
+          refresh: async () => ({ agent: { id: "old", labels: { [BOT_LABEL]: botId, [MAIN_CHAT_LABEL]: "true" } } }),
+          timeline: { refetch: async () => ({ entries: [{ item: { type: "user_message", text: "先别合并" } }] }) },
+        }),
+      },
+    }) as never;
+    const reports = { listWatches: async () => [] } as never;
+    const bot = makeBot();
+    await expect(readHandover(paseo("someone-else"), bot, "old", [bot], [], reports)).rejects.toThrow("main chat");
+    const handover = await readHandover(paseo(bot.id), bot, "old", [bot], [], reports);
+    const sections = promptSections(bot, { memory: "", memoryPath: null, recentWork: [], playbooks: [], skills: [], paseoTools: false, botTools: true, apps: [], handover });
+    expect(sections.find((section) => section.title === "Previous chat")?.text).toContain("先别合并");
+  });
+});
+
+describe("finished work", () => {
+  it("counts a squash merge as merged and an open branch as not", async () => {
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "pipe" });
+    const origin = join(base, "origin.git");
+    const work = join(base, "work");
+    execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+    execFileSync("git", ["clone", "-q", origin, work], { stdio: "pipe" });
+    git(work, "checkout", "-q", "-b", "main");
+    writeFileSync(join(work, "a"), "1");
+    git(work, "add", "."); git(work, "commit", "-qm", "one"); git(work, "push", "-q", "origin", "main");
+    git(work, "checkout", "-q", "-b", "topic");
+    writeFileSync(join(work, "a"), "2");
+    git(work, "commit", "-qam", "two");
+    expect(await isMerged(work, "main")).toBe(false);
+    git(work, "checkout", "-q", "main");
+    git(work, "merge", "-q", "--squash", "topic"); git(work, "commit", "-qm", "squashed"); git(work, "push", "-q", "origin", "main");
+    git(work, "checkout", "-q", "topic");
+    expect(await isMerged(work, "main")).toBe(true);
+    expect(await isMerged(work, "missing")).toBe(false);
+  });
+
+  it("archives closed sessions, removes only merged worktrees, and leaves busy or shared ones", async () => {
+    const board = new WorkBoard(() => join(base, "board"));
+    const bot = makeBot({ cwd: repo });
+    const agent = (id: string, patch = {}) => ({ id, title: id, status: "idle", cwd: `/wt/${id}`, workspaceId: `wks-${id}`, labels: { [WORKER_LABEL]: bot.id }, metadata: { [WORKER_METADATA]: { botId: bot.id, chatId: "c", branch: `b-${id}`, repo } }, ...patch });
+    const agents: Record<string, ReturnType<typeof agent>> = { merged: agent("merged"), open: agent("open"), busy: agent("busy", { status: "running" }), shared: agent("shared"), dirty: agent("dirty"), alien: agent("alien", { labels: {} }), look: agent("look", { cwd: repo }) };
+    const [done, live] = await board.add(bot.id, [{ title: "done" }, { title: "live" }]);
+    for (const id of Object.keys(agents)) await board.assign(bot.id, id, { workId: done!.id });
+    await board.assign(bot.id, "shared", { workId: live!.id });
+    await board.update(bot.id, done!.id, { status: "done", note: "checked" });
+    const removeWorkspace = vi.fn(async (id: string) => ({ archivedAt: id === "wks-dirty" ? null : "now" }));
+    const paseo = {
+      agents: { ref: (id: string) => ({ refresh: async () => ({ agent: agents[id] }), archive: async () => {} }) },
+      workspaces: { list: async () => ({ entries: Object.keys(agents).map((id) => ({ id: `wks-${id}` })) }), ref: (id: string) => ({ archive: () => removeWorkspace(id) }) },
+    } as never;
+    const result = await tidyWork(paseo, bot, board, async (cwd) => cwd !== "/wt/open");
+    expect(result).toEqual({ archived: ["merged", "open", "dirty", "look"], removed: ["b-merged"], kept: ["b-open", "b-dirty"] });
+    expect(removeWorkspace.mock.calls.map(([id]) => id)).toEqual(["wks-merged", "wks-dirty"]);
+  });
+});

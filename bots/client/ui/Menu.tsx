@@ -30,6 +30,7 @@ export type MenuEntry =
       /** Label while `onSelect` is running, e.g. "Archiving...". Keeps the menu open until it finishes. */
       pendingLabel?: string;
     }
+  | { kind: "heading"; label: string }
   | { kind: "separator" };
 
 export interface MenuSpec {
@@ -189,6 +190,10 @@ function Entries({ colors, entries, compact, onClose }: { colors: Colors; entrie
       {entries.map((entry, index) =>
         entry.kind === "separator" ? (
           <View key={`sep-${index}`} style={{ height: 1, marginVertical: 4, backgroundColor: tokens.borderAccent }} />
+        ) : entry.kind === "heading" ? (
+          <Text key={`heading-${index}`} accessibilityRole="header" numberOfLines={1} style={{ paddingHorizontal: 12, paddingTop: 6, paddingBottom: 4, fontSize: ui(12), color: colors.foregroundMuted }}>
+            {entry.label}
+          </Text>
         ) : (
           <MenuRow key={`${entry.label}-${index}`} colors={colors} entry={entry} compact={compact} onClose={onClose} />
         ),
@@ -197,7 +202,7 @@ function Entries({ colors, entries, compact, onClose }: { colors: Colors; entrie
   );
 }
 
-function MenuRow({ colors, entry, compact, onClose }: { colors: Colors; entry: Exclude<MenuEntry, { kind: "separator" }>; compact: boolean; onClose(): void }) {
+function MenuRow({ colors, entry, compact, onClose }: { colors: Colors; entry: Exclude<MenuEntry, { kind: "separator" | "heading" }>; compact: boolean; onClose(): void }) {
   const { hovered, hoverProps } = useHover();
   const [pending, setPending] = useState(false);
   const tint = entry.destructive ? colors.statusDanger : colors.foreground;

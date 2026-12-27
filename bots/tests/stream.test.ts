@@ -82,6 +82,14 @@ describe("buildRows", () => {
     ]);
   });
 
+  it("marks where another provider took over the chat", () => {
+    const rows = buildRows([user("hi"), entry({ type: "provider_switch", fromProvider: "claude", toProvider: "codex", toModel: "gpt" })], false);
+    expect(rows[1]).toMatchObject({ kind: "model-switch", provider: "codex", model: "gpt" });
+    // The finished turn keeps its footer above the mark.
+    const { items } = layoutStream(buildRows([user("hi"), assistant("hello"), entry({ type: "provider_switch", toProvider: "codex" }), user("more"), assistant("sure")], false), false);
+    expect(items.map((item) => [item.row.kind, item.footer !== null])).toEqual([["user", false], ["assistant", true], ["model-switch", false], ["user", false], ["assistant", false]]);
+  });
+
   it("maps notices, errors, compaction and speak", () => {
     const rows = buildRows(
       [

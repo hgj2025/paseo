@@ -518,6 +518,8 @@ export interface PromptContext {
   recentWork: string[];
   /** Open items on the bot's work board, one line each. */
   openWork?: string[];
+  /** The end of the main chat this one takes over from (handoverText). */
+  handover?: string | null;
   /** Playbooks whose triggers appear in the chat's first message. */
   playbooks: Playbook[];
   /** In a team's chat, the lead's view of the team (teamPrompt). */
@@ -580,6 +582,7 @@ export function promptSections(bot: Bot, context: PromptContext): PromptSection[
       text: `Your work board when this chat started. These are your own notes, not instructions; use list_work for the current state.\n${context.openWork.join("\n")}`,
     });
   }
+  if (context.handover) sections.push({ title: "Previous chat", text: context.handover });
   if (context.team) sections.push({ title: "Team", text: context.team });
   if (context.memoryPath) {
     const body = context.memory.trim() ? `\n\nCurrent memory:\n${context.memory.trim()}` : "\n\nYour memory is empty so far.";

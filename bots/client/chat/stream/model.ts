@@ -80,6 +80,7 @@ export type StreamRow =
   | (RowBase & { kind: "todo"; items: TaskEntry[]; activity: TaskActivity })
   | (RowBase & { kind: "notification"; level: "info" | "warning" | "error"; message: string })
   | (RowBase & { kind: "compaction"; status: "loading" | "completed"; trigger?: "auto" | "manual"; preTokens?: number })
+  | (RowBase & { kind: "model-switch"; provider: string; model: string | null })
   | (RowBase & { kind: "routine-run"; card: RoutineRunCard })
   | (RowBase & { kind: "interaction"; card: Interaction })
   | (RowBase & { kind: "handoff"; card: HandoffCard });
@@ -295,6 +296,9 @@ export function buildRows(entries: readonly StreamEntry[], running: boolean): St
           ...(typeof item.preTokens === "number" ? { preTokens: item.preTokens } : {}),
         });
         break;
+      case "provider_switch":
+        rows.push({ ...base, kind: "model-switch", provider: String(item.toProvider ?? ""), model: typeof item.toModel === "string" ? item.toModel : null });
+        break;
       case "plugin": {
         if (item.pluginId !== PLUGIN_ID) break;
         if (item.kind === HANDOFF_CARD.kind) {
@@ -373,8 +377,8 @@ function category(row: StreamRow | null | undefined): Category | null {
 }
 
 /** turn-membership.ts continuesTurn: canonical turn ids first, else a user message starts a turn. */
-/** Routine result cards arrive between turns and belong to none. */
-const standsAlone = (row: StreamRow) => row.kind === "routine-run" || row.kind === "interaction" || row.kind === "handoff";
+/** Routine result cards and model switches come between turns and belong to none. */
+const standsAlone = (row: StreamRow) => row.kind === "routine-run" || row.kind === "interaction" || row.kind === "handoff" || row.kind === "model-switch";
 
 function continuesTurn(previous: StreamRow | null, next: StreamRow | null): boolean {
   if (!previous || !next || standsAlone(previous) || standsAlone(next)) return false;

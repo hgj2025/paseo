@@ -4,7 +4,7 @@
 
 export const TOOLS_MCP_NAME = "bots";
 
-const BOT_TOOL_NAMES = ["list_bots", "ask_bot", "check_chat", "search_chats", "search_channel_messages", "get_setup", "propose_skill", "propose_routine", "propose_changes", "connect_app", "show_card", "list_routines", "run_routine", "cancel_routine_run", "session_overview", "start_worker", "list_workers", "check_worker", "message_worker", "draft_reply", "session_stats", "list_projects", "continue_session", "plan_work", "update_work", "list_work"] as const;
+const BOT_TOOL_NAMES = ["list_bots", "ask_bot", "check_chat", "search_chats", "search_channel_messages", "get_setup", "propose_skill", "propose_routine", "propose_changes", "connect_app", "show_card", "list_routines", "run_routine", "cancel_routine_run", "session_overview", "start_worker", "list_workers", "check_worker", "message_worker", "draft_reply", "session_stats", "list_projects", "continue_session", "plan_work", "update_work", "list_work", "edit_here"] as const;
 export type BotToolName = (typeof BOT_TOOL_NAMES)[number];
 
 /**

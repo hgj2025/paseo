@@ -7,6 +7,8 @@ import { z } from "zod";
 import { redactSecrets } from "../shared/activity";
 import { BOT_LABEL, resolveBotRepo, type Bot } from "../shared/bot";
 import { MAIN_CHAT_LABEL, resolveDefaultModel } from "../shared/chat";
+import { runsFreely } from "../shared/coordination";
+import { askingModeId } from "../shared/model-choice";
 import { ASKED_BY_LABEL } from "../shared/handoff";
 import type { ManagedSessionSummary } from "../shared/rpc";
 import type { Stewardship } from "../shared/stewardship";
@@ -56,13 +58,28 @@ export interface StartedWorker {
  * A worker works under its bot's own settings: the approval level and effort
  * the user picked for the bot. They only mean something to that provider.
  */
-function workerConfig(bot: Bot, provider: string, model: string) {
+async function workerConfig(paseo: PaseoApi, bot: Bot, provider: string, model: string) {
   const same = provider === bot.provider;
+  const modeId = await workerMode(paseo, bot, provider);
   return {
     provider: `${provider}/${model}`,
-    ...(same && bot.modeId ? { modeId: bot.modeId } : {}),
+    ...(modeId ? { modeId } : {}),
     ...(same && bot.thinkingOptionId ? { thinkingOptionId: bot.thinkingOptionId } : {}),
   };
+}
+
+/**
+ * Workers of a bot that doesn't run freely start in the provider's asking mode,
+ * and the plugin answers for the person what's safe in their own worktree
+ * (server/main-guard.ts). Modes in between depend on the provider: Claude's
+ * "auto" refuses every command behind a gateway without its safety check, and
+ * some providers' default asks nothing at all.
+ */
+async function workerMode(paseo: PaseoApi, bot: Bot, provider: string): Promise<string | null> {
+  const own = provider === bot.provider ? bot.modeId : null;
+  if (runsFreely(own)) return own;
+  const snapshot = await paseo.providers.snapshot().catch(() => null);
+  return askingModeId(snapshot?.entries.find((entry) => entry.provider === provider)) ?? own;
 }
 
 /** The repository's top folder, or an error the bot can relay. */
@@ -107,7 +124,7 @@ export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, inp
   const origin: WorkerOrigin = { botId: bot.id, chatId, branch, repo };
   const agent = await workspace.agents.create({
     idempotencyKey,
-    config: workerConfig(bot, provider, model),
+    config: await workerConfig(paseo, bot, provider, model),
     labels: { [WORKER_LABEL]: bot.id },
     metadata: { [WORKER_METADATA]: origin },
     prompt: workerPrompt({ botName: bot.name, task, repo, branch, base, verifyCommand: resolved.repo?.verifyCommand }),
@@ -128,7 +145,7 @@ async function startInPlace(paseo: PaseoApi, bot: Bot, chatId: string, input: St
   const origin: WorkerOrigin = { botId: bot.id, chatId, branch: "（原目录）", repo: input.repo };
   const agent = await workspace.agents.create({
     idempotencyKey,
-    config: workerConfig(bot, provider, model),
+    config: await workerConfig(paseo, bot, provider, model),
     labels: { [WORKER_LABEL]: bot.id },
     metadata: { [WORKER_METADATA]: origin },
     prompt: inPlacePrompt({ botName: bot.name, task: input.task, repo: input.repo }),

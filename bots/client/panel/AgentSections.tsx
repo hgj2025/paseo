@@ -8,6 +8,8 @@ import { TOOLS_MCP_NAME } from "../../shared/bot-tools";
 import { commandListRpc, commandRemoveRpc } from "../../shared/rpc";
 import { useAgentProfiles, useBotHost, useHostWorkspaces, usePaseoTools, useProviders } from "../data";
 import { errorText } from "../native";
+import { modeForProvider } from "../../shared/model-choice";
+import { openProviderSettings } from "../provider-settings";
 import type { PanelProps } from "./BotPanel";
 import { AdvancedToggle, CardNote, DrillRow, InputField, SectionMeta, StatusBadge, TextAreaField } from "./controls";
 import { AppsPicker } from "./AppsPicker";
@@ -171,6 +173,7 @@ function PaseoToolsSection({ colors, bot, localHost }: Pick<PanelProps, "colors"
 // ---------------------------------------------------------------- model
 
 export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
+  const toast = useToast();
   const host = useBotHost(bot.hostId, localHost);
   const hosts = useHosts();
   const providers = useProviders(host);
@@ -180,16 +183,16 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
   const model = models.find((entry) => entry.id === bot.model);
   const thinking = model?.thinkingOptions ?? models.find((entry) => entry.isDefault)?.thinkingOptions ?? [];
   const profile = (profiles.data ?? []).find((entry) => entry.provider === bot.provider && (entry.model ?? null) === bot.model);
-  const providerPlaceholder = providers.isLoading ? "Loading..." : "Choose a provider";
+  const providerPlaceholder = providers.isLoading ? "加载中…" : "选择提供商";
 
   return (
     <>
-      <SettingsSection title="Where it runs" info="The Paseo host the bot's chats start on, and an agent profile that fills in the settings below.">
+      <SettingsSection title="在哪里运行" info="对话在哪台 Paseo 主机上启动，以及用来填好下面各项的智能体配置。">
         <SettingsCard>
           <SettingsSelect
-            label="Host"
-            hint={host.isLocal ? "This host" : undefined}
-            error={host.online ? null : `${host.label} is offline, so its providers can't be listed`}
+            label="主机"
+            hint={host.isLocal ? "本机" : undefined}
+            error={host.online ? null : `${host.label} 不在线，列不出它的提供商`}
             value={bot.hostId ?? ""}
             options={[
               { label: localHost.label, value: "" },
@@ -201,8 +204,8 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
           />
           {(profiles.data ?? []).length > 0 ? (
             <SettingsSelect
-              label="Agent profile"
-              hint="Fills in provider, model, mode and thinking"
+              label="智能体配置"
+              hint="一次填好提供商、模型、权限模式和思考强度"
               value={profile?.id ?? CUSTOM}
               options={profiles.data!.map((entry) => ({ label: entry.name, value: entry.id }))}
               onValueChange={(id) => {
@@ -214,33 +217,34 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Agent" info="The provider and model each new chat and routine run starts with.">
+      <SettingsSection title="默认模型" info="新对话和自动任务启动时用的提供商和模型。">
         <SettingsCard>
           <SettingsSelect
-            label="Provider"
+            label="提供商"
             value={bot.provider || providerPlaceholder}
             disabled={providers.isLoading}
             options={(providers.data ?? []).map((entry) => ({ label: (entry.label ?? entry.provider) + (entry.status === "ready" ? "" : ` (${entry.status})`), value: entry.provider }))}
             onValueChange={(value) => {
               const entry = providers.data?.find((candidate) => candidate.provider === value);
-              onPatch({ provider: value, model: null, modeId: entry?.defaultModeId ?? null, thinkingOptionId: null });
+              onPatch({ provider: value, model: null, modeId: modeForProvider(bot.modeId, provider, entry), thinkingOptionId: null });
             }}
           />
           <SettingsSelect
-            label="Model"
-            value={provider ? (bot.model ?? "") : "Choose a provider first"}
+            label="模型"
+            value={provider ? (bot.model ?? "") : "先选提供商"}
             disabled={!provider}
-            options={provider ? [{ label: "Default", value: "" }, ...models.map((entry) => ({ label: entry.label, value: entry.id }))] : []}
+            options={provider ? [{ label: "默认", value: "" }, ...models.map((entry) => ({ label: entry.label, value: entry.id }))] : []}
             onValueChange={(value) => onPatch({ model: value || null, thinkingOptionId: null })}
           />
           {thinking.length > 0 ? (
             <SettingsSelect
-              label="Thinking"
+              label="思考强度"
               value={bot.thinkingOptionId ?? ""}
-              options={[{ label: "Default", value: "" }, ...thinking.map((option) => ({ label: option.label, value: option.id }))]}
+              options={[{ label: "默认", value: "" }, ...thinking.map((option) => ({ label: option.label, value: option.id }))]}
               onValueChange={(value) => onPatch({ thinkingOptionId: value || null })}
             />
           ) : null}
+          <SettingsAction label="模型提供商" hint={`添加、登录或启用 ${host.label} 上的提供商`} actionLabel="管理" onPress={() => void openProviderSettings(host.label, toast)} />
         </SettingsCard>
       </SettingsSection>
     </>

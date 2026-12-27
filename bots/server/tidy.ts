@@ -1,0 +1,77 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import type { Bot } from "../shared/bot";
+import { isOpenWork } from "../shared/work";
+import { WORKER_LABEL, workerOrigin } from "../shared/workers";
+import type { BotsHost } from "./host";
+import type { PaseoApi } from "./paseo";
+import type { WorkBoard } from "./work-board";
+
+// Puts finished work away: the sessions of closed work items are archived, and
+// a worktree is removed once its changes are in the base branch. Anything that
+// could lose work is left alone and looked at again later.
+
+const run = promisify(execFile);
+const LOOK_BACK_MS = 30 * 86_400_000;
+const git = async (cwd: string, args: string[]) => (await run("git", ["-C", cwd, ...args], { timeout: 60_000 })).stdout.trim();
+
+/** Whether merging `cwd`'s commits into the base would change nothing, which also covers squash merges. */
+export async function isMerged(cwd: string, base?: string): Promise<boolean> {
+  try {
+    await git(cwd, ["fetch", "--quiet", "origin"]).catch(() => "");
+    const branch = base ?? (await git(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])).replace(/^origin\//, "");
+    const target = `refs/remotes/origin/${branch.replace(/^origin\//, "")}`;
+    const [merged, current] = await Promise.all([git(cwd, ["merge-tree", "--write-tree", target, "HEAD"]), git(cwd, ["rev-parse", `${target}^{tree}`])]);
+    return merged === current;
+  } catch {
+    // A conflict, no remote, or an old git: not known to be merged.
+    return false;
+  }
+}
+
+export interface Tidied { archived: string[]; removed: string[]; kept: string[] }
+
+interface WorkspaceArchive { archive(): Promise<{ archivedAt: string | null }> }
+
+export async function tidyWork(paseo: PaseoApi, bot: Bot, board: WorkBoard, merged: typeof isMerged = isMerged): Promise<Tidied> {
+  const result: Tidied = { archived: [], removed: [], kept: [] };
+  const items = await board.list(bot.id, true);
+  const busy = new Set(items.filter(isOpenWork).flatMap((item) => item.workers));
+  const since = Date.now() - LOOK_BACK_MS;
+  const closed = items.filter((item) => !isOpenWork(item) && Date.parse(item.updatedAt) >= since).flatMap((item) => item.workers);
+  for (const id of new Set(closed)) {
+    if (busy.has(id)) continue;
+    const agent = (await paseo.agents.ref(id).refresh().catch(() => null))?.agent;
+    if (!agent || agent.labels?.[WORKER_LABEL] !== bot.id) continue;
+    if (agent.status === "running" || agent.status === "initializing" || agent.pendingPermissions?.length) continue;
+    const title = agent.title?.trim() || id;
+    if (!agent.archivedAt) {
+      await paseo.agents.ref(id).archive();
+      result.archived.push(title);
+    }
+    const origin = workerOrigin(agent.metadata);
+    // A worker in the project's own folder has no worktree to remove.
+    if (!origin || !agent.workspaceId || agent.cwd === origin.repo) continue;
+    const workspaces = await paseo.workspaces.list({ filter: { includeBackground: true } }).catch(() => null);
+    if (!workspaces?.entries.some((workspace) => workspace.id === agent.workspaceId)) continue;
+    const base = bot.repos.find((repo) => repo.path.trim() === origin.repo)?.baseBranch?.trim() || undefined;
+    // Not forced: Paseo refuses when files aren't committed.
+    const gone = (await merged(agent.cwd, base)) && (await (paseo.workspaces.ref(agent.workspaceId) as unknown as WorkspaceArchive).archive().catch(() => null))?.archivedAt;
+    (gone ? result.removed : result.kept).push(origin.branch);
+  }
+  return result;
+}
+
+/** Worktrees whose pull request was merged after the work was closed. */
+export async function tidyAll(host: BotsHost, board: WorkBoard): Promise<void> {
+  const paseo = host.paseo;
+  if (!paseo) return;
+  for (const bot of await host.bots()) {
+    if (bot.hostId || bot.archived) continue;
+    const { archived, removed } = await tidyWork(paseo, bot, board).catch((error: unknown) => {
+      console.error("paseo-bots: couldn't put finished work away", error);
+      return { archived: [], removed: [] };
+    });
+    if (archived.length || removed.length) console.log(`paseo-bots: put away ${archived.length} finished session(s) and ${removed.length} merged worktree(s) of ${bot.name}`);
+  }
+}

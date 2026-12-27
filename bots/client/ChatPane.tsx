@@ -4,8 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View, type LayoutRectangle } from "react-native";
 import type { toWire } from "../shared/attachments";
 import type { Bot } from "../shared/bot";
+import { coordinates } from "../shared/coordination";
 import { displayTitle, MAIN_CHAT_LABEL, MAIN_CHAT_TITLE } from "../shared/chat";
 import { quoteMessage, type MessageBookmark } from "../shared/bookmarks";
+import type { ModelChoice } from "../shared/model-choice";
 import type { ManagedSessionSummary } from "../shared/rpc";
 import { relativeTime } from "../shared/sidebar";
 import { Avatar } from "./Avatar";
@@ -43,6 +45,8 @@ export interface ChatPaneProps {
   onTogglePanel(): void;
   /** Creates the chat with its first message. */
   onStart(message: OutgoingMessage): Promise<void>;
+  /** Saves a model picked in the chat as the bot's own. */
+  onSetDefaultModel?(choice: ModelChoice): void;
   /** Shows another chat of this bot (a routine run's own chat). */
   onOpenChat(chatId: string): void;
   onOpenBotChat?(botId: string, chatId: string): void;
@@ -62,14 +66,20 @@ export interface OutgoingMessage {
   messageId: string;
   images: { data: string; mimeType: string }[];
   attachments: ReturnType<typeof toWire>["attachments"];
+  /** The model picked for this new chat, when it isn't the bot's own. */
+  choice?: ModelChoice;
+  /** The main chat this message was written in, when a fresh one takes over from it. */
+  continues?: string;
 }
 
-export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, hostHeader = false, isMain = false, onResetMain, managedSessions = [], onOpenManaged, onFollowUpManaged, onOpenAgent, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenBotChat }: ChatPaneProps) {
+export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, hostHeader = false, isMain = false, onResetMain, managedSessions = [], onOpenManaged, onFollowUpManaged, onOpenAgent, onBack, onBotMenu, onTogglePanel, onStart, onSetDefaultModel, onOpenChat, onOpenBotChat }: ChatPaneProps) {
   const running = chat.agent?.status === "running" || chat.agent?.status === "initializing";
   const empty = chat.entries.length === 0 && !chat.loading && !chat.error && (chat.agent?.pendingPermissions.length ?? 0) === 0;
   const mainMode = isMain || chat.agent?.labels?.[MAIN_CHAT_LABEL] === "true";
   const title = mainMode ? MAIN_CHAT_TITLE : chatId ? displayTitle(chat.agent?.title) : "新对话";
   const canFind = chatId !== null && !empty;
+  // Another bot answers the exact chat that asked it, so that chat has to stay until the answer is in.
+  const renewable = mainMode && host.isLocal && coordinates(bot) && !managedSessions.some((session) => session.kind === "bot_chat" && (session.status === "running" || session.status === "initializing"));
   const toast = useToast();
   const saved = useMessageBookmarks(bot.id, host.key, chatId);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
@@ -108,16 +118,6 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         onResetMain={mainMode && chatId !== null && onResetMain ? onResetMain : undefined}
         onBookmarks={() => setBookmarksOpen(true)}
       />
-      {mainMode && onResetMain && chat.agent && bot.provider && chat.agent.provider !== bot.provider ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: colors.surface1 }}>
-          <Text style={{ flex: 1, fontSize: ui(12), color: colors.foregroundMuted }}>
-            {`这个主对话仍在用 ${chat.agent.provider}，配置已改为 ${bot.provider}。新开主对话后生效，工作看板和记忆会保留。`}
-          </Text>
-          <Pressable accessibilityRole="button" onPress={onResetMain} style={({ pressed }) => ({ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface0 })}>
-            <Text style={{ fontSize: ui(12), color: colors.foreground }}>新开主对话</Text>
-          </Pressable>
-        </View>
-      ) : null}
       {mainMode && managedSessions.length > 0 ? (
         <ManagedSessionsStrip
           colors={colors}
@@ -146,7 +146,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
           revealBookmark={revealBookmark} onRevealComplete={() => setRevealBookmark(null)}
           {...(host.isLocal ? { botId: bot.id } : {})} />
       )}
-      <Composer colors={colors} bot={bot} host={host} agentId={chatId} agent={chat.agent} running={running} layout={layout} keyboardOpen={keyboardOpen} onStart={onStart} />
+      <Composer colors={colors} bot={bot} host={host} agentId={chatId} agent={chat.agent} running={running} renewable={renewable} layout={layout} keyboardOpen={keyboardOpen} onStart={onStart} onSetDefaultModel={onSetDefaultModel} />
       {bookmarksOpen ? <BookmarksSheet colors={colors} botName={bot.name} bookmarks={saved.bookmarks} onOpen={openBookmark} onRemove={(bookmark) => void saved.change(bookmark, false)} onClose={() => setBookmarksOpen(false)} /> : null}
     </View>
   );

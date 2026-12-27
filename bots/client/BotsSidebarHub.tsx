@@ -1,5 +1,6 @@
 import { useHosts, usePaseo, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
+import { openProviderSettings } from "./provider-settings";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View, type LayoutRectangle, type PressableStateCallbackType } from "react-native";
@@ -285,6 +286,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
         { label: "自动任务", icon: "Clock", onSelect: () => { openScreen({ screenId: "bot-routines" }); dismiss(); } },
         { label: "团队图", icon: "Network", onSelect: () => { openScreen(teamMapScreen()); dismiss(); } },
         { label: "技能与工具", icon: "Blocks", onSelect: () => { openScreen(libraryScreen(null)); dismiss(); } },
+        { label: "模型提供商", icon: "Boxes", onSelect: () => { void openProviderSettings(hostTitle || "当前主机", toast); dismiss(); } },
       ],
     }));
 
