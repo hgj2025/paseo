@@ -127,6 +127,7 @@
     "release:push": "node scripts/push-current-release-tag.mjs",
     "release:ship": "npm run release:push",
     "release:ship:beta": "npm run release:push",
+    "fleet": "node scripts/fleet/release.mjs",
     "release:reconcile": "node scripts/reconcile-release.mjs",
     "gpui:install": "node scripts/gpui.mjs install",
     "gpui:bundle": "node scripts/gpui.mjs bundle",
