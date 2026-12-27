@@ -111,6 +111,8 @@ export function RowContent({ row, context, compactBottom }: { row: StreamRow; co
 }
 
 function MessageActions({ row, context }: { row: Extract<StreamRow, { kind: "user" | "assistant" }>; context: RowContext }) {
+  // A message still on its way has no timeline row to quote or bookmark.
+  if (row.kind === "user" && row.pending) return null;
   const saved = context.bookmarkedRows?.has(row.key) ?? false;
   return <>
     {context.quoteMessage && row.text.trim() ? <MessageAction colors={context.colors} icon="Reply" label="Quote in reply" onPress={() => context.quoteMessage?.(row)} /> : null}

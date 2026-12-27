@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View, type LayoutRectangle } from "react-native";
 import type { toWire } from "../shared/attachments";
 import type { Bot } from "../shared/bot";
@@ -17,6 +17,7 @@ import { BookmarksSheet, useMessageBookmarks } from "./chat/Bookmarks";
 import { pendingBookmarkReveal, requestBookmarkReveal, takeBookmarkReveal } from "./chat/bookmark-reveal";
 import { insertDraftText, useDraftStore } from "./chat/composer/drafts";
 import { composerDraftKey } from "./chat/composer/logic";
+import { confirmedPending, releaseStarted, removePending, usePendingMessages } from "./chat/pending-messages";
 import type { BotHost } from "./data";
 import { errorText, nativeTokens } from "./native";
 import { ui } from "./typography";
@@ -74,7 +75,15 @@ export interface OutgoingMessage {
 
 export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, hostHeader = false, isMain = false, onResetMain, managedSessions = [], onOpenManaged, onFollowUpManaged, onOpenAgent, onBack, onBotMenu, onTogglePanel, onStart, onSetDefaultModel, onOpenChat, onOpenBotChat }: ChatPaneProps) {
   const running = chat.agent?.status === "running" || chat.agent?.status === "initializing";
-  const empty = chat.entries.length === 0 && !chat.loading && !chat.error && (chat.agent?.pendingPermissions.length ?? 0) === 0;
+  // Sent messages show at once; each goes when the timeline has its own copy.
+  const pendingKey = composerDraftKey(host.key, bot.id, chatId);
+  const allPending = usePendingMessages(pendingKey);
+  const confirmed = useMemo(() => confirmedPending(allPending, chat.entries), [allPending, chat.entries]);
+  const pending = useMemo(() => (confirmed.size ? allPending.filter((message) => !confirmed.has(message.messageId)) : allPending), [allPending, confirmed]);
+  useEffect(() => { if (confirmed.size) removePending(pendingKey, confirmed); }, [pendingKey, confirmed]);
+  // A new chat's first message now lives with the chat; the "new chat" draft lets it go.
+  useEffect(() => { if (chatId) releaseStarted(composerDraftKey(host.key, bot.id, null), chatId); }, [host.key, bot.id, chatId]);
+  const empty = pending.length === 0 && chat.entries.length === 0 && !chat.loading && !chat.error && (chat.agent?.pendingPermissions.length ?? 0) === 0;
   const mainMode = isMain || chat.agent?.labels?.[MAIN_CHAT_LABEL] === "true";
   const title = mainMode ? MAIN_CHAT_TITLE : chatId ? displayTitle(chat.agent?.title) : "新对话";
   const canFind = chatId !== null && !empty;
@@ -126,7 +135,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
           onFollowUp={onFollowUpManaged}
         />
       ) : null}
-      {chatId === null || (empty && !revealBookmark) ? (
+      {(chatId === null && pending.length === 0) || (empty && !revealBookmark) ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 24 }}>
           <Avatar avatar={bot.avatar} size={56} />
           <Text style={{ color: colors.foreground, fontSize: ui(18), fontWeight: "500" }}>{mainMode ? `${bot.name} · ${MAIN_CHAT_TITLE}` : bot.name}</Text>
@@ -139,10 +148,10 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
           ) : null}
         </View>
       ) : (
-        <ChatStream key={chatId} colors={colors} chat={chat} api={host.api} agentId={chatId} compact={layout.compact} platform={layout.platform} typeVersion={typeVersion} onOpenChat={onOpenChat} onOpenBotChat={onOpenBotChat} onOpenAgent={onOpenAgent} voice={bot.voice} findOpen={findOpen} onCloseFind={() => setFindOpen(false)} onUseDraft={(text) => void useDraft(text)}
+        <ChatStream key={chatId ?? "new"} colors={colors} chat={chat} pending={pending} api={host.api} agentId={chatId} compact={layout.compact} platform={layout.platform} typeVersion={typeVersion} onOpenChat={onOpenChat} onOpenBotChat={onOpenBotChat} onOpenAgent={onOpenAgent} voice={bot.voice} findOpen={findOpen} onCloseFind={() => setFindOpen(false)} onUseDraft={(text) => void useDraft(text)}
           onQuote={(row) => { try { void useDraft(quoteMessage(row.text, row.kind)); } catch (error) { toast.error(errorText(error)); } }}
           bookmarkedRows={saved.savedRows}
-          onBookmark={saved.ready ? (row, keep) => void saved.change({ botId: bot.id, hostId: host.key, chatId, rowKey: row.key, role: row.kind, chatTitle: title.slice(0, 200), messageAt: row.timestamp, createdAt: new Date().toISOString() }, keep) : undefined}
+          onBookmark={saved.ready && chatId ? (row, keep) => void saved.change({ botId: bot.id, hostId: host.key, chatId, rowKey: row.key, role: row.kind, chatTitle: title.slice(0, 200), messageAt: row.timestamp, createdAt: new Date().toISOString() }, keep) : undefined}
           revealBookmark={revealBookmark} onRevealComplete={() => setRevealBookmark(null)}
           {...(host.isLocal ? { botId: bot.id } : {})} />
       )}

@@ -17,6 +17,7 @@ import type { BotHost } from "../data";
 import { homeIndicatorInset } from "../keyboard";
 import { CONTENT_MAX_WIDTH, errorText, nativeTokens, placeholderColor, useHover } from "../native";
 import { newMessageId, rememberSent } from "../sent-attachments";
+import { addPending, discardPending } from "./pending-messages";
 import { stopAgent } from "../stop-agent";
 import { measureAnchor, useMenu, type MenuEntry } from "../ui/Menu";
 import { decodeUtf8, domNode, focusWithRetries, listenForFileDrop, listenForImagePaste, pickFileHandles, surfaceIsVisible, type FileHandle } from "../web";
@@ -366,7 +367,14 @@ function ChatComposer({ colors, bot, host, agentId, running, renewable = false, 
         ...(wire.images.length ? { images: wire.images } : {}),
         ...(wire.attachments.length ? { attachments: wire.attachments } : {}),
       } as PaseoAgentSendOptions;
-      await host.api.agents.ref(agentId).send(outgoing, options);
+      // Shown at once; the chat drops it when the timeline has it, or here if the send fails.
+      addPending(draftKey, { messageId, text: outgoing, sentAt: Date.now() });
+      try {
+        await host.api.agents.ref(agentId).send(outgoing, options);
+      } catch (error) {
+        discardPending(messageId);
+        throw error;
+      }
     } else {
       await onStart({ text: outgoing, messageId, ...wire, ...(choice ? { choice } : {}) });
     }
