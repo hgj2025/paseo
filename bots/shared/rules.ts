@@ -1,5 +1,6 @@
 import { MAIN_CHAT_LABEL } from "./chat";
 import { shellCommand } from "./commands";
+import { deletesOnlyTemp, sudoOnlyReads } from "./command-safety";
 
 // Permission rules: what a bot may do without asking. Every permission request
 // is reduced to a subject (a shell command, or a named tool with its input) in a
@@ -51,11 +52,12 @@ export function commandPrefix(command: string): string | null {
 
 // Generic signs of an operation that can't be taken back or reaches other
 // people. They're deliberately broad: a false alarm costs one confirmation.
-const IRREVERSIBLE_COMMANDS: readonly [RegExp, string][] = [
+/** Pattern, reason, and optionally a closer look that clears a command the pattern caught. */
+const IRREVERSIBLE_COMMANDS: readonly [RegExp, string, ((command: string) => boolean)?][] = [
   [/\bgit\s+push\b[^\n]*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s--mirror\b|\s--delete\b|\s-d\b|\s\+\S)/, "force or deleting push"],
   [/\bgit\s+push\b[^\n]*(\s|:|\/)(main|master|release[^\s]*|prod[^\s]*)(\s|$)/, "push to a main or release branch"],
   [/\bgit\s+(reset\s+--hard|clean\s+-\S*f|branch\s+-D|tag\s+-d|filter-branch|filter-repo)\b/, "discards git history or files"],
-  [/\brm\s+(-\S*r\S*f|-\S*f\S*r|--recursive\s+--force|--force\s+--recursive)\b/, "recursive delete"],
+  [/\brm\s+(-\S*r\S*f|-\S*f\S*r|--recursive\s+--force|--force\s+--recursive)\b/, "recursive delete", deletesOnlyTemp],
   [/\b(gh|glab)\s+(pr|mr)\s+merge\b/, "merges a pull request"],
   [/\b(gh|glab)\s+(release|repo)\s+(create|delete|edit)\b/, "changes a release or repository"],
   [/\b(npm|pnpm|yarn|cargo|twine|gem)\s+publish\b/, "publishes a package"],
@@ -64,7 +66,8 @@ const IRREVERSIBLE_COMMANDS: readonly [RegExp, string][] = [
   [/\b(drop|truncate)\s+(table|database|schema)\b/i, "drops data"],
   [/\bdelete\s+from\b/i, "deletes data"],
   [/(?<!['"])\b(deploy|rollback|roll-back|release|publish|promote)\b(?![/'"])/i, "deploys or releases"],
-  [/\b(sudo|shutdown|reboot|mkfs|dd\s+if=)\b/, "system change"],
+  [/\bsudo\b/, "system change", sudoOnlyReads],
+  [/\b(shutdown|reboot|mkfs|dd\s+if=)\b/, "system change"],
   [/\bcurl\b[^\n]*\s-X\s*(POST|PUT|PATCH|DELETE)\b/i, "writes to a remote service"],
   [/\bpaseo\s+(permit\s+allow|agent\s+mode|terminal\s+send\S*)\b|\bpaseo\s[^\n]*--mode[\s=]+\S*(bypass|full|yolo|dangerous)/i, "lifts another session's approvals"],
 ];
@@ -72,6 +75,7 @@ const IRREVERSIBLE_COMMANDS: readonly [RegExp, string][] = [
 /** Files and commands that hand over a secret. Reading one can't be taken back once it has reached a model. */
 const SECRETS: readonly RegExp[] = [
   /\.ssh\/(?!config\b|known_hosts\b|[\w.-]*\.pub\b)[\w*]/,
+  /\/etc\/(g?shadow\b|sudoers|wireguard\/|ssl\/private\/|letsencrypt\/(live|archive)\/)|\/proc\/[^/\s]+\/environ\b/,
   /\bid_(rsa|dsa|ecdsa|ed25519)\b(?!\.pub)/,
   /\.(aws\/credentials|kube\/config|docker\/config\.json|gnupg\/|netrc\b|pypirc\b|npmrc\b|git-credentials\b|credentials\.json|codex\/auth\.json|paseo\/config\.json)/,
   /(~|\$HOME|\/(Users|home)\/[^/\s]+)\/\.claude\/settings[\w.]*\.json/,
@@ -107,7 +111,7 @@ export function irreversibleReason(subject: PermissionSubject): string | null {
 }
 
 function commandReason(command: string): string | null {
-  for (const [pattern, reason] of IRREVERSIBLE_COMMANDS) if (pattern.test(command)) return reason;
+  for (const [pattern, reason, harmless] of IRREVERSIBLE_COMMANDS) if (pattern.test(command) && !harmless?.(command)) return reason;
   return null;
 }
 

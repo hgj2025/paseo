@@ -83,7 +83,7 @@ describe("a project bot's main chat", () => {
   it("in a mode that runs freely still leaves what can't be taken back to the person", () => {
     const { decide } = setup({ modeId: "full-access" }, "antigravity");
     const labels = { [MAIN_CHAT_LABEL]: "true" };
-    for (const [command, approved] of [["git status", true], ["git push origin topic", true], ["git push origin main", false], ["rm -rf /tmp/x", false], ["ssh host 'sudo reboot'", false]] as const) {
+    for (const [command, approved] of [["git status", true], ["git push origin topic", true], ["git push origin main", false], ["rm -rf /tmp", false], ["ssh host 'sudo reboot'", false]] as const) {
       expect(decide(shell(command)), command).toBe(null);
       expect(shouldAutoApproveMainChat(labels, permissionSubject(shell(command), repo)!), command).toBe(approved);
     }

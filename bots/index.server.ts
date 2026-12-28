@@ -468,8 +468,6 @@ export default function contribute(server: PluginServerContext) {
     // pendingPermissions before stewards/watchdogs inspect it. Use the persistent
     // service client because hook-scoped `context.paseo` closes when the hook returns.
     const notifyObservers = () => {
-      const api = host.paseo ?? context.paseo;
-      void reports.onPermission({ agent, request }, api).catch((error: unknown) => console.error("paseo-bots: couldn't report a worker permission request", error));
       void steward.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't record a permission request for a steward", error));
       void channels.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't tell a channel about a permission request", error));
       void watchdog.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't record a pending bot approval", error));

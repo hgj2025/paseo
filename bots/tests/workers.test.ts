@@ -190,7 +190,7 @@ describe("worker reports", () => {
     await f.reports.stop();
   });
 
-  it("reports worker permission pauses and falls back to active 主对话 when originating chat is archived", async () => {
+  it("reports to the bot's active 主对话 instead of an archived originating chat", async () => {
     const host = fakeHost([makeBot({ id: "scout", name: "Scout" })]);
     const agents: Record<string, { labels?: Record<string, string>; status?: string; archivedAt?: string | null; pendingPermissions?: unknown[]; metadata?: Record<string, unknown>; updatedAt?: string }> = {
       oldMain: { labels: { [BOT_LABEL]: "scout", [MAIN_CHAT_LABEL]: "true" }, status: "idle", archivedAt: "2026-12-25T00:00:00Z" },
@@ -213,20 +213,9 @@ describe("worker reports", () => {
     host.attach(paseo);
     const reports = new WorkerReports(host, join(temporary, "perm-fallback"));
     const origin = { botId: "scout", chatId: "oldMain", branch: "bots/scout/x", repo: "/r" };
-    await reports.onPermission({
-      agent: { id: "worker", title: "Scout: Fix test", metadata: { [WORKER_METADATA]: origin } },
-      request: { id: "req-1", name: "Bash", detail: { type: "shell", command: "git push origin feat" } },
-    }, paseo);
-    // Dedupes the same permission request id.
-    await reports.onPermission({
-      agent: { id: "worker", title: "Scout: Fix test", metadata: { [WORKER_METADATA]: origin } },
-      request: { id: "req-1", name: "Bash", detail: { type: "shell", command: "git push origin feat" } },
-    }, paseo);
+    await reports.finished({ agent: { id: "worker", title: "Scout: Fix test", metadata: { [WORKER_METADATA]: origin } }, turnId: "t1", outcome: { kind: "completed" } } as never, paseo);
     expect(send).toHaveBeenCalledOnce();
-    const [target, text] = send.mock.calls[0]!;
-    expect(target).toBe("newMain");
-    expect(text).toContain("waiting for user approval");
-    expect(text).toContain("git push origin feat");
+    expect(send.mock.calls[0]![0]).toBe("newMain");
     await reports.stop();
   });
 

@@ -56,7 +56,7 @@ export function resolvePath(cwd: string, path: string, home: string): string {
 }
 
 /** Splits a command into words outside quotes, keeping `>` and separators as words of their own. Heredoc bodies are dropped. */
-function words(command: string): string[] {
+export function shellWords(command: string): string[] {
   const text = command.replace(/<<-?\s*(['"]?)([A-Za-z_]\w*)\1([^\n]*)\n[\s\S]*?\n\s*\2(?=\s|$)/g, "$3\n");
   const out: string[] = [];
   let word = "";
@@ -118,7 +118,7 @@ export function writtenPaths(command: string, cwd: string, home: string): string
       if (args[at] === "apply" || args[at] === "am") add(at ? args[1]! : ".");
     }
   };
-  const all = words(command);
+  const all = shellWords(command);
   for (let i = 0; i < all.length; i++) {
     const word = all[i]!;
     if (word === ";") close();

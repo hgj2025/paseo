@@ -92,11 +92,28 @@ describe("irreversible operations", () => {
     expect(irreversibleReason(tool("Edit", { file_path: "/w/README.md", new_string: "copy .env.example to .env" }))).toBeNull();
   });
 
+  const script = (body: string) => `ssh -o BatchMode=yes host 'sudo python3 -c "\nimport sqlite3, json\n${body}\n"'`;
+  const reading = 'con = sqlite3.connect(\\"file:/srv/a.db?mode=ro\\", uri=True)\nprint(con.execute(\\"SELECT 1\\").fetchall())';
+  it.each([
+    "sudo ls -la /srv", "ssh host 'sudo cat /var/log/a.log | tail -5'", "sudo systemctl status app --no-pager", "sudo journalctl -u app -n 50 2>&1", "sudo -n docker logs app 2>/dev/null | grep x", "sudo sed -n '1,20p' /etc/hosts", "sudo find /srv -name '*.db'",
+    script(reading), "ssh host 'sudo python3 -' <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:/a.db?mode=ro\", uri=True)\nPY",
+    "rm -rf /tmp/work/rootfs\nls /tmp/work", "rm -rf /private/tmp/a /tmp/b", "rm -rf '/var/folders/ab/cd_e/T/x'",
+  ])("lets through %s, which only reads or clears temp files", (text) => {
+    expect(irreversibleReason(command(text))).toBeNull();
+  });
+  it.each([
+    "sudo systemctl restart app", "sudo rm /srv/a", "sudo cat a | sudo tee /etc/hosts", "sudo cat a > /etc/hosts", "sudo ls; sudo reboot", "sudo -i", "sudo bash -c 'ls'", "sudo $CMD", "sudo find / -delete", "sudo journalctl --vacuum-time=1d", "sudo docker restart app", "sudo sed -i s/a/b/ f", "sudo sed -n '1p;w /etc/x' f", "sudo cat /etc/shadow", "sudo cat /etc/wireguard/wg0.conf", "sudo ls $(touch x)", "sudo python3 run.py", "cat x | sudo python3 -",
+    script("import os"), script("from subprocess import run"), script(reading.replace("mode=ro", "mode=rw")), script(reading.replace(", uri=True", "")), script(`${reading}\nsqlite3.connect(\\"/b.db\\")`), script(`${reading}\nc = sqlite3.connect`), script("open(\\\"/etc/x\\\", \\\"w\\\")"), script(`${reading}\ncon.execute(\\"ATTACH 'x' AS y\\")`), script(`${reading}\nglob.os.remove(\\"x\\")`), script("__import__(\\\"os\\\")"),
+    "rm -rf /tmp", "rm -rf /tmp/", "rm -rf /tmp/*", "rm -rf /tmp/$X", "rm -rf /tmp/a/../../etc", "rm -rf /tmp/a ~/b", "rm -rf build", "ssh host 'rm -rf /tmp/a'", "sudo rm -rf /tmp/a", "rm -rf /tmp/a && rm -rf /srv", "ls | xargs rm -rf",
+  ])("still asks for %s", (text) => {
+    expect(irreversibleReason(command(text))).not.toBeNull();
+  });
+
   it("flags tools by name, and command fields in their input only", () => {
     expect(irreversibleReason(tool("mcp__github__merge_pull_request"))).not.toBeNull();
     expect(irreversibleReason(tool("mcp__slack__send_message"))).not.toBeNull();
     expect(irreversibleReason(tool("run", { command: "git push --force" }))).not.toBeNull();
-    expect(irreversibleReason(tool("exec", { argv: ["rm", "-rf", "/tmp/x"] }))).not.toBeNull();
+    expect(irreversibleReason(tool("exec", { argv: ["rm", "-rf", "/srv/x"] }))).not.toBeNull();
     expect(irreversibleReason(tool("Edit", { file_path: "/a.md", new_string: "Run make deploy after review." }))).toBeNull();
     expect(irreversibleReason(tool("mcp__paseo__get_agent_activity", { agentId: "x" }))).toBeNull();
   });
@@ -202,7 +219,7 @@ describe("main chat auto-approval", () => {
   });
 
   it("still asks before irreversible operations in 主对话", () => {
-    expect(shouldAutoApproveMainChat(mainLabels, command("rm -rf /tmp/x"))).toBe(false);
+    expect(shouldAutoApproveMainChat(mainLabels, command("rm -rf build"))).toBe(false);
     expect(shouldAutoApproveMainChat(mainLabels, command("git push --force origin feat"))).toBe(false);
     expect(shouldAutoApproveMainChat(mainLabels, command("git push origin release/test"))).toBe(false);
     expect(shouldAutoApproveMainChat(mainLabels, command("make deploy"))).toBe(false);
