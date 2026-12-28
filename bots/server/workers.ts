@@ -7,7 +7,6 @@ import { z } from "zod";
 import { redactSecrets } from "../shared/activity";
 import { BOT_LABEL, resolveBotRepo, type Bot } from "../shared/bot";
 import { MAIN_CHAT_LABEL, resolveDefaultModel } from "../shared/chat";
-import { runsFreely } from "../shared/coordination";
 import { askingModeId } from "../shared/model-choice";
 import { ASKED_BY_LABEL } from "../shared/handoff";
 import type { ManagedSessionSummary } from "../shared/rpc";
@@ -69,7 +68,7 @@ async function workerConfig(paseo: PaseoApi, bot: Bot, provider: string, model: 
 }
 
 /**
- * Workers of a bot that doesn't run freely start in the provider's asking mode,
+ * Workers start in the provider's asking mode, also when the bot runs freely,
  * and the plugin answers for the person what's safe in their own worktree
  * (server/main-guard.ts). Modes in between depend on the provider: Claude's
  * "auto" refuses every command behind a gateway without its safety check, and
@@ -77,7 +76,6 @@ async function workerConfig(paseo: PaseoApi, bot: Bot, provider: string, model: 
  */
 async function workerMode(paseo: PaseoApi, bot: Bot, provider: string): Promise<string | null> {
   const own = provider === bot.provider ? bot.modeId : null;
-  if (runsFreely(own)) return own;
   const snapshot = await paseo.providers.snapshot().catch(() => null);
   return askingModeId(snapshot?.entries.find((entry) => entry.provider === provider)) ?? own;
 }

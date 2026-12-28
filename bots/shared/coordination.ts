@@ -108,6 +108,10 @@ export function writtenPaths(command: string, cwd: string, home: string): string
     if (program === "cd" && plain[0]) folder = resolvePath(folder, plain[0], home);
     else if (program === "tee") plain.forEach(add);
     else if (program === "patch") add(".");
+    else if (program === "rm") plain.forEach(add);
+    // A move also takes the original away.
+    else if (program === "mv") plain.forEach(add);
+    else if (program === "cp" || program === "ln") { if (plain.length > 1) add(plain.at(-1)!); }
     else if ((program === "sed" || program === "perl") && args.some((arg) => /^(-[a-zA-Z]*i|--in-place)/.test(arg))) add(plain.at(-1) ?? ".");
     else if (program === "git") {
       const at = args[0] === "-C" ? 2 : 0;
@@ -126,14 +130,27 @@ export function writtenPaths(command: string, cwd: string, home: string): string
   return targets;
 }
 
+/** The files a request would write, as absolute paths, as far as can be seen. */
+function targets(request: EditRequest, subject: PermissionSubject, home: string): string[] {
+  if (subject.kind === "command") return writtenPaths(subject.command, subject.cwd, home);
+  const path = editedPath(request);
+  return path === null ? [] : [resolvePath(subject.cwd, path, home)];
+}
+
+/** Whether a request would write somewhere that's neither the project, the bot's own folders nor scratch space. */
+export function editsOutside(request: EditRequest, subject: PermissionSubject, folders: readonly string[], home: string): boolean {
+  // Claude Code keeps its own notes under its config folder.
+  const notes = (path: string) => withinFolder(home, path) && /\/projects\/[^/]+\/memory\//.test(path);
+  return targets(request, subject, home).some((path) => !notes(path) && !folders.some((folder) => withinFolder(folder, path)));
+}
+
 /** The project file a main chat's request would change, or null when it leaves the project alone. */
 export function projectEdit(
   request: EditRequest,
   subject: PermissionSubject,
   project: { roots: readonly string[]; own: readonly string[]; home: string },
 ): string | null {
-  const paths = subject.kind === "command" ? writtenPaths(subject.command, subject.cwd, project.home) : [editedPath(request)].flatMap((path) => (path === null ? [] : [resolvePath(subject.cwd, path, project.home)]));
-  return paths.find((path) => !project.own.some((folder) => withinFolder(folder, path)) && project.roots.some((root) => withinFolder(root, path))) ?? null;
+  return targets(request, subject, project.home).find((path) => !project.own.some((folder) => withinFolder(folder, path)) && project.roots.some((root) => withinFolder(root, path))) ?? null;
 }
 
 /**
@@ -143,10 +160,8 @@ export function projectEdit(
  */
 export function workerMayRun(request: EditRequest, subject: PermissionSubject, folder: string | null, project: { scratch: readonly string[]; home: string }): boolean {
   if (irreversibleReason(subject)) return false;
-  const path = subject.kind === "command" ? null : editedPath(request);
-  if (path === "") return false;
-  const paths = subject.kind === "command" ? writtenPaths(subject.command, subject.cwd, project.home) : path === null ? [] : [resolvePath(subject.cwd, path, project.home)];
-  return paths.every((entry) => [...(folder ? [folder] : []), ...project.scratch].some((root) => withinFolder(root, entry)));
+  if (subject.kind !== "command" && editedPath(request) === "") return false;
+  return targets(request, subject, project.home).every((entry) => [...(folder ? [folder] : []), ...project.scratch].some((root) => withinFolder(root, entry)));
 }
 
 /** Whether a refused command's reason reaches the model; elsewhere a refusal reads as the person saying no. */

@@ -1,3 +1,5 @@
+import { coordinates } from "./coordination";
+import { mainChatOptions } from "./runaway";
 import type { WireAttachment } from "./attachments";
 import { BOT_LABEL, buildAgentConfig, defaultModelId, type Bot, type Library, type PluginServers } from "./bot";
 
@@ -142,9 +144,13 @@ export async function startBotChat(api: ChatApi, input: StartChatInput): Promise
   const { bot } = input;
   const model = bot.model ?? (await resolveDefaultModel(api, bot.provider));
   const workspace = await ensureBotWorkspace(api, bot, input.placement);
+  const options = input.labels?.[MAIN_CHAT_LABEL] === "true" && coordinates(bot) ? mainChatOptions(bot.provider) : undefined;
   const createOptions = {
     ...(input.agentId ? { agentId: input.agentId } : {}),
-    config: buildAgentConfig(bot, input.library, model, input.systemPrompt, input.plugin),
+    config: {
+      ...buildAgentConfig(bot, input.library, model, input.systemPrompt, input.plugin),
+      ...(options ? { providerOptions: options } : {}),
+    },
     labels: { [BOT_LABEL]: bot.id, ...input.labels },
     prompt: input.prompt,
     ...(input.title ? { title: input.title.slice(0, MAX_TITLE_CHARS) } : {}),

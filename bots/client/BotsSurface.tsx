@@ -9,7 +9,6 @@ import { ActivityIndicator, BackHandler, type LayoutRectangle, Platform, Pressab
 import { randomSeed } from "../shared/avatar";
 import { DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type Library } from "../shared/bot";
 import { askingModeId, type ModelChoice } from "../shared/model-choice";
-import { coordinates } from "../shared/coordination";
 import { removeBot, saveTeam, tabOf, teamTabs } from "../shared/groups";
 import { displayTitle, MAIN_CHAT_LABEL, MAIN_CHAT_TITLE, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
 import { findMainChat, moveKey } from "../shared/sidebar";
@@ -967,8 +966,8 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       const placement = bot.cwd ? { path: bot.cwd, projectRoot: null } : { path: home.path, projectRoot: home.root };
       const chatBot = message.choice ? { ...bot, ...message.choice } : { ...bot };
       const main = selection.main || Boolean(message.continues);
-      if (main && host.isLocal && coordinates(bot)) {
-        // Asking mode, so edits reach the plugin, which answers in the person's place (server/main-guard.ts).
+      if (main && host.isLocal) {
+        // Asking mode, so requests reach the plugin, which answers in the person's place (server/main-guard.ts).
         const { entries } = await host.api.providers.snapshot();
         const asking = askingModeId(entries.find((entry) => entry.provider === chatBot.provider));
         if (asking) chatBot.modeId = asking;

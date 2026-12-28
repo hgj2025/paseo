@@ -36,7 +36,9 @@ import { setSessionReports } from "./server/tools/projects";
 import { setWorkerReports } from "./server/tools/workers";
 import { setWorkBoard } from "./server/tools/work";
 import { setMainGuard } from "./server/tools/edit";
+import { MAIN_CHAT_LABEL } from "./shared/chat";
 import { MainGuard } from "./server/main-guard";
+import { RUNAWAY_REFUSED, TurnMeter } from "./shared/runaway";
 import { readHandover } from "./server/handover";
 import { tidyAll } from "./server/tidy";
 import { WorkBoard } from "./server/work-board";
@@ -185,6 +187,7 @@ export default function contribute(server: PluginServerContext) {
   setWorkerReports(reports);
   const guard = new MainGuard();
   setMainGuard(guard);
+  const meter = new TurnMeter();
   // Pull requests are often merged after the work was closed.
   const tidyTimer = setInterval(() => { void tidyAll(host, board).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); }, 30 * 60_000);
   tidyTimer.unref();
@@ -438,15 +441,29 @@ export default function contribute(server: PluginServerContext) {
     const subject = permissionSubject(request, agent.cwd);
     const chat = subject ? await host.chatOf(agent.id) : null;
     const bot = chat ? await host.bot(chat.botId) : null;
-    const verdict = subject && chat && bot ? guard.decide(bot, { id: agent.id, provider: agent.provider, labels: chat.labels }, request, subject) : null;
+    const worker = chat ? null : workerOrigin(agent.metadata);
+    if (chat || worker) {
+      const pace = meter.note(agent.id, request, chat?.labels[MAIN_CHAT_LABEL] === "true");
+      if (pace === "stop") {
+        const api = host.paseo ?? context.paseo;
+        // After this hook has answered: cancelling waits for the request it's part of.
+        // The SDK types here predate cancel(); without it the refusals below still hold the turn back.
+        const handle = api.agents.ref(agent.id) as unknown as { cancel?(): Promise<void> };
+        setTimeout(() => void handle.cancel?.().catch((error: unknown) => console.error("paseo-bots: couldn't stop a runaway turn", error)), 0);
+        const owner = bot ?? (worker ? await host.bot(worker.botId) : null);
+        sendDesktopNotice(`${owner?.name ?? "Bot"} 的会话已自动停止`, "它在一轮里调用了异常多的工具，可能是模型失控。请检查后重新提问，或换一个模型。");
+      }
+      if (pace !== "ok") return { type: "deny", message: RUNAWAY_REFUSED } as unknown as void;
+    }
+    const verdict = subject && chat && bot ? guard.decide(bot, { id: agent.id, provider: agent.provider, cwd: agent.cwd, labels: chat.labels }, request, subject) : null;
     if (verdict && verdict.type !== "ask") return verdict as unknown as void;
     if (subject && chat && ((verdict === null && shouldAutoApproveMainChat(chat.labels, subject)) || (await commands.approves(chat.botId, subject)))) {
       // Upstream Paseo evaluates `agent.permission.before` synchronously before registering
       // pendingPermissions, so returning `{ type: "allow" }` approves cleanly without racing.
       return { type: "allow" } as unknown as void;
     }
-    const origin = subject && !chat ? workerOrigin(agent.metadata) : null;
-    if (subject && origin && (await host.bot(origin.botId)) && guard.approvesWorker(origin, agent.cwd, request, subject)) return { type: "allow" } as unknown as void;
+    const origin = subject ? worker : null;
+    if (subject && origin && (await host.bot(origin.botId)) && guard.approvesWorker(origin, agent, request, subject)) return { type: "allow" } as unknown as void;
     // Defer non-blocking observers so the daemon finishes adding the request to
     // pendingPermissions before stewards/watchdogs inspect it. Use the persistent
     // service client because hook-scoped `context.paseo` closes when the hook returns.
@@ -460,8 +477,10 @@ export default function contribute(server: PluginServerContext) {
     const timer = setTimeout(notifyObservers, 0);
     timer.unref?.();
   });
+  server.addHook("agent.permission.after", async ({ requestId, resolution }) => { guard.answered(requestId, resolution.behavior === "allow"); });
   server.addHook("agent.turn.after", async (event, context) => {
     guard.turnEnded(event.agent.id);
+    meter.turnEnded(event.agent.id);
     host.attach(context.paseo);
     await turnEnded(host, journal, scheduler, event).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn", error));
     const stats = await telemetry.onEnd(event, context.paseo).catch((error: unknown) => {

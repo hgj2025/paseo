@@ -42,6 +42,8 @@ async function ownRoutine(reference: string, caller: ToolCaller) {
   return named[0];
 }
 
+const hasRoutines = async (caller: ToolCaller) => ((await caller.host.bot(caller.bot.id)) ?? caller.bot).routines.length > 0;
+
 const RoutineReference = z.string().trim().min(1).max(100).describe("Your routine's id or exact name, from list_routines.");
 
 export const listRoutines = defineTool({
@@ -78,6 +80,7 @@ export const runRoutine = defineTool({
     routine: RoutineReference,
     key: z.string().trim().min(1).max(100).describe("A stable unique key for this requested run. Reuse exactly on retry; choose a new key only for a new user request."),
   }).strict(),
+  available: hasRoutines,
   async run({ routine: reference, key }, caller) {
     const routine = await ownRoutine(reference, caller);
     const result = await caller.host.requireRoutines().runNow(caller.bot.id, routine.id, `${caller.agentId}\0${key}`);
@@ -91,6 +94,7 @@ export const cancelRoutineRun = defineTool({
   name: "cancel_routine_run",
   description: "Stop an active run of this bot's routine when the user asks. Use the exact run id from list_routines or run_routine. Keeps the run's chat and history, does not pause its schedule, and cannot undo external actions already completed. A normal active turn is interrupted by reopening its provider session; a permission-waiting turn is denied with interrupt. Repeating a completed cancellation does not interrupt again.",
   input: z.object({ routine: RoutineReference, run_id: z.string().trim().min(1).max(100) }).strict(),
+  available: hasRoutines,
   async run({ routine: reference, run_id }, caller) {
     const routine = await ownRoutine(reference, caller);
     const result = await caller.host.requireRoutines().cancelRun(caller.bot.id, routine.id, run_id);

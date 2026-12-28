@@ -3,7 +3,7 @@ import { Modal, SettingsAction, SettingsCard, SettingsRow, SettingsSection, Sett
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { APPS_MCP_NAME } from "../../shared/apps";
-import { botMcpServers, toolGrants } from "../../shared/bot";
+import { botMcpServers, toolGrants, contactsBots } from "../../shared/bot";
 import { TOOLS_MCP_NAME } from "../../shared/bot-tools";
 import { commandListRpc, commandRemoveRpc } from "../../shared/rpc";
 import { useAgentProfiles, useBotHost, useHostWorkspaces, usePaseoTools, useProviders } from "../data";
@@ -280,7 +280,7 @@ export function PermissionsSection({ colors, bot, localHost, onPatch }: PanelPro
           <SettingsCard>
             <SettingsSelect
               label="Contact other bots"
-              hint={bot.contactBots === "ask" ? "You approve each request, when the mode asks before using tools" : bot.contactBots === "allow" ? "Without asking you first" : "Never"}
+              hint={bot.contactBots === "ask" && !contactsBots(bot) ? "A bot with a project folder contacts others only when set to Allowed" : bot.contactBots === "ask" ? "You approve each request, when the mode asks before using tools" : bot.contactBots === "allow" ? "Without asking you first" : "Never"}
               value={bot.contactBots}
               options={[
                 { label: "Ask first", value: "ask" },

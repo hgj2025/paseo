@@ -135,7 +135,7 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
         {shell && prefix ? alwaysButton("prefix", `以后都允许 ${prefix.length > 28 ? `${prefix.slice(0, 27)}…` : prefix} …`) : null}
         {tool ? alwaysButton("tool", "以后都允许在这里用这个工具") : null}
       </View>
-      {irreversible ? <Text style={{ fontSize: ui(13), color: colors.foregroundMuted }}>{`这个操作可能无法撤销（${irreversible}），每次都会问你。`}</Text> : null}
+      {irreversible ? <Text style={{ fontSize: ui(13), color: colors.foregroundMuted }}>{`这类操作可能无法撤销或会泄露密钥（${irreversible}），每次都会问你。`}</Text> : null}
     </>
   );
 

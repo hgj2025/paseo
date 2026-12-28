@@ -2,7 +2,7 @@ import type { PaseoApi } from "../paseo";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { foldText, lastTurn } from "../../shared/activity";
-import { BOT_LABEL } from "../../shared/bot";
+import { BOT_LABEL, contactsBots } from "../../shared/bot";
 import { ASKED_BY_LABEL, ASKED_IN_LABEL, ASK_NOTIFY_LABEL, HANDOFF_REQUEST_METADATA, type HandoffCard } from "../../shared/handoff";
 import { startChat } from "../chats";
 import { publishHandoff } from "../handoffs";
@@ -14,6 +14,7 @@ export const listBots = defineTool({
   name: "list_bots",
   description: "List the other bots on this Paseo host: id, name, what each does. Use it before asking another bot for help.",
   input: z.object({}),
+  available: ({ bot }) => contactsBots(bot),
   async run(_args, { bot, host }) {
     const others = (await host.bots()).filter((entry) => entry.id !== bot.id && !entry.archived);
     if (others.length === 0) return "There are no other bots.";
@@ -101,7 +102,7 @@ function describeChat(chat: ChatState, who: string, chatId: string): string {
 
 /** Bots answering another bot don't ask further, so requests can't loop. */
 async function mayAsk({ bot, agentId, host }: ToolCaller): Promise<boolean> {
-  if (bot.contactBots === "off") return false;
+  if (!contactsBots(bot)) return false;
   const chat = await host.chatOf(agentId);
   return !chat?.labels[ASKED_BY_LABEL];
 }

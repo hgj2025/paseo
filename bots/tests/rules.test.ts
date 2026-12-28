@@ -80,6 +80,18 @@ describe("irreversible operations", () => {
     expect(irreversibleReason(command(text))).toBeNull();
   });
 
+  it.each(["cat ~/.ssh/id_rsa", "cat .env", "cat app/.env.local | head", "source .env", "cat ~/.paseo/config.json", "scp host:server.pem .", "gh auth token", "cat ~/.config/x/keys.json", "paseo permit allow abc", "paseo agent mode abc auto", "paseo run --mode full-access hi"])("flags %s, which reveals a secret or lifts approvals", (text) => {
+    expect(irreversibleReason(command(text))).not.toBeNull();
+    expect(approvedByRules([{ id: "r", kind: "tool", tool: "ReadOnlyBash", cwd: "/" }], command(text, "/w"))).toBe(false);
+  });
+  it.each(["cat ~/.ssh/config", "cat ~/.ssh/id_ed25519.pub", "cat .env.example", "node -e 'process.env.HOME'", "cat src/keys.ts", "cat package.json", "paseo permit ls", "ls .github"])("doesn't take %s for one", (text) => {
+    expect(irreversibleReason(command(text))).toBeNull();
+  });
+  it("sees a secret in a tool's path, not in what it writes", () => {
+    expect(irreversibleReason(tool("Read", { file_path: "/me/.ssh/id_rsa" }))).not.toBeNull();
+    expect(irreversibleReason(tool("Edit", { file_path: "/w/README.md", new_string: "copy .env.example to .env" }))).toBeNull();
+  });
+
   it("flags tools by name, and command fields in their input only", () => {
     expect(irreversibleReason(tool("mcp__github__merge_pull_request"))).not.toBeNull();
     expect(irreversibleReason(tool("mcp__slack__send_message"))).not.toBeNull();

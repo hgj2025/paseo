@@ -28,3 +28,7 @@ export function paseoToolsState(config: PaseoToolsConfig, provider: string): Pas
 
 export const PASEO_TOOLS_PROMPT =
   'You run inside Paseo, and Paseo\'s own tools are available to you through its MCP server "paseo": start and message other agents, create workspaces, use terminals, set up schedules and drive a browser. Use them when a request is about work in Paseo or needs another agent, and say what you started.';
+
+/** For bots that coordinate: their own tools start work, and the ones here that would are hidden or need the person. */
+export const PASEO_TOOLS_COORDINATOR_PROMPT =
+  'You run inside Paseo. From its MCP server "paseo" you can look up other agents and workspaces. Give work that needs a browser to a worker. Start and steer work only with your own "bots" tools (start_worker, message_worker), and schedule it with propose_routine.';

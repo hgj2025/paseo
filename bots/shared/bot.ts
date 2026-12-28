@@ -3,7 +3,7 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { APPS_MCP_NAME, appsPrompt, type PromptApp } from "./apps";
 import { botToolsPrompt, QUIET_TOOLS, supportsToolGrants, TOOLS_MCP_NAME } from "./bot-tools";
-import { PASEO_MCP_NAME, PASEO_TOOLS_PROMPT } from "./paseo-tools";
+import { PASEO_MCP_NAME, PASEO_TOOLS_COORDINATOR_PROMPT, PASEO_TOOLS_PROMPT } from "./paseo-tools";
 import { renderPlaybooks } from "./playbooks";
 import { MAX_MESSAGE_BOOKMARKS, MessageBookmarkSchema } from "./bookmarks";
 import { COORDINATION_PROMPT } from "./work";
@@ -606,8 +606,8 @@ export function promptSections(bot: Bot, context: PromptContext): PromptSection[
   }
   if (context.playbooks.length > 0) sections.push({ title: "Playbooks", text: renderPlaybooks(context.playbooks) });
   if (context.apps.length > 0) sections.push({ title: "Connected apps", text: appsPrompt(context.apps) });
-  if (context.botTools) sections.push({ title: "Bot tools", text: botToolsPrompt(bot.contactBots !== "off") });
-  if (context.paseoTools) sections.push({ title: "Paseo tools", text: PASEO_TOOLS_PROMPT });
+  if (context.botTools) sections.push({ title: "Bot tools", text: botToolsPrompt(contactsBots(bot), bot.routines.length > 0) });
+  if (context.paseoTools) sections.push({ title: "Paseo tools", text: context.botTools && (bot.cwd || repos.length > 0) ? PASEO_TOOLS_COORDINATOR_PROMPT : PASEO_TOOLS_PROMPT });
   return sections;
 }
 
@@ -615,6 +615,12 @@ export function composeSystemPrompt(bot: Bot, context: PromptContext): string {
   return promptSections(bot, context)
     .map((section) => section.text)
     .join("\n\n");
+}
+
+/** Whether a bot gets the tools for other bots. One that runs a project keeps to it unless the user allows more. */
+export function contactsBots(bot: Pick<Bot, "contactBots" | "cwd" | "repos">): boolean {
+  const project = Boolean(bot.cwd || bot.repos.some((repo) => repo.path.trim()));
+  return bot.contactBots === "allow" || (bot.contactBots === "ask" && !project);
 }
 
 /**
@@ -626,7 +632,7 @@ export function botLimits(bot: Bot, facts: { local: boolean; appsConfigured: boo
   const lines: string[] = [];
   // Modes that skip approvals: Claude's bypassPermissions, Codex's full-access and the like.
   if (!/bypass|full|yolo|dangerous/i.test(bot.modeId ?? "")) lines.push("Asks before running commands and tools it isn't allowed to use.");
-  if (!facts.local || bot.contactBots === "off") lines.push("Can't contact other bots.");
+  if (!facts.local || !contactsBots(bot)) lines.push("Can't contact other bots.");
   else if (bot.contactBots === "ask") lines.push("Asks before contacting other bots.");
   if (!facts.local || !facts.appsConfigured || bot.apps.length === 0) lines.push("Has no connected apps.");
   if (!bot.routines.some((routine) => routine.enabled)) lines.push("Won't act on a schedule.");

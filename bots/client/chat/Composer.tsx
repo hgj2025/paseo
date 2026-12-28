@@ -1,4 +1,6 @@
-import { mainChatIsFull } from "../../shared/coordination";
+import { coordinates, mainChatIsFull } from "../../shared/coordination";
+import { MAIN_CHAT_LABEL } from "../../shared/chat";
+import { mainChatOptions } from "../../shared/runaway";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PaseoAgent, PaseoAgentSendOptions } from "../paseo";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -69,7 +71,7 @@ const RED_500 = "#ef4444";
 const FAILED_TO_SEND = "发送失败";
 
 interface ProviderSwitch {
-  switchProvider(options: ModelChoice & Omit<PaseoAgentSendOptions, "activeTurnBehavior"> & { text: string; activeTurnBehavior?: "queue" }): Promise<{ deliveryStatus: "switched" | "queued" }>;
+  switchProvider(input: ModelChoice & Omit<PaseoAgentSendOptions, "activeTurnBehavior"> & { text: string; options?: { disallowedTools: string[] }; activeTurnBehavior?: "queue" }): Promise<{ deliveryStatus: "switched" | "queued" }>;
 }
 
 /** The plugin updates separately from the app: an older app's agent handle can't move a chat to another provider. */
@@ -343,6 +345,8 @@ function ChatComposer({ colors, bot, host, agentId, running, renewable = false, 
     if (agentId && host.api && choice && choice.provider !== agent?.provider) {
       const { deliveryStatus } = await providerSwitch(host.api.agents.ref(agentId)).switchProvider({
         ...choice,
+        // The old provider's options don't carry over.
+        ...(agent?.labels?.[MAIN_CHAT_LABEL] === "true" && coordinates(bot) ? { options: mainChatOptions(choice.provider) } : {}),
         text: outgoing,
         messageId,
         // A switch can't cut into a running turn.

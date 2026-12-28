@@ -11,7 +11,8 @@ import { BOT_LABEL, promptSections } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
 import { handoverText, LOOKUPS_PER_TURN, MAIN_CHAT_MAX_TOKENS, mainChatIsFull, writtenPaths } from "../shared/coordination";
 import { askingModeId } from "../shared/model-choice";
-import { permissionSubject } from "../shared/rules";
+import { controlsPaseo, MAIN_TURN_MAX_REQUESTS, mainChatOptions, TURN_MAX_TOOLS, TurnMeter } from "../shared/runaway";
+import { permissionSubject, shouldAutoApproveMainChat } from "../shared/rules";
 import { WORKER_LABEL, WORKER_METADATA } from "../shared/workers";
 import { makeBot } from "./helpers";
 
@@ -33,7 +34,7 @@ function setup(patch: Parameters<typeof makeBot>[0] = {}, provider = "claude", m
   const guard = new MainGuard({ data: () => join(base, "home/plugin-data/paseo-bots"), home: () => join(base, "me") });
   const bot = makeBot({ cwd: repo, modeId: "auto", ...patch });
   const labels: Record<string, string> = main ? { [MAIN_CHAT_LABEL]: "true" } : {};
-  const decide = (request: { kind: string; name: string; detail?: unknown }) => guard.decide(bot, { id: "chat", provider, labels }, request, permissionSubject(request, repo)!)?.type ?? null;
+  const decide = (request: { id?: string; kind: string; name: string; detail?: unknown; input?: unknown }) => guard.decide(bot, { id: "chat", provider, cwd: repo, labels }, request, permissionSubject(request, repo)!)?.type ?? null;
   return { guard, decide };
 }
 
@@ -79,9 +80,13 @@ describe("a project bot's main chat", () => {
     const other = setup({}, "antigravity");
     expect(Array.from({ length: 30 }, () => other.decide(shell("git log")))).not.toContain("deny");
   });
-  it("still runs freely when the bot is set to, except for project edits and edit_here", () => {
+  it("in a mode that runs freely still leaves what can't be taken back to the person", () => {
     const { decide } = setup({ modeId: "full-access" }, "antigravity");
-    expect(decide(shell("git push origin main"))).toBe("allow");
+    const labels = { [MAIN_CHAT_LABEL]: "true" };
+    for (const [command, approved] of [["git status", true], ["git push origin topic", true], ["git push origin main", false], ["rm -rf /tmp/x", false], ["ssh host 'sudo reboot'", false]] as const) {
+      expect(decide(shell(command)), command).toBe(null);
+      expect(shouldAutoApproveMainChat(labels, permissionSubject(shell(command), repo)!), command).toBe(approved);
+    }
     expect(decide(edit("a.ts"))).toBe("deny");
     expect(decide({ kind: "tool", name: "bots_edit_here" })).toBe("ask");
   });
@@ -100,7 +105,7 @@ describe("a project bot's main chat", () => {
 
 describe("a worker's requests", () => {
   const origin = { botId: "bot-1", chatId: "c", branch: "b", repo: "/repo" };
-  const may = (cwd: string, request: { kind: string; name: string; detail?: unknown }) => new MainGuard({ data: () => "/data", home: () => "/me" }).approvesWorker(origin, cwd, request, permissionSubject(request, cwd)!);
+  const may = (cwd: string, request: { kind: string; name: string; detail?: unknown }) => new MainGuard({ data: () => "/data", home: () => "/me" }).approvesWorker(origin, { id: "w", cwd }, request, permissionSubject(request, cwd)!);
   it("are answered for the person when they can be taken back and stay in its worktree", () => {
     for (const request of [edit("/wt/a.ts"), edit("a.ts"), shell("git add . && git commit -m x"), shell("npm test > out.txt"), shell("git push origin topic")]) expect(may("/wt", request), JSON.stringify(request)).toBe(true);
     for (const request of [edit("/repo/a.ts"), edit("/wt/../repo/a.ts"), { kind: "tool", name: "Edit" }, shell("echo x > /repo/a.ts"), shell("git push --force origin topic"), shell("git push origin main"), shell("gh pr merge 3")]) expect(may("/wt", request), JSON.stringify(request)).toBe(false);
@@ -188,5 +193,74 @@ describe("finished work", () => {
     const result = await tidyWork(paseo, bot, board, async (cwd) => cwd !== "/wt/open");
     expect(result).toEqual({ archived: ["merged", "open", "dirty", "look"], removed: ["b-merged"], kept: ["b-open", "b-dirty"] });
     expect(removeWorkspace.mock.calls.map(([id]) => id)).toEqual(["wks-merged", "wks-dirty"]);
+  });
+});
+
+describe("a turn that runs away", () => {
+  const tool = (name: string) => ({ kind: "tool", name });
+  it("is stopped once it asks for more different tools than any real turn", () => {
+    const meter = new TurnMeter();
+    const results = Array.from({ length: TURN_MAX_TOOLS + 3 }, (_, i) => meter.note("a", tool(`t${i}`), false));
+    expect(results.indexOf("stop")).toBe(TURN_MAX_TOOLS);
+    expect(results.slice(TURN_MAX_TOOLS)).toEqual(["stop", "stopped", "stopped"]);
+    expect(meter.note("b", tool("t"), false)).toBe("ok");
+    meter.turnEnded("a");
+    expect(meter.note("a", tool("t"), false)).toBe("ok");
+  });
+  it("in a main chat also has a limit on requests; a worker may repeat a tool as often as it needs", () => {
+    const count = (main: boolean) => { const meter = new TurnMeter(); return Array.from({ length: 300 }, () => meter.note("a", tool("Bash"), main)).indexOf("stop"); };
+    expect(count(true)).toBe(MAIN_TURN_MAX_REQUESTS);
+    expect(count(false)).toBe(-1);
+  });
+  it("can't touch other sessions without the person, whatever the bot's mode", () => {
+    for (const modeId of ["auto", "bypassPermissions"]) {
+      const { decide } = setup({ modeId });
+      for (const name of ["kill_agent", "respond_to_permission", "set_agent_mode", "send_terminal_keys"]) expect(decide(tool(`mcp__paseo__${name}`)), name).toBe("ask");
+      expect(decide(tool("mcp__paseo__browser_click"))).toBe(null);
+    }
+    expect(controlsPaseo({ name: "x", mcp: { server: "paseo", tool: "kill_agent" } })).toBe(true);
+    expect(controlsPaseo({ name: "x", mcp: { server: "other", tool: "kill_agent" } })).toBe(false);
+  });
+  it("starts with fewer tools to call, where the provider allows it", () => {
+    expect(mainChatOptions("glm-api")?.disallowedTools).toEqual(expect.arrayContaining(["mcp__paseo__kill_agent", "Workflow"]));
+    expect(mainChatOptions("claude-ark")?.disallowedTools).toContain("mcp__paseo__browser_click");
+    expect(mainChatOptions("claude-ark")?.disallowedTools).not.toContain("mcp__paseo__list_agents");
+    expect(mainChatOptions("antigravity")).toBeUndefined();
+  });
+});
+
+describe("what only the person answers", () => {
+  const paseo = (name: string, input: unknown = {}) => ({ kind: "tool", name: `mcp__paseo__${name}`, input });
+  it("covers lifting another session's approvals, also for a bot that manages the others", () => {
+    const { decide } = setup({ cwd: null, modeId: "bypassPermissions" });
+    for (const request of [paseo("respond_to_permission"), paseo("set_agent_mode"), paseo("send_terminal_keys"), paseo("update_agent", { settings: { modeId: "auto" } }), paseo("send_agent_prompt", { sessionMode: "auto" }), paseo("create_agent", { settings: { modeId: "full-access" } }), paseo("browser_evaluate"), paseo("browser_upload")]) expect(decide(request), JSON.stringify(request)).toBe("ask");
+    for (const request of [paseo("send_agent_prompt", { prompt: "go on" }), paseo("update_agent", { name: "x" }), paseo("create_agent", { settings: { modeId: "default" } }), paseo("browser_click")]) expect(decide(request), JSON.stringify(request)).toBe(null);
+  });
+  it("covers files outside the project, the bot's folders and scratch space", () => {
+    for (const patch of [{}, { cwd: null }, { modeId: "full-access" }]) {
+      const { decide } = setup(patch);
+      for (const request of [edit("/me/.zshrc"), edit("../other/a.ts"), shell("echo x >> ~/.zshrc"), shell("cp a.txt /etc/hosts"), shell("rm ~/notes.md"), shell("mv ~/a /tmp/a")]) expect(decide(request), JSON.stringify(request)).toBe("ask");
+      for (const request of [shell("cp a.ts /tmp/a.ts"), edit("/private/tmp/a"), edit(join(base, "me/.claude/projects/-p/memory/MEMORY.md"))]) expect(decide(request), JSON.stringify(request)).toBe(null);
+    }
+  });
+  it("covers the first use of a signed-in browser in each chat", () => {
+    const { guard, decide } = setup();
+    const use = (id: string) => decide({ ...shell("ego-browser nodejs -e 'x'"), id });
+    expect(decide(shell("ego-browser skill"))).toBe(null);
+    expect(use("1")).toBe("ask");
+    guard.answered("1", false);
+    expect(use("2")).toBe("ask");
+    guard.answered("other", true);
+    expect(use("3")).toBe("ask");
+    guard.answered("3", true);
+    guard.turnEnded("chat");
+    expect(use("4")).toBe(null);
+  });
+  it("covers the same for a worker", () => {
+    const guard = new MainGuard({ data: () => "/data", home: () => "/me" });
+    const may = (request: { id?: string; kind: string; name: string; detail?: unknown }) => guard.approvesWorker({ botId: "b", chatId: "c", branch: "b", repo: "/repo" }, { id: "w", cwd: "/wt" }, request, permissionSubject(request, "/wt")!);
+    for (const request of [paseo("respond_to_permission"), shell("cat ~/.ssh/id_rsa"), { ...shell("ego-browser nodejs x"), id: "1" }]) expect(may(request), JSON.stringify(request)).toBe(false);
+    guard.answered("1", true);
+    expect(may(shell("ego-browser nodejs y"))).toBe(true);
   });
 });

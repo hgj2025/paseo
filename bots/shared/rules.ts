@@ -66,12 +66,34 @@ const IRREVERSIBLE_COMMANDS: readonly [RegExp, string][] = [
   [/(?<!['"])\b(deploy|rollback|roll-back|release|publish|promote)\b(?![/'"])/i, "deploys or releases"],
   [/\b(sudo|shutdown|reboot|mkfs|dd\s+if=)\b/, "system change"],
   [/\bcurl\b[^\n]*\s-X\s*(POST|PUT|PATCH|DELETE)\b/i, "writes to a remote service"],
+  [/\bpaseo\s+(permit\s+allow|agent\s+mode|terminal\s+send\S*)\b|\bpaseo\s[^\n]*--mode[\s=]+\S*(bypass|full|yolo|dangerous)/i, "lifts another session's approvals"],
 ];
 
-const IRREVERSIBLE_TOOL_NAMES = /(delete|remove|destroy|drop|deploy|rollback|release|publish|merge|send_?message|send_?mail|post|transfer|pay|archive)/i;
+/** Files and commands that hand over a secret. Reading one can't be taken back once it has reached a model. */
+const SECRETS: readonly RegExp[] = [
+  /\.ssh\/(?!config\b|known_hosts\b|[\w.-]*\.pub\b)[\w*]/,
+  /\bid_(rsa|dsa|ecdsa|ed25519)\b(?!\.pub)/,
+  /\.(aws\/credentials|kube\/config|docker\/config\.json|gnupg\/|netrc\b|pypirc\b|npmrc\b|git-credentials\b|credentials\.json|codex\/auth\.json|paseo\/config\.json)/,
+  /(~|\$HOME|\/(Users|home)\/[^/\s]+)\/\.claude\/settings[\w.]*\.json/,
+  /\bgh\/hosts\.yml\b/,
+  /(^|[\s/'"=<@])\.env(\.(?!example\b|sample\b|template\b)[\w-]+)?(?=$|[\s'"|;&<>)])/,
+  /[\w*-]\.(pem|p12|pfx)\b/,
+  /(^|[\s/'"])(keys|credentials|secrets?)\.(json|ya?ml|toml)\b/i,
+  /\bLibrary\/Keychains\b|\bsecurity\s+(find-(generic|internet)-password|dump-keychain)\b|\bgh\s+auth\s+token\b/,
+];
+const PATH_KEYS = /(path|file|pattern|glob|uri)s?$/i;
 
-/** Why a request looks irreversible, or null. Checked before any rule, and before a rule is saved. */
+function touchesSecret(subject: PermissionSubject): boolean {
+  const texts = subject.kind === "command" ? [subject.command]
+    : subject.input && typeof subject.input === "object" ? Object.entries(subject.input).flatMap(([key, value]) => (typeof value === "string" && PATH_KEYS.test(key) ? [value] : [])) : [];
+  return texts.some((text) => SECRETS.some((pattern) => pattern.test(text)));
+}
+
+const IRREVERSIBLE_TOOL_NAMES = /(kill|delete|remove|destroy|drop|deploy|rollback|release|publish|merge|send_?message|send_?mail|post|transfer|pay|archive)/i;
+
+/** Why a request looks irreversible (or would reveal a secret), or null. Checked before any rule, and before a rule is saved. */
 export function irreversibleReason(subject: PermissionSubject): string | null {
+  if (touchesSecret(subject)) return "may reveal a key or password";
   if (subject.kind === "command") return isSafeReadOnlyCommand(subject.command) ? null : commandReason(subject.command);
   const name = subject.tool.split(/__|\./).at(-1) ?? subject.tool;
   if (IRREVERSIBLE_TOOL_NAMES.test(name)) return `${name} changes something that can't be taken back`;
@@ -351,7 +373,7 @@ export function ruleMatches(rule: PermissionRule, subject: PermissionSubject): b
 
 /** Whether rules approve the request: never for irreversible ones (except verified read-only search commands whose query text happens to mention words like "release"). */
 export function approvedByRules(rules: readonly PermissionRule[], subject: PermissionSubject): boolean {
-  if (subject.kind === "command" && rules.some((rule) => rule.kind === "tool" && rule.tool === READ_ONLY_BASH_TOOL && withinFolder(rule.cwd, subject.cwd)) && isSafeReadOnlyCommand(subject.command)) {
+  if (subject.kind === "command" && rules.some((rule) => rule.kind === "tool" && rule.tool === READ_ONLY_BASH_TOOL && withinFolder(rule.cwd, subject.cwd)) && !touchesSecret(subject) && isSafeReadOnlyCommand(subject.command)) {
     return true;
   }
   if (irreversibleReason(subject)) return false;
