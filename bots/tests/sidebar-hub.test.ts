@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { automationRows, nextRunLabel } from "../shared/automations";
 import type { Routine } from "../shared/bot";
 import type { BotSummary, ManagedSessionSummary } from "../shared/rpc";
-import { botLatestAt, botNeedsYou, botSummaryLine, RECENT_SESSION_LIMIT, sessionTitle, splitChildSessions } from "../shared/sidebar-hub";
+import { botLatestAt, botNeedsYou, botSummaryLine, RECENT_SESSION_LIMIT, runsElsewhere, runsElsewhereNote, sessionTitle, splitChildSessions } from "../shared/sidebar-hub";
 import type { WorkItem, WorkStatus } from "../shared/work";
-import { groupWork } from "../shared/work-groups";
+import { groupWork, workItemTarget } from "../shared/work-groups";
 
 const NOW = Date.parse("2026-12-29T12:00:00.000Z");
 const hoursAgo = (hours: number) => new Date(NOW - hours * 3_600_000).toISOString();
@@ -114,5 +114,23 @@ describe("automations", () => {
     expect(nextRunLabel(new Date(2026, 11, 30, 8, 6), now)).toBe("明天 08:06");
     expect(nextRunLabel(new Date(2027, 0, 2, 9, 0), now)).toBe("周六 09:00");
     expect(nextRunLabel(new Date(2027, 0, 5, 9, 0), now)).toBe("1月5日 09:00");
+  });
+});
+
+describe("bots set to run on another host", () => {
+  it("flags only a host other than the one listing the bot", () => {
+    expect(runsElsewhere(null, "srv_mac")).toBe(false);
+    expect(runsElsewhere("srv_mac", "srv_mac")).toBe(false);
+    expect(runsElsewhere("srv_cloud", "srv_mac")).toBe(true);
+    expect(runsElsewhereNote("devbox")).toBe("运行在 devbox，此处不显示子会话");
+  });
+});
+
+describe("opening a work item", () => {
+  it("goes to its latest worker, but a question for the person goes to the main chat", () => {
+    expect(workItemTarget({ status: "doing", workers: ["w1", "w2"] })).toEqual({ kind: "agent", id: "w2" });
+    expect(workItemTarget({ status: "review", workers: ["w1"] })).toEqual({ kind: "agent", id: "w1" });
+    expect(workItemTarget({ status: "waiting_user", workers: ["w1"] })).toEqual({ kind: "main" });
+    expect(workItemTarget({ status: "todo", workers: [] })).toEqual({ kind: "main" });
   });
 });

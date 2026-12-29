@@ -379,8 +379,10 @@ export async function listAllManagedSessions(
   stewardships: readonly Stewardship[],
   reports: WorkerReports,
   recentArchived = SIDEBAR_RECENT_ARCHIVED,
+  selfHostId?: string,
 ): Promise<Record<string, ManagedSessionSummary[]>> {
-  const activeLocal = bots.filter((bot) => !bot.archived && !bot.hostId);
+  // A bot set to run on this very host is local, even though its hostId is filled in.
+  const activeLocal = bots.filter((bot) => !bot.archived && (!bot.hostId || bot.hostId === selfHostId));
   const pairs = await Promise.all(
     activeLocal.map(async (bot) => [
       bot.id,

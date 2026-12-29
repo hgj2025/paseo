@@ -379,6 +379,10 @@ describe("worker reports", () => {
       expect(Object.keys(all).sort()).toEqual(["mock", "scout"]);
       expect(all.scout!.map((s) => s.id)).toEqual(["w1", "b1"]);
       expect(all.mock).toEqual([]);
+      // A bot set to run on the very host that answers counts as local.
+      const pinnedHere = makeBot({ id: "here", name: "Here", hostId: "srv_self" });
+      const withSelf = await listAllManagedSessions(paseo, [scout, pinnedHere, remote], [], reports, undefined, "srv_self");
+      expect(Object.keys(withSelf).sort()).toEqual(["here", "scout"]);
     } finally {
       setWorkerReports(null);
       await reports.stop();

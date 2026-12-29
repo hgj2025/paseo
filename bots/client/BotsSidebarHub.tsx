@@ -11,7 +11,7 @@ import { Avatar, AvatarTheme } from "./Avatar";
 import { RenameDialog } from "./BotDialogs";
 import { useAllManagedSessions, useChatInvalidation } from "./data";
 import { hostIsOffline, relativeTime } from "../shared/sidebar";
-import { botLatestAt, botNeedsYou, botSummaryLine, sessionTitle, splitChildSessions } from "../shared/sidebar-hub";
+import { botLatestAt, botNeedsYou, botSummaryLine, runsElsewhere, runsElsewhereNote, sessionTitle, splitChildSessions } from "../shared/sidebar-hub";
 import { confirmDialog } from "./native";
 import { NewBotFlow } from "./NewBotFlow";
 import { SearchField } from "./panel/controls";
@@ -147,7 +147,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
     () => (settings.status === "ready" ? settings.values.bots.filter((bot) => showArchived || !bot.archived) : []),
     [settings, showArchived],
   );
-  const managedQuery = useAllManagedSessions(settings.status === "ready" && bots.length > 0);
+  const managedQuery = useAllManagedSessions(settings.status === "ready" && bots.length > 0, localHostId || undefined);
   const byBotId = managedQuery.data?.byBotId ?? {};
   const summaryByBotId = managedQuery.data?.summaryByBotId ?? NO_SUMMARIES;
   // Folds of older child sessions start closed and aren't saved.
@@ -421,7 +421,8 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                 const showOlder = olderOpen[bot.id] === true;
                 const visibleSessions = showOlder ? [...recentSessions, ...olderSessions] : recentSessions;
                 const repoCount = bot.repos?.length ?? 0;
-                const hostTag = bot.hostId ? (hostLabels.get(bot.hostId) ?? "远程主机") : null;
+                const elsewhere = runsElsewhere(bot.hostId, localHostId);
+                const hostTag = elsewhere ? (hostLabels.get(bot.hostId!) ?? "另一台主机") : null;
                 const repoTag =
                   repoCount > 1
                     ? `${repoCount} 仓`
@@ -470,8 +471,9 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                           {latestAt ? <Text style={[styles.timeText, { color: colors.foregroundMuted }]}>{relativeTime(latestAt)}</Text> : null}
                         </View>
                         <View style={styles.botSummaryLine}>
+                          {elsewhere && !summaryLine ? <Icon name="Info" size={11} color={colors.foregroundMuted} /> : null}
                           <Text numberOfLines={1} style={[styles.botSummary, { color: colors.foregroundMuted }]}>
-                            {summaryLine ?? "没有进行中的事"}
+                            {summaryLine ?? (elsewhere ? runsElsewhereNote(hostTag!) : "没有进行中的事")}
                           </Text>
                           {needsYou > 0 ? (
                             <View accessibilityLabel={`${needsYou} 件事需要你`} style={[styles.countBadge, { backgroundColor: `${palette.warning}26` }]}>

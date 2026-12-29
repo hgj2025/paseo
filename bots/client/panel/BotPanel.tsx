@@ -2,12 +2,13 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
-import { botProblems, type Bot, type BotGroup, type HistoryEntry, type Library } from "../../shared/bot";
+import { botProblems, remoteBotNote, type Bot, type BotGroup, type HistoryEntry, type Library } from "../../shared/bot";
+import { AutomationsSection, NeedsYouSection, useHomeBoard, WorkBoardSection } from "../HomeBoard";
 import { useBotHost, type LocalHost } from "../data";
 import { nativeTokens, useHover } from "../native";
 import { ui } from "../typography";
 import { AccessSection, ModelSection, PermissionsSection } from "./AgentSections";
-import { Alert, SearchField, useCompact } from "./controls";
+import { Alert, CardNote, SearchField, useCompact } from "./controls";
 import { IdentitySection } from "./IdentitySection";
 import { MemorySection, PlaybooksSection, SkillsSection, SoulSection } from "./KnowledgeSections";
 import { HistorySection, OverviewSection, UsageSection } from "./OverviewSections";
@@ -107,7 +108,15 @@ interface BotPanelProps extends PanelProps {
   /** The home indicator on phones. */
   bottomInset: number;
   hostHeader?: boolean;
+  /** Where a question on the work board is answered. */
+  onOpenMainChat?(): void;
 }
+
+type PanelTab = "home" | "settings";
+const PANEL_TABS: readonly { id: PanelTab; label: string }[] = [
+  { id: "home", label: "主页" },
+  { id: "settings", label: "设置" },
+];
 
 /**
  * Bot settings as Paseo's list+detail (docs/design.md §9) in its compact form: a
@@ -121,6 +130,8 @@ export function BotPanel(props: BotPanelProps) {
   const problems = botProblems(bot, host.isLocal);
   const open = section ? SECTIONS.find((entry) => entry.id === section && !entry.modal) : undefined;
   const [sheet, setSheet] = useState<SectionEntry | null>(null);
+  // Opened onto a section, it's for settings; otherwise it opens on the bot's home.
+  const [tab, setTab] = useState<PanelTab>(section ? "settings" : "home");
   const choose = (entry: SectionEntry) => (entry.modal ? setSheet(entry) : onSection(entry.id));
 
   if (open) {
@@ -146,6 +157,12 @@ export function BotPanel(props: BotPanelProps) {
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface0 }}>
       {props.hostHeader ? null : <PanelHeader colors={colors} compact={compact} title={bot.name || "未命名 Bot"} onClose={onClose} />}
+      <PanelTabs colors={colors} compact={compact} tab={tab} onTab={setTab} />
+      {tab === "home" ? (
+        <ScrollView contentContainerStyle={{ padding: 12, paddingBottom: 24 + bottomInset }}>
+          <PanelHome {...props} host={host} onOpenRoutines={() => onSection("routines")} />
+        </ScrollView>
+      ) : (
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 24 + bottomInset }}>
         <View style={{ paddingHorizontal: 8, paddingTop: 8, gap: 8 }}>
           <SearchField colors={colors} value={query} onChangeText={setQuery} placeholder="查找设置" />
@@ -171,12 +188,59 @@ export function BotPanel(props: BotPanelProps) {
           ))
         )}
       </ScrollView>
+      )}
       {sheet ? (
         <Modal title={sheet.label} open onOpenChange={(next) => !next && setSheet(null)}>
           <Modal.Content>{renderSection(sheet.id, props)}</Modal.Content>
         </Modal>
       ) : null}
     </View>
+  );
+}
+
+/** The bot home's "needs you", work board and routines, at panel width. Loads only while it's the open tab. */
+function PanelHome(props: BotPanelProps & { host: ReturnType<typeof useBotHost>; onOpenRoutines(): void }) {
+  const { colors, localHost, host } = props;
+  // A bot running elsewhere has no board or workers here.
+  if (!host.isLocal) return <CardNote colors={colors} text={remoteBotNote(localHost.label, host.label)} />;
+  return <PanelBoard {...props} />;
+}
+
+function PanelBoard({ colors, bot, localHost, onOpenChat, onOpenAgent, onOpenMainChat, onOpenRoutines }: BotPanelProps & { onOpenRoutines(): void }) {
+  const board = useHomeBoard(bot, localHost);
+  const open = { onOpenChat, onOpenAgent, onOpenMainChat };
+  return (
+    <>
+      <NeedsYouSection colors={colors} data={board} dense {...open} />
+      <WorkBoardSection colors={colors} data={board} dense {...open} />
+      <AutomationsSection colors={colors} data={board} dense onOpenRoutines={onOpenRoutines} />
+    </>
+  );
+}
+
+/** 主页 | 设置, as underlined tabs under the panel header (36 high, 48 on compact). */
+function PanelTabs({ colors, compact, tab, onTab }: { colors: Colors; compact: boolean; tab: PanelTab; onTab(tab: PanelTab): void }) {
+  return (
+    <View accessibilityRole="tablist" style={{ flexDirection: "row", gap: 4, paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+      {PANEL_TABS.map((entry) => (
+        <PanelTabButton key={entry.id} colors={colors} compact={compact} label={entry.label} selected={tab === entry.id} onPress={() => onTab(entry.id)} />
+      ))}
+    </View>
+  );
+}
+
+function PanelTabButton({ colors, compact, label, selected, onPress }: { colors: Colors; compact: boolean; label: string; selected: boolean; onPress(): void }) {
+  const { hovered, hoverProps } = useHover();
+  return (
+    <Pressable
+      accessibilityRole="tab"
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      {...hoverProps}
+      style={{ minHeight: compact ? 48 : 36, justifyContent: "center", paddingHorizontal: 8, borderBottomWidth: 2, borderBottomColor: selected ? colors.foreground : "transparent", marginBottom: -1 }}
+    >
+      <Text style={{ fontSize: ui(14), color: selected || hovered ? colors.foreground : colors.foregroundMuted }}>{label}</Text>
+    </Pressable>
   );
 }
 

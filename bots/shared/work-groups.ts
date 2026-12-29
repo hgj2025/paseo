@@ -29,3 +29,9 @@ export function groupWork(items: readonly WorkItem[], now: number = Date.now()):
   }
   return groups;
 }
+
+/** Where pressing a work item goes: its latest worker, except a question for the person, which is answered in the main chat. */
+export function workItemTarget(item: Pick<WorkItem, "status" | "workers">): { kind: "agent"; id: string } | { kind: "main" } {
+  const worker = item.workers.at(-1);
+  return item.status !== "waiting_user" && worker ? { kind: "agent", id: worker } : { kind: "main" };
+}

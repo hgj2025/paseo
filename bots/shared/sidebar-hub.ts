@@ -70,3 +70,16 @@ export function botSummaryLine(sessions: readonly ManagedSessionSummary[], summa
   const running = live.find((session) => isRunning(session.status));
   return running ? `运行中：${sessionTitle(running)}` : null;
 }
+
+/**
+ * A bot whose settings live on this host but which is set to run on another. Its chats start
+ * there, but child sessions and the work board are only tracked for bots on their own host,
+ * so the sidebar says so instead of showing an empty bot.
+ */
+export function runsElsewhere(botHostId: string | null | undefined, selfHostId: string): boolean {
+  return !!botHostId && botHostId !== selfHostId;
+}
+
+export function runsElsewhereNote(hostLabel: string): string {
+  return `运行在 ${hostLabel}，此处不显示子会话`;
+}

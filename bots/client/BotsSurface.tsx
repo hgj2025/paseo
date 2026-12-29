@@ -773,6 +773,10 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           // On phones the panel covers the chat.
           if (layout.compact && !routed) setPanel({ open: false, section: panel.section });
         }}
+        onOpenMainChat={() => {
+          select({ botId: selectedBot.id, chatId: null, main: true });
+          if (layout.compact && !routed) setPanel({ open: false, section: panel.section });
+        }}
         onOpenAgent={(() => {
           const openAgent = navigation?.openAgent;
           const botHost = resolveHost(selectedBot.hostId);

@@ -15,7 +15,7 @@ import { scrollIntoView } from "../../web";
 import { content, contentLine, ui } from "../../typography";
 import { ToolCallDetailsContent } from "./details";
 import { useRevealedText } from "./reveal";
-import type { StreamRow, TurnFooterInfo } from "./model";
+import { workedForLabel, type StreamRow, type TurnFooterInfo } from "./model";
 import { PlanCard } from "./PlanCard";
 import { ConnectCard } from "./ConnectCard";
 import { ProposalCard } from "./ProposalCard";
@@ -93,6 +93,8 @@ export function RowContent({ row, context, compactBottom }: { row: StreamRow; co
       return <SpeakMessage colors={colors} text={row.text} />;
     case "tool-group":
       return <ToolActivityGroup row={row} context={context} />;
+    case "turn-work":
+      return <TurnWork row={row} context={context} />;
     case "todo":
       return <TodoListCard colors={colors} items={row.items} activity={row.activity} />;
     case "notification":
@@ -364,6 +366,41 @@ function ToolActivityGroup({ row, context }: { row: Extract<StreamRow, { kind: "
   );
 }
 
+/** A finished turn's work in one line, "工作了 12 秒", opening to its steps and interim replies. */
+function TurnWork({ row, context }: { row: Extract<StreamRow, { kind: "turn-work" }>; context: RowContext }) {
+  // A find or bookmark that lands on the fold or inside it opens it.
+  const target = context.highlightKey ?? null;
+  const targeted = target !== null && (target === row.key || row.rows.some((inner) => inner.key === target));
+  const [open, setOpen] = useState(targeted);
+  useEffect(() => { if (targeted) setOpen(true); }, [targeted]);
+  const { colors } = context;
+  const steps = row.rows.reduce((count, inner) => count + (inner.kind === "tool-group" ? inner.tools.length : inner.kind === "assistant" ? 0 : 1), 0);
+  const failed = row.rows.some((inner) => inner.kind === "tool" && inner.status === "failed");
+  const label = workedForLabel(row.durationMs);
+  return (
+    <View style={{ paddingVertical: 4, gap: open ? 6 : 0 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${label}，${steps} 步`}
+        accessibilityState={{ expanded: open }}
+        aria-expanded={open}
+        onPress={() => setOpen((value) => !value)}
+        style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 32, alignSelf: "flex-start" }}
+      >
+        <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
+        <Text style={{ fontSize: METADATA_SIZE, color: colors.foregroundMuted }}>{label}</Text>
+        {steps ? <Text style={{ fontSize: METADATA_SIZE, color: colors.foregroundMuted }}>{`· ${steps} 步`}</Text> : null}
+        {failed ? <Icon name="CircleAlert" size={13} color={colors.statusDanger} /> : null}
+      </Pressable>
+      {open ? (
+        <View style={{ marginLeft: 7, paddingLeft: 16, borderLeftWidth: 1, borderLeftColor: colors.border }}>
+          {row.rows.map((inner) => <RowContent key={inner.key} row={inner} context={context} compactBottom={false} />)}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 /** Reasoning renders as Paseo's "Thinking" tool call, paced like assistant text. */
 const ThoughtRow = memo(function ThoughtRow({ colors, compact, text, loading }: { colors: Colors; compact: boolean; text: string; loading: boolean }) {
   const revealed = useRevealedText(text, loading ? "streaming" : "complete");
@@ -463,6 +500,18 @@ function compactionLabel(status: "loading" | "completed", trigger?: "auto" | "ma
 const CompactionMarker = memo(function CompactionMarker({ colors, status, trigger, preTokens }: { colors: Colors; status: "loading" | "completed"; trigger?: "auto" | "manual"; preTokens?: number }) {
   return <Marker colors={colors} icon={status === "loading" ? <Spinner color="#a1a1aa" /> : <Icon name="Scissors" size={12} color="#a1a1aa" />} label={compactionLabel(status, trigger, preTokens)} />;
 });
+
+/** Above the first message that came in since the chat was last open. */
+export function NewMessagesLine({ colors }: { colors: Colors }) {
+  const tokens = nativeTokens(colors);
+  return (
+    <View accessibilityRole="text" accessibilityLabel="新消息" style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH, alignSelf: "center", paddingHorizontal: 8, flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8 }}>
+      <View style={{ flex: 1, height: 1, backgroundColor: tokens.borderAccent }} />
+      <Text style={{ fontSize: METADATA_SIZE, color: colors.foregroundMuted }}>新消息</Text>
+      <View style={{ flex: 1, height: 1, backgroundColor: tokens.borderAccent }} />
+    </View>
+  );
+}
 
 /** A line across the chat with what happened at that point. */
 function Marker({ colors, icon, label }: { colors: Colors; icon: ReactNode; label: string }) {

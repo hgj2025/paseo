@@ -157,14 +157,14 @@ export function useManagedSessions(host: BotHost, botId: string) {
 }
 
 /** Child sessions and one-line summaries across all active local bots for the embedded sidebar cockpit. */
-export function useAllManagedSessions(enabled = true) {
+export function useAllManagedSessions(enabled = true, selfHostId?: string) {
   const listAll = useRpc(allManagedSessionsRpc);
   return useQuery({
-    queryKey: ["paseo-bots", "all-managed-sessions"],
+    queryKey: ["paseo-bots", "all-managed-sessions", selfHostId ?? ""],
     enabled,
     refetchInterval: 5_000,
     queryFn: async (): Promise<{ byBotId: Record<string, ManagedSessionSummary[]>; summaryByBotId: Record<string, BotSummary> }> => {
-      const result = await listAll({});
+      const result = await listAll(selfHostId ? { selfHostId } : {});
       return { byBotId: result.byBotId, summaryByBotId: result.summaryByBotId ?? {} };
     },
   });

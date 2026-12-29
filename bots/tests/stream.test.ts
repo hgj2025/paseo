@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildRows, chatKeyboardDismissMode, deriveTurnTiming, findRows, gapBetween, groupToolRows, layoutStream, mergeEntries, parseWorkerUpdate, retainLayout, withPendingRows, type StreamEntry, type StreamRow } from "../client/chat/stream/model";
+import { buildRows, chatKeyboardDismissMode, deriveTurnTiming, findRows, foldTurns, gapBetween, groupToolRows, latestTimestamp, layoutStream, mergeEntries, newMessagesKey, parseWorkerUpdate, retainLayout, withPendingRows, workedForLabel, type StreamEntry, type StreamRow } from "../client/chat/stream/model";
 import { addPending, confirmedPending, discardPending, promotePending, readPending, releaseStarted, removePending, unconfirmedPending, type PendingMessage } from "../client/chat/pending-messages";
 import {
   areQuestionsAnswered,
@@ -349,6 +349,73 @@ describe("find in chat", () => {
     const matched = findRows(items, "invoice").map((index) => items[index]!.row.kind);
     expect(matched).toEqual(["user", "assistant"]);
     expect(findRows(items, "")).toEqual([]);
+  });
+});
+
+describe("turn folds", () => {
+  const read = (at: number) => tool("Read", { type: "read", filePath: "/a" }, {}, at);
+
+  it("folds a finished turn's steps and interim replies above its final reply", () => {
+    const rows = foldTurns(buildRows([user("q", 0), entry({ type: "reasoning", text: "hm" }, { at: 1000 }), read(2000), assistant("checking", 3000), read(4000), assistant("done", 12_000)], false), false);
+    expect(rows.map((row) => row.kind)).toEqual(["user", "turn-work", "assistant"]);
+    const fold = rows[1] as Extract<StreamRow, { kind: "turn-work" }>;
+    expect(fold.rows.map((row) => row.kind)).toEqual(["thought", "tool", "assistant", "tool"]);
+    expect(fold.durationMs).toBe(12_000);
+    expect(fold.key).toBe(`work:${fold.rows[0]!.key}`);
+    expect((rows[2] as Extract<StreamRow, { kind: "assistant" }>).text).toBe("done");
+  });
+
+  it("leaves the running turn open and folds the ones before it", () => {
+    const rows = foldTurns(buildRows([user("q1", 0), read(1000), assistant("a1", 2000), user("q2", 3000), read(4000), assistant("partial", 5000)], true), true);
+    expect(rows.map((row) => row.kind)).toEqual(["user", "turn-work", "assistant", "user", "tool", "assistant"]);
+  });
+
+  it("doesn't fold a turn without a final reply or with only interim text", () => {
+    expect(foldTurns(buildRows([user("q", 0), read(1000)], false), false).map((row) => row.kind)).toEqual(["user", "tool"]);
+    expect(foldTurns(buildRows([user("q", 0), assistant("one", 1000), assistant("two", 2000)], false), false).map((row) => row.kind)).toEqual(["user", "assistant", "assistant"]);
+  });
+
+  it("keeps proposals, sign-ins, plans and notices out of the fold", () => {
+    const plan = entry({ type: "tool_call", callId: "plan", name: "plan", status: "completed", error: null, detail: { type: "plan", text: "Step 1" } }, { at: 1500 });
+    const notice = entry({ type: "error", message: "rate limited" }, { at: 1700 });
+    const rows = foldTurns(buildRows([user("q", 0), read(1000), plan, notice, assistant("done", 2000)], false), false);
+    expect(rows.map((row) => row.kind)).toEqual(["user", "turn-work", "tool", "notification", "assistant"]);
+  });
+
+  it("says how long the fold worked, and the footer stops repeating it", () => {
+    const rows = foldTurns(buildRows([user("q", 0), read(1000), assistant("done", 75_000)], false), false);
+    expect(layoutStream(rows, false).auxiliaryFooter).toMatchObject({ copy: "done", durationMs: null, completedAt: 75_000 });
+    expect(workedForLabel(12_400)).toBe("工作了 12 秒");
+    expect(workedForLabel(75_000)).toBe("工作了 1 分 15 秒");
+    expect(workedForLabel(120_000)).toBe("工作了 2 分钟");
+    expect(workedForLabel(3_900_000)).toBe("工作了 1 小时 5 分");
+    expect(workedForLabel(null)).toBe("工作过程");
+  });
+
+  it("finds text inside a fold by the fold row", () => {
+    const items = layoutStream(foldTurns(buildRows([user("q", 0), read(1000), assistant("found the needle", 1500), read(1800), assistant("done", 2000)], false), false), false).items;
+    expect(findRows(items, "needle").map((index) => items[index]!.row.kind)).toEqual(["turn-work"]);
+  });
+});
+
+describe("new messages line", () => {
+  const rows = buildRows([user("q", 1000), assistant("a", 2000), user("q2", 5000), assistant("a2", 6000)], false);
+
+  it("goes above the first row that came in between the last visit and this one", () => {
+    expect(newMessagesKey(rows, 2000, 6000)).toBe(rows[2]!.key);
+    expect(newMessagesKey(rows, 500, 6000)).toBe(rows[0]!.key);
+  });
+
+  it("is absent on a first visit, with nothing new, or for rows that arrive while the chat is open", () => {
+    expect(newMessagesKey(rows, null, 6000)).toBeNull();
+    expect(newMessagesKey(rows, 6000, 6000)).toBeNull();
+    const later = [...rows, ...buildRows([user("while open", 9000)], false)];
+    expect(newMessagesKey(later, 6000, 6000)).toBeNull();
+  });
+
+  it("records the newest timeline row, ignoring messages still being sent", () => {
+    expect(latestTimestamp(withPendingRows(rows, [{ messageId: "m", text: "x", sentAt: 99_000 }]))).toBe(6000);
+    expect(latestTimestamp([])).toBeNull();
   });
 });
 

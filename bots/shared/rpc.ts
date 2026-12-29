@@ -485,7 +485,10 @@ export type BotSummary = z.infer<typeof BotSummarySchema>;
 /** Managed child sessions grouped by botId across all active bots on this host (for sidebar cockpit). */
 export const allManagedSessionsRpc = defineRpc({
   name: "bots.managed-sessions.all",
-  input: z.object({}),
+  input: z.object({
+    /** The host the asking client knows this daemon as; a bot set to run on it counts as local. Older hosts ignore it. */
+    selfHostId: z.string().optional(),
+  }),
   output: z.object({
     byBotId: z.record(z.string(), z.array(ManagedSessionSummarySchema)),
     /** Absent from hosts with an older plugin. */

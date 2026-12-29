@@ -407,10 +407,10 @@ export default function contribute(server: PluginServerContext) {
     if (!bot) return { sessions: [] };
     return { sessions: await listManagedSessions(context.paseo, bot, bots, await stewardships.list(), reports) };
   });
-  server.handle(allManagedSessionsRpc, async (_input, context) => {
+  server.handle(allManagedSessionsRpc, async ({ selfHostId }, context) => {
     attach(context);
     const bots = await host.bots();
-    const byBotId = await listAllManagedSessions(context.paseo, bots, await stewardships.list(), reports);
+    const byBotId = await listAllManagedSessions(context.paseo, bots, await stewardships.list(), reports, undefined, selfHostId);
     const summaryByBotId = await summarizeBots(context.paseo, bots, byBotId, board);
     return { byBotId, summaryByBotId };
   });
