@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { z } from "zod";
 import { cleanSessionTitle } from "../../shared/workers";
 import { listWorkers, startWorker, workerSummary, type WorkerReports, type WorkerSummary } from "../workers";
+import type { PaseoApi } from "../paseo";
 import { defineTool, type ToolCaller } from "./mcp";
 import { currentWorkBoard } from "./work";
 
@@ -91,13 +92,28 @@ export const checkWorkerTool = defineTool({
   },
 });
 
+/**
+ * A follow-up for a busy worker waits in line behind its turn; one sent now would steer or replace it.
+ * Behind other queued follow-ups it waits too, so they arrive in order.
+ */
+async function sendOrQueue(paseo: PaseoApi, workerId: string, busy: boolean, entry: { botId: string; chatId: string; message: string }): Promise<string | null> {
+  const ahead = workerReports ? (await workerReports.queued(workerId)).length : 0;
+  if (!busy && !ahead) return null;
+  if (!workerReports) throw new Error("That worker is still working. Its result will come to this chat; send the follow-up after that.");
+  const place = await workerReports.enqueue(workerId, entry);
+  if (!busy) await workerReports.flushQueue(paseo, workerId);
+  const why = busy ? "it's still working, so this goes to it as soon as its current turn ends" : "earlier follow-ups go first, one turn each";
+  return `Queued for worker ${workerId}${place > 1 ? ` (${place} in line)` : ""}: ${why}. Don't send it again. Its result will come to this chat.`;
+}
+
 export const messageWorkerTool = defineTool({
   name: "message_worker",
-  description: "Send one of your idle workers or tracked child sessions a follow-up, such as review feedback or an answer to its question. The result comes back to this chat.",
+  description: "Send one of your workers or tracked child sessions a follow-up on the task it has, such as review feedback or an answer to its question; an unrelated task goes to a new worker. If it's still working, the follow-up is queued and sent when its current turn ends, in order. The result comes back to this chat.",
   input: z.object({ worker_id: z.string().min(1).max(200), message: z.string().min(1).max(20_000) }),
   available: local,
-  async run({ worker_id, message }, { bot, host }) {
+  async run({ worker_id, message }, { bot, agentId, host }) {
     const paseo = host.requirePaseo();
+    const entry = { botId: bot.id, chatId: agentId, message };
     const worker = await workerSummary(paseo, bot.id, worker_id);
     if (worker) {
       // Closing its work item archived it; it can go on while its folder is still there.
@@ -105,8 +121,8 @@ export const messageWorkerTool = defineTool({
         if (!existsSync(worker.cwd)) throw new Error("That worker's worktree is gone. Start a new one.");
         await (paseo.agents.ref(worker_id) as unknown as { unarchive(): Promise<void> }).unarchive();
       }
-      // Sending to a busy session would steer or replace its turn; wait for its report instead.
-      if (worker.status === "running" || worker.status === "initializing") throw new Error("That worker is still working. Its result will come to this chat; send the follow-up after that.");
+      const queued = await sendOrQueue(paseo, worker_id, worker.status === "running" || worker.status === "initializing", entry);
+      if (queued) return queued;
       await paseo.agents.ref(worker_id).send(message);
       await currentWorkBoard()?.resumed(bot.id, worker_id).catch((error: unknown) => console.error("paseo-bots: couldn't update the work board", error));
       return `Sent to worker ${worker_id}. Its result will come to this chat.`;
@@ -115,7 +131,8 @@ export const messageWorkerTool = defineTool({
     if (!watch || watch.botId !== bot.id) throw new Error("That isn't one of your workers.");
     const agent = (await paseo.agents.ref(worker_id).refresh().catch(() => null))?.agent;
     if (!agent || agent.archivedAt) throw new Error("That session is archived.");
-    if (agent.status === "running" || agent.status === "initializing") throw new Error("That worker is still working. Its result will come to this chat; send the follow-up after that.");
+    const queued = await sendOrQueue(paseo, worker_id, agent.status === "running" || agent.status === "initializing", entry);
+    if (queued) return queued;
     await paseo.agents.ref(worker_id).send(message);
     return `Sent to session ${worker_id}. Its result will come to this chat.`;
   },
