@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Bot } from "../shared/bot";
 import { CHANNEL_LABEL } from "../shared/channels";
 import { ROUTINE_LABEL } from "../shared/chat";
-import { editedFile, workerMayRun, writtenPaths } from "../shared/coordination";
+import { workerMayRun } from "../shared/coordination";
 import { drivesSignedInBrowser, personOnly } from "../shared/person-only";
 import { withinFolder, type PermissionSubject } from "../shared/rules";
 import { pluginDataPath } from "./bot-home";
@@ -15,12 +15,13 @@ const SCRATCH = () => [tmpdir(), "/tmp", `/private${tmpdir()}`, "/private/tmp"];
 
 /**
  * Answers a scheduled or manual routine run's requests in the person's place.
- * Nobody watches a run, so it gets what a worker gets: anything that can be
- * taken back and that writes, as far as can be seen, only in its workspace
- * (its folder, the bot's folders and repositories, the bot's notes and /tmp).
- * Deleting or writing anywhere else, irreversible steps and requests only the
- * person may answer still ask. A webhook's run carries an outsider's words, so
- * it keeps the narrower unattended rules (MainGuard.approvesUnattended).
+ * Nobody watches a run, so it is judged exactly as a worker is: by
+ * workerMayRun, with the run's workspace (its folder, the bot's folder and
+ * repositories, the bot's own folder and /tmp) as the worker's folder. What
+ * counts as needing the person, and any switch for it, lives there and nowhere
+ * here. Requests only the person may answer still ask. A webhook's run carries
+ * an outsider's words, so it keeps the narrower unattended rules
+ * (MainGuard.approvesUnattended).
  */
 export function approvesRoutine(
   bot: Bot,
@@ -34,13 +35,12 @@ export function approvesRoutine(
   const routine = bot.routines.find((entry) => entry.id === routineId);
   if (!routine || routine.schedule.kind === "webhook") return false;
   if (personOnly(request) || drivesSignedInBrowser(subject)) return false;
+  return workerMayRun(request, subject, null, { scratch: routineWorkspace(bot, chat.cwd, paths), home: paths.home() });
+}
+
+/** The folders a routine run works in. A folder holding the whole home folder (a run started in ~ or /) is no workspace. */
+export function routineWorkspace(bot: Bot, cwd: string, paths: { data: () => string; home: () => string } = { data: pluginDataPath, home: homedir }): string[] {
   const home = paths.home();
-  const own = join(paths.data(), "shared", "Bots", bot.id);
-  // Skills and agent settings change what the bot does later, so they aren't notes.
-  const written = subject.kind === "command" ? writtenPaths(subject.command, subject.cwd, home) : [editedFile(request, subject, home)].filter((path): path is string => path !== null);
-  if (written.some((path) => withinFolder(own, path) && /\/(\.[^/]+|skills)(\/|$)/i.test(path.slice(own.length)))) return false;
-  // A folder holding the whole home folder (a chat started in ~ or /) is no workspace.
-  const folders = [chat.cwd, bot.cwd ?? "", ...bot.repos.map((repo) => repo.path.trim())].filter((folder) => folder.startsWith("/") && !withinFolder(folder, home));
-  const workspace = [own, ...folders, ...SCRATCH()];
-  return workerMayRun(request, subject, null, { scratch: workspace, home });
+  const folders = [cwd, bot.cwd ?? "", ...bot.repos.map((repo) => repo.path.trim())].filter((folder) => folder.startsWith("/") && !withinFolder(folder, home));
+  return [join(paths.data(), "shared", "Bots", bot.id), ...folders, ...SCRATCH()];
 }

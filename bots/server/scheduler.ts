@@ -100,7 +100,7 @@ export interface WebhookEvent {
 }
 
 /** Without this a run plans steps that need an approval, then waits for one until it times out. */
-const UNATTENDED = "[From Paseo: nobody is watching this run. Reading, changes inside your workspace, your own notes and files under /tmp need no approval; deleting or writing elsewhere and steps that can't be undone do. A step waiting for approval is skipped after 15 minutes; then carry on without it, and list what you left out in your answer.]";
+const UNATTENDED = "[From Paseo: nobody is watching this run. Most steps need no approval; deleting outside your workspace and publishing (pushing to main, tagging, releasing) do. A step waiting for approval is skipped after 15 minutes; then carry on without it, and list what you left out in your answer.]";
 
 /** The prompt a run sends; a webhook's event follows the instructions as marked, untrusted data (OpenMausBot's eventPrompt). */
 export function runPrompt(routine: Routine, event?: WebhookEvent): string {

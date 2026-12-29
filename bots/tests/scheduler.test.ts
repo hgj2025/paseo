@@ -573,11 +573,26 @@ describe("routine run approvals", () => {
     expect(await may(shell("git -C /work/app tag --sort=-creatordate --list 'v1.7*'"))).toBe(true);
   });
 
-  it("changes its workspace, its notes and /tmp, and asks before anything else", async () => {
+  it("changes its workspace, its notes and /tmp, and asks before deleting outside it or publishing", async () => {
     for (const path of [`${own}/MEMORY.md`, `${own}/memory/log/2026-12-29.md`, `${own}/reports/daily.md`, "/tmp/review.md", "/work/app/notes.md"]) expect(await may(edit(path)), path).toBe(true);
     expect(await may(shell("rm /work/app/old.log"))).toBe(true);
-    for (const path of [`${own}/skills/x/SKILL.md`, `${own}/.claude/settings.json`, "/data/shared/Bots/bot-2/MEMORY.md", "/me/.zshrc", "/other/repo/a.ts"]) expect(await may(edit(path)), path).toBe(false);
-    for (const command of ["rm /other/repo/a.ts", "mv /me/notes.md /tmp/", "git push --force origin main", "rm -rf /work/app"]) expect(await may(shell(command)), command).toBe(false);
+    for (const command of ["rm /other/repo/a.ts", "git push origin main", "git push --force origin topic"]) expect(await may(shell(command)), command).toBe(false);
+  });
+
+  it("decides exactly as a worker in the same workspace would", async () => {
+    const { routineWorkspace } = await import("../server/routine-approvals");
+    const { workerMayRun } = await import("../shared/coordination");
+    const { permissionSubject } = await import("../shared/rules");
+    const requests = [
+      edit("/me/.zshrc"), edit("/other/repo/a.ts"), edit(`${own}/skills/x/SKILL.md`), edit("/work/app/a.ts"),
+      shell("mv /me/notes.md /tmp/"), shell("curl -X PUT https://prod.example.com/config"), shell("ssh ny 'docker restart xgate'"),
+      shell("git tag v1.8.0"), shell("rm -rf /work/app"), shell("python3 /tmp/a.py"), tool("mcp__paseo__create_agent"),
+    ];
+    const scratch = routineWorkspace(bot, own, paths);
+    for (const request of requests) {
+      const subject = permissionSubject(request, own)!;
+      expect(await may(request), JSON.stringify(request)).toBe(workerMayRun(request, subject, null, { scratch, home: "/me" }));
+    }
   });
 
   it("leaves approvals, webhook runs, channels and other chats to the person", async () => {
@@ -587,6 +602,6 @@ describe("routine run approvals", () => {
     expect(await may(edit("/tmp/a.md"), { "paseo-bots.routine": "r", "paseo-bots.channel": "c" })).toBe(false);
     expect(await may(edit("/tmp/a.md"), {})).toBe(false);
     // A run started in the home folder doesn't get all of it as its workspace.
-    expect(await may(edit("/me/.zshrc"), { "paseo-bots.routine": "r" }, "/me")).toBe(false);
+    expect(await may(shell("rm /me/notes.md"), { "paseo-bots.routine": "r" }, "/me")).toBe(false);
   });
 });
