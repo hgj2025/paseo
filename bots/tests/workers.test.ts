@@ -8,7 +8,7 @@ import { listAllManagedSessions, listManagedSessions, startWorker, WorkerReports
 import { BOT_LABEL } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
 import { ASKED_BY_LABEL } from "../shared/handoff";
-import { cleanSessionTitle, protectedBranch, pullRequestUrl, validBranch, WORKER_LABEL, WORKER_METADATA, workerBranch, workerPrompt } from "../shared/workers";
+import { cleanSessionTitle, IN_PLACE_BRANCH, protectedBranch, pullRequestUrl, validBranch, WORKER_LABEL, WORKER_METADATA, workerBranch, workerPrompt } from "../shared/workers";
 import { fakeHost, makeBot } from "./helpers";
 
 let temporary: string;
@@ -139,9 +139,14 @@ describe("worker reports", () => {
       stranger: { labels: { [WORKER_LABEL]: "other" }, status: "idle" },
     };
     const send = vi.fn(async (_id: string, _text: string, _options?: unknown) => {});
+    const archive = vi.fn(async (id: string) => {
+      agents[id]!.archivedAt = "2026-12-29T00:00:00Z";
+      return { archivedAt: "2026-12-29T00:00:00Z" };
+    });
     const paseo = { agents: { ref: (id: string) => ({
       refresh: async () => (agents[id] ? { agent: { id, title: id, cwd: "/w", updatedAt: "now", pendingPermissions: [], metadata: {}, ...agents[id] } } : null),
       send: (text: string, options?: unknown) => send(id, text, options),
+      archive: () => archive(id),
       timeline: { refetch: async () => ({ entries: [
         { turnId: "t0", item: { type: "assistant_message", text: "old" } },
         { turnId: "t1", item: { type: "assistant_message", text: "Done. Tests pass. https://github.com/acme/web/pull/7" } },
@@ -151,8 +156,76 @@ describe("worker reports", () => {
     const reports = new WorkerReports(host, join(temporary, name));
     const origin = { botId: "scout", chatId: "chat", branch: "bots/scout/x", repo: "/r" };
     const event = { agent: { id: "worker", title: "Fix login", metadata: { [WORKER_METADATA]: origin } }, turnId: "t1", outcome: { kind: "completed" as const } };
-    return { host, agents, send, paseo, reports, event };
+    return { host, agents, send, archive, paseo, reports, event };
   }
+
+  function inPlace(f: ReturnType<typeof fixture>) {
+    const origin = { botId: "scout", chatId: "chat", branch: IN_PLACE_BRANCH, repo: "/r" };
+    f.agents.worker!.metadata = { [WORKER_METADATA]: origin };
+    return { ...f.event, agent: { ...f.event.agent, metadata: { [WORKER_METADATA]: origin } } };
+  }
+
+  it("archives a read-only worker once its findings land in the bot chat, and keeps a code worker", async () => {
+    const f = fixture("in-place");
+    const event = inPlace(f);
+    await f.reports.finished(event, f.paseo);
+    // The chat is busy: nothing delivered, so the worker stays.
+    expect(f.archive).not.toHaveBeenCalled();
+    f.agents.chat!.status = "idle";
+    await f.reports.retry();
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.archive).toHaveBeenCalledExactlyOnceWith("worker");
+    await f.reports.retry();
+    expect(f.archive).toHaveBeenCalledOnce();
+
+    const branch = fixture("branch-kept");
+    branch.agents.chat!.status = "idle";
+    branch.agents.worker!.metadata = branch.event.agent.metadata;
+    await branch.reports.finished(branch.event, branch.paseo);
+    expect(branch.send).toHaveBeenCalledOnce();
+    expect(branch.archive).not.toHaveBeenCalled();
+    await f.reports.stop();
+    await branch.reports.stop();
+  });
+
+  it("keeps a read-only worker when its report can't be delivered, it failed, or it's busy again", async () => {
+    const unknown = fixture("in-place-unknown");
+    unknown.agents.chat!.status = "idle";
+    unknown.send.mockRejectedValueOnce(new Error("agent_request_outcome_unknown"));
+    await unknown.reports.finished(inPlace(unknown), unknown.paseo);
+    expect(unknown.send).toHaveBeenCalledOnce();
+    expect(unknown.archive).not.toHaveBeenCalled();
+
+    const gone = fixture("in-place-gone");
+    gone.agents.chat = { labels: { [BOT_LABEL]: "scout" }, status: "idle", archivedAt: "2026-12-28T00:00:00Z" };
+    await gone.reports.finished(inPlace(gone), gone.paseo);
+    expect(gone.send).not.toHaveBeenCalled();
+    expect(gone.archive).not.toHaveBeenCalled();
+
+    const thrown = fixture("in-place-throws");
+    thrown.agents.chat!.status = "idle";
+    thrown.send.mockRejectedValueOnce(new Error("socket closed"));
+    await expect(thrown.reports.finished(inPlace(thrown), thrown.paseo)).rejects.toThrow("socket closed");
+    expect(thrown.archive).not.toHaveBeenCalled();
+    // The report waits on disk and lands later; only then does the worker go.
+    await thrown.reports.retry();
+    expect(thrown.send).toHaveBeenCalledTimes(2);
+    expect(thrown.archive).toHaveBeenCalledOnce();
+
+    const failed = fixture("in-place-failed");
+    failed.agents.chat!.status = "idle";
+    await failed.reports.finished({ ...inPlace(failed), outcome: { kind: "failed", error: { message: "boom" } } }, failed.paseo);
+    expect(failed.send).toHaveBeenCalledOnce();
+    expect(failed.archive).not.toHaveBeenCalled();
+
+    const busy = fixture("in-place-busy");
+    busy.agents.chat!.status = "idle";
+    busy.agents.worker!.pendingPermissions = [{ name: "Bash" }];
+    await busy.reports.finished(inPlace(busy), busy.paseo);
+    expect(busy.send).toHaveBeenCalledOnce();
+    expect(busy.archive).not.toHaveBeenCalled();
+    for (const entry of [unknown, gone, thrown, failed, busy]) await entry.reports.stop();
+  });
 
   it("waits for the asking chat to be idle, then reports once with the pull request", async () => {
     const f = fixture("idle");

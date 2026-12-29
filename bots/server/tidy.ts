@@ -46,7 +46,12 @@ export async function tidyWork(paseo: PaseoApi, bot: Bot, board: WorkBoard, merg
     if (agent.status === "running" || agent.status === "initializing" || agent.pendingPermissions?.length) continue;
     const title = agent.title?.trim() || id;
     if (!agent.archivedAt) {
-      await paseo.agents.ref(id).archive();
+      // One session that won't archive doesn't keep the others on the sidebar; it's tried again next time.
+      const archived = await paseo.agents.ref(id).archive().then(() => true, (error: unknown) => {
+        console.error(`paseo-bots: couldn't archive worker ${id}`, error);
+        return false;
+      });
+      if (!archived) continue;
       result.archived.push(title);
     }
     const origin = workerOrigin(agent.metadata);

@@ -8,7 +8,8 @@ import { startWorkerTool } from "../server/tools/workers";
 import { WorkBoard } from "../server/work-board";
 import { startWorker, WorkerReports } from "../server/workers";
 import { BOT_LABEL, promptSections } from "../shared/bot";
-import { WORKER_METADATA } from "../shared/workers";
+import { MAIN_CHAT_LABEL } from "../shared/chat";
+import { WORKER_LABEL, WORKER_METADATA } from "../shared/workers";
 import { fakeHost, makeBot } from "./helpers";
 
 let temporary: string;
@@ -120,6 +121,48 @@ describe("workers on the board", () => {
     expect(text).toContain("## Other (id other)\n- [todo] Ship docs");
     expect(text).not.toContain("Remote");
     await expect(listWorkTool.run({ all_bots: true }, f.caller(makeBot({ id: "lead", contactBots: "off" })))).rejects.toThrow("isn't allowed");
+  });
+
+  it("archives an item's own worker sessions when it's done or dropped, and nothing else", async () => {
+    const host = fakeHost([makeBot({ id: "lead", name: "Lead" })]);
+    const agents: Record<string, { labels: Record<string, string>; archivedAt?: string | null }> = {
+      w1: { labels: { [WORKER_LABEL]: "lead" } },
+      w2: { labels: { [WORKER_LABEL]: "lead" } },
+      gone: { labels: { [WORKER_LABEL]: "lead" }, archivedAt: "2026-12-28T00:00:00Z" },
+      foreign: { labels: { [WORKER_LABEL]: "other" } },
+      main: { labels: { [BOT_LABEL]: "lead", [MAIN_CHAT_LABEL]: "true" } },
+      routine: { labels: { [BOT_LABEL]: "lead" } },
+      broken: { labels: { [WORKER_LABEL]: "lead" } },
+    };
+    const archive = vi.fn(async (id: string) => {
+      if (id === "broken") throw new Error("daemon said no");
+      agents[id]!.archivedAt = "2026-12-29T00:00:00Z";
+      return { archivedAt: "2026-12-29T00:00:00Z" };
+    });
+    host.attach({ agents: { ref: (id: string) => ({
+      refresh: async () => (agents[id] ? { agent: { id, title: id, status: "idle", ...agents[id] } } : null),
+      archive: () => archive(id),
+    }) } } as never);
+    const caller = { bot: makeBot({ id: "lead" }), agentId: "main", host, relay: null as never };
+    const [done, dropped, open] = await board.add("lead", [{ title: "Done" }, { title: "Dropped" }, { title: "Open" }]);
+    // "broken" first: a session that won't archive doesn't stop the rest.
+    for (const id of ["broken", "w1", "gone", "foreign", "main", "routine", "missing"]) await board.assign("lead", id, { workId: done!.id });
+    await board.assign("lead", "w2", { workId: dropped!.id });
+
+    await updateWorkTool.run({ id: open!.id, status: "review", note: "looking" }, caller);
+    expect(archive).not.toHaveBeenCalled();
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const text = await updateWorkTool.run({ id: done!.id, status: "done", note: "tests pass" }, caller);
+    error.mockRestore();
+    expect(text).toContain("[done]");
+    expect(text).toContain("Archived sessions: w1.");
+    expect(archive.mock.calls.map(([id]) => id).sort()).toEqual(["broken", "w1"]);
+    for (const id of ["main", "routine", "foreign"]) expect(agents[id]!.archivedAt, id).toBeUndefined();
+    expect(agents.w2!.archivedAt).toBeUndefined();
+
+    await updateWorkTool.run({ id: dropped!.id, status: "dropped" }, caller);
+    expect(agents.w2!.archivedAt).toBe("2026-12-29T00:00:00Z");
   });
 
   it("changes only the calling bot's items", async () => {

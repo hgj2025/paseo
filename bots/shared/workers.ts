@@ -24,6 +24,14 @@ export function workerOrigin(metadata: Record<string, unknown> | null | undefine
   return parsed.success ? parsed.data : null;
 }
 
+/** The branch an in_place worker records: it works in the project's own folder, not a worktree. */
+export const IN_PLACE_BRANCH = "（原目录）";
+
+/** A read-only worker: it looks and reports, so nothing follows up on it once its report lands. */
+export function isInPlaceWorker(origin: Pick<WorkerOrigin, "branch"> | null | undefined): boolean {
+  return origin?.branch === IN_PLACE_BRANCH;
+}
+
 /** The last pull or merge request URL in a text. */
 export function pullRequestUrl(text: string): string | null {
   const matches = text.match(/https?:\/\/[^\s)>\]"'`]+\/(?:pull|pulls|merge_requests|-\/merge_requests)\/\d+/g);
