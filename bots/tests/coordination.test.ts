@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { ApprovalLog, describeRequest, sessionKind } from "../server/approval-log";
+import { ApprovalLog, describeRequest, redactCredentials, sessionKind } from "../server/approval-log";
 import { readHandover } from "../server/handover";
 import { MainGuard } from "../server/main-guard";
 import { isMerged, tidyWork } from "../server/tidy";
@@ -351,11 +351,38 @@ describe("the approval log", () => {
     await log.flushed();
     const [auto, asked, answer, ...rest] = lines(dir);
     expect(rest).toEqual([]);
-    expect(auto).toMatchObject({ time: now().toISOString(), botId: "bot-1", agentId: "w1", session: "worker", tool: "Bash", decision: "allow", decided_by: "worker" });
+    expect(auto).toMatchObject({ botId: "bot-1", agentId: "w1", session: "worker", tool: "Bash", decision: "allow", decided_by: "worker" });
     expect(auto!.summary).toContain("Bearer [redacted]");
     expect((auto!.summary as string).length).toBeLessThanOrEqual(300);
     expect(asked).toMatchObject({ session: "main", decision: "ask", reason: "runs a command on another machine" });
     expect(answer).toMatchObject({ agentId: "c1", summary: "ssh ny 'docker restart xgate'", decision: "allow", decided_by: "person", requestId: "r1" });
+  });
+  it("files a line under the local date, and writes the same local time on it", async () => {
+    const dir = join(base, "approvals-late");
+    const late = new Date(2026, 11, 29, 23, 30, 5, 7);
+    const log = new ApprovalLog({ dir: () => dir, now: () => late });
+    log.record({ botId: "b", agentId: "a", session: "chat", tool: "Bash", summary: "ls", decision: "allow", decided_by: "bot-rule", reason: null });
+    await log.flushed();
+    const [line] = lines(dir);
+    expect(line!.time).toMatch(/^2026-12-29T23:30:05\.007[+-]\d{2}:\d{2}$/);
+    expect(new Date(line!.time as string).getTime()).toBe(late.getTime());
+  });
+  it("takes credentials out of what it logs", () => {
+    const cases: [string, string][] = [
+      ["PGPASSWORD=hunter2hunter2 psql -h db", "PGPASSWORD=[redacted] psql -h db"],
+      ["sshpass -p 'S3cr3t!pass' ssh host ls", "sshpass -p [redacted] ssh host ls"],
+      ["mysql -uroot -pS3cr3tPass", "mysql -uroot -p[redacted]"],
+      ["curl -u admin:S3cr3tPass https://x", "curl -u admin:[redacted] https://x"],
+      ["git clone https://bob:glpat-AbCdEf1234567890xyz@gitlab.com/x", "git clone https://bob:[redacted]@gitlab.com/x"],
+      ["curl -H 'Authorization: token abcdef0123456789abcdef' https://x", "curl -H 'Authorization: token [redacted]' https://x"],
+      ["curl -H 'Authorization: abc123' -H 'X-Api-Key: k123' https://x", "curl -H 'Authorization: [redacted]' -H 'X-Api-Key: [redacted]' https://x"],
+      ["export OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx DB_SECRET='a b'", "export OPENAI_API_KEY=[redacted] DB_SECRET=[redacted]"],
+      ["app --api-key s3cr3t --password=hunter2 run", "app --api-key [redacted] --password=[redacted] run"],
+      ["ssh -p 22 host 'mkdir -p /tmp/x'", "ssh -p 22 host 'mkdir -p /tmp/x'"],
+    ];
+    for (const [text, logged] of cases) expect(redactCredentials(text), text).toBe(logged);
+    expect(describeRequest({ name: "Bash" }, permissionSubject(shell("PGPASSWORD=hunter2 psql"), repo)).summary).toBe("PGPASSWORD=[redacted] psql");
+    expect(describeRequest({ name: "x" }, { kind: "tool", tool: "x", input: { password: "hunter2", user: "a" }, cwd: repo }).summary).toBe('{"password":"[redacted]","user":"a"}');
   });
   it("never fails the request when it can't write", async () => {
     const file = join(base, "not-a-folder");

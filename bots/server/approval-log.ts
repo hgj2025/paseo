@@ -8,7 +8,8 @@ import type { PermissionSubject } from "../shared/rules";
 import { pluginDataPath } from "./bot-home";
 
 // One JSON line per permission decision about a bot's session, in
-// approvals/YYYY-MM-DD.jsonl under the plugin's data folder: what the hook
+// approvals/YYYY-MM-DD.jsonl under the plugin's data folder (the local date;
+// each line's time is local too, with its offset): what the hook
 // answered, what it left to the person, and what the person then said. A
 // write that fails is logged and dropped; it never holds up the answer.
 
@@ -41,8 +42,43 @@ export function sessionKind(labels: Record<string, string> | null): SessionKind 
   return "chat";
 }
 
+/** What a credential looks like in a command line, beyond the token shapes redactSecrets knows. Log only: the person still sees requests in full. */
+const CREDENTIALS: readonly [RegExp, string][] = [
+  // https://user:token@host
+  [/(:\/\/[^\s/:@]+:)[^\s/@]+@/g, "$1[redacted]@"],
+  // Authorization: token x, X-Api-Key: x, PRIVATE-TOKEN: x
+  [/(\bAuthorization\s*:\s*)(?:(Bearer|Basic|token|Bot|Digest|ApiKey)\s+)?[^\s'",]+/gi, "$1$2 [redacted]"],
+  [/(\b[\w-]*(?:api[-_]?key|token|secret|password)[\w-]*\s*:\s*)[^\s'",{}]+/gi, "$1[redacted]"],
+  // curl -u user:pass
+  [/(\s(?:-u|--user)(?:\s+|=)?(['"]?)[^\s:'"]+:)[^\s'"]+/g, "$1[redacted]"],
+  // sshpass -p pass, mysql -ppass
+  [/(\bsshpass\b[^\n;|&]*?\s-p\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/g, "$1[redacted]"],
+  [/(\b(?:mysql|mariadb|mysqldump|mysqladmin)\b[^\n;|&]*?\s(?:-p|--password=))("[^"]*"|'[^']*'|[^\s;|&]+)/g, "$1[redacted]"],
+  // --password x, --api-key=x
+  [/(--[\w-]*(?:password|passwd|token|secret|api-?key)[\w-]*(?:=|\s+))("[^"]*"|'[^']*'|[^\s;|&]+)/gi, "$1[redacted]"],
+  // PGPASSWORD=x, OPENAI_API_KEY=x, "password": "x"
+  [/(\b\w*(?:PASS|PASSWORD|PASSWD|TOKEN|SECRET|KEY)\w*=)("[^"]*"|'[^']*'|\S+)/gi, "$1[redacted]"],
+  [/("[\w-]*(?:password|passwd|token|secret|api_?key)[\w-]*"\s*:\s*)"[^"]*"/gi, '$1"[redacted]"'],
+];
+
+/** A command or tool input with credentials taken out, for the log. */
+export function redactCredentials(text: string): string {
+  let redacted = redactSecrets(text);
+  for (const [pattern, replacement] of CREDENTIALS) redacted = redacted.replace(pattern, replacement);
+  return redacted.replace(/: {2}\[redacted\]/g, ": [redacted]");
+}
+
+/** Local time with its offset, so the file a line lands in matches the time on the line. */
+function localTime(now: Date): { day: string; time: string } {
+  const pad = (value: number, size = 2) => String(value).padStart(size, "0");
+  const day = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const offset = -now.getTimezoneOffset();
+  const zone = `${offset >= 0 ? "+" : "-"}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
+  return { day, time: `${day}T${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.${pad(now.getMilliseconds(), 3)}${zone}` };
+}
+
 function cut(text: string): string {
-  const line = redactSecrets(text).replace(/\s+/g, " ").trim();
+  const line = redactCredentials(text).replace(/\s+/g, " ").trim();
   return line.length > SUMMARY_CHARS ? `${line.slice(0, SUMMARY_CHARS - 1)}…` : line;
 }
 
@@ -75,8 +111,8 @@ export class ApprovalLog {
   record(entry: Omit<ApprovalEntry, "time">): void {
     try {
       const now = this.options.now?.() ?? new Date();
-      const line = `${JSON.stringify({ time: now.toISOString(), ...entry })}\n`;
-      const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+      const { day, time } = localTime(now);
+      const line = `${JSON.stringify({ time, ...entry })}\n`;
       const dir = this.dir();
       if (entry.decision === "ask" && entry.requestId) {
         const { decision: _decision, decided_by: _by, reason: _reason, ...pending } = entry;
