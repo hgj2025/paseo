@@ -43,6 +43,7 @@ function routineMeta(routine: Routine, run: RoutineRun | undefined, next: Date |
   const when = relativeTime(run?.startedAt);
   if (!run) parts.push("Never run");
   else if (run.status === "failed") parts.push(`Failed ${when}: ${run.error ?? "unknown error"}`);
+  else if (run.status === "partial") parts.push(`Partly done ${when}: ${run.error ?? "some steps were skipped"}`);
   else if (run.status === "canceled") parts.push(`Stopped ${when}`);
   else if (run.status === "skipped-busy") parts.push(`Skipped ${when}, still working`);
   else if (run.status === "skipped-missed") parts.push(`Missed ${when}`);
@@ -55,7 +56,7 @@ const ROUTINES_KEY = ["paseo-bots", "routines"];
 const UPCOMING = 6;
 const UPCOMING_DAYS = 7;
 const RECENT = 10;
-const RUN_LABELS: Record<RoutineRun["status"], string> = { running: "Running", succeeded: "Done", failed: "Failed", canceled: "Stopped", "skipped-busy": "Skipped, still working", "skipped-missed": "Missed" };
+const RUN_LABELS: Record<RoutineRun["status"], string> = { running: "Running", succeeded: "Done", partial: "Partly done", failed: "Failed", canceled: "Stopped", "skipped-busy": "Skipped, still working", "skipped-missed": "Missed" };
 const TRIGGER_LABELS: Record<RoutineRun["trigger"], string> = { schedule: "on schedule", manual: "run by you", webhook: "from its webhook" };
 
 /** "Today 09:00", "Tomorrow 09:00" or "Mon, Sep 28 09:00". */

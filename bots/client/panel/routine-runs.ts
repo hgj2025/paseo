@@ -28,6 +28,7 @@ export function routineStopNotice(result: StopRunResult): { message: string; var
   switch (result.run.status) {
     case "canceled": return { message: result.sessionReopened ? "Run stopped. Its conversation was reopened; its schedule is unchanged." : "Run stopped. Its schedule is unchanged.", variant: "success" };
     case "succeeded": return { message: "This run already finished successfully. Its schedule is unchanged." };
+    case "partial": return { message: `This run already finished, skipping steps nobody approved${result.run.error ? `: ${result.run.error}` : "."}` };
     case "failed": return { message: `This run already failed${result.run.error ? `: ${result.run.error}` : "."}`, variant: "error" };
     case "skipped-busy":
     case "skipped-missed": return { message: "This run was skipped; there is no active turn to stop." };

@@ -12,6 +12,7 @@ type Colors = PluginTheme["colors"];
 const STATUS: Record<RunCard["status"], { label: string; variant: BadgeVariant }> = {
   running: { label: "Running", variant: "muted" },
   succeeded: { label: "Done", variant: "success" },
+  partial: { label: "Partly done", variant: "warning" },
   failed: { label: "Failed", variant: "error" },
   canceled: { label: "Stopped", variant: "muted" },
   "skipped-busy": { label: "Skipped", variant: "muted" },
@@ -38,7 +39,15 @@ export function RoutineRunCard({ colors, card, onOpenChat }: { colors: Colors; c
         <StatusBadge colors={colors} label={status.label} variant={status.variant} />
       </View>
       <Text style={{ color: colors.foregroundMuted, fontSize: ui(13) }}>{`${new Date(card.scheduledFor).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} · ${TRIGGER[card.trigger]} · ${relativeTime(card.scheduledFor)}`}</Text>
-      {card.output || card.error ? (
+      {card.status === "running" && card.waitingFor ? (
+        <Text style={{ color: colors.statusWarning, fontSize: ui(14), lineHeight: 20 }}>{`Waiting for your approval: ${card.waitingFor}. Open the run to answer; it skips this step if nobody does.`}</Text>
+      ) : null}
+      {card.status === "partial" ? (
+        <>
+          {card.output ? <Text numberOfLines={6} style={{ color: colors.foreground, fontSize: ui(14), lineHeight: 20 }}>{card.output}</Text> : null}
+          {card.error ? <Text style={{ color: colors.statusWarning, fontSize: ui(13), lineHeight: 18 }}>{card.error}</Text> : null}
+        </>
+      ) : card.output || card.error ? (
         <Text numberOfLines={6} style={{ color: card.error ? colors.statusDanger : colors.foreground, fontSize: ui(14), lineHeight: 20 }}>
           {card.error ?? card.output}
         </Text>
