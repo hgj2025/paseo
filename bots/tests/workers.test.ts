@@ -138,6 +138,10 @@ describe("worker reports", () => {
       worker: { labels: { [WORKER_LABEL]: "scout" }, status: "idle" },
       stranger: { labels: { [WORKER_LABEL]: "other" }, status: "idle" },
     };
+    const timeline = [
+      { turnId: "t0", item: { type: "assistant_message", text: "old" } },
+      { turnId: "t1", item: { type: "assistant_message", text: "Done. Tests pass. https://github.com/acme/web/pull/7" } },
+    ];
     const send = vi.fn(async (_id: string, _text: string, _options?: unknown) => {});
     const archive = vi.fn(async (id: string) => {
       agents[id]!.archivedAt = "2026-12-29T00:00:00Z";
@@ -147,16 +151,13 @@ describe("worker reports", () => {
       refresh: async () => (agents[id] ? { agent: { id, title: id, cwd: "/w", updatedAt: "now", pendingPermissions: [], metadata: {}, ...agents[id] } } : null),
       send: (text: string, options?: unknown) => send(id, text, options),
       archive: () => archive(id),
-      timeline: { refetch: async () => ({ entries: [
-        { turnId: "t0", item: { type: "assistant_message", text: "old" } },
-        { turnId: "t1", item: { type: "assistant_message", text: "Done. Tests pass. https://github.com/acme/web/pull/7" } },
-      ] }) },
+      timeline: { refetch: async () => ({ entries: [...timeline] }) },
     }) } } as never;
     host.attach(paseo);
     const reports = new WorkerReports(host, join(temporary, name));
     const origin = { botId: "scout", chatId: "chat", branch: "bots/scout/x", repo: "/r" };
     const event = { agent: { id: "worker", title: "Fix login", metadata: { [WORKER_METADATA]: origin } }, turnId: "t1", outcome: { kind: "completed" as const } };
-    return { host, agents, send, archive, paseo, reports, event };
+    return { host, agents, send, archive, paseo, reports, event, timeline };
   }
 
   function inPlace(f: ReturnType<typeof fixture>) {
@@ -224,7 +225,35 @@ describe("worker reports", () => {
     await busy.reports.finished(inPlace(busy), busy.paseo);
     expect(busy.send).toHaveBeenCalledOnce();
     expect(busy.archive).not.toHaveBeenCalled();
-    for (const entry of [unknown, gone, thrown, failed, busy]) await entry.reports.stop();
+    const running = fixture("in-place-running");
+    running.agents.chat!.status = "idle";
+    running.agents.worker!.status = "running";
+    await running.reports.finished(inPlace(running), running.paseo);
+    expect(running.send).toHaveBeenCalledOnce();
+    expect(running.archive).not.toHaveBeenCalled();
+
+    const unnamed = fixture("in-place-no-turn");
+    unnamed.agents.chat!.status = "idle";
+    await unnamed.reports.finished({ ...inPlace(unnamed), turnId: null }, unnamed.paseo);
+    expect(unnamed.send).toHaveBeenCalledOnce();
+    expect(unnamed.archive).not.toHaveBeenCalled();
+    for (const entry of [unknown, gone, thrown, failed, busy, running, unnamed]) await entry.reports.stop();
+  });
+
+  it("keeps a read-only worker when a report lands late, after the person followed up", async () => {
+    const f = fixture("in-place-stale");
+    // Turn t1 finishes while the bot chat is busy, so its report waits.
+    await f.reports.finished(inPlace(f), f.paseo);
+    expect(f.send).not.toHaveBeenCalled();
+    // The person sends the worker more to do; that turn has finished too by the time the chat is free.
+    f.timeline.push({ turnId: "t2", item: { type: "user_message", text: "also check the other branch" } as never }, { turnId: "t2", item: { type: "assistant_message", text: "Checked." } });
+    f.agents.chat!.status = "idle";
+    await f.reports.retry();
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.send.mock.calls[0]![2]).toMatchObject({ messageId: expect.stringContaining("bots-worker-") });
+    expect(f.archive).not.toHaveBeenCalled();
+    expect(f.agents.worker!.archivedAt).toBeUndefined();
+    await f.reports.stop();
   });
 
   it("waits for the asking chat to be idle, then reports once with the pull request", async () => {
