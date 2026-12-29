@@ -1,16 +1,18 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { ApprovalLog, describeRequest, redactCredentials, sessionKind } from "../server/approval-log";
+import { ApprovalLog, describeRequest, redactCredentials, scriptsField, sessionKind } from "../server/approval-log";
+import { readLocalScript } from "../server/script-files";
 import { readHandover } from "../server/handover";
 import { MainGuard } from "../server/main-guard";
 import { isMerged, tidyWork } from "../server/tidy";
 import { WorkBoard } from "../server/work-board";
 import { BOT_LABEL, promptSections } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
-import { handoverText, LOOKUPS_PER_TURN, MAIN_CHAT_MAX_TOKENS, mainChatIsFull, writtenPaths } from "../shared/coordination";
+import { handoverText, isMemoryPath, LOOKUPS_PER_TURN, MAIN_CHAT_MAX_TOKENS, mainChatIsFull, workerMayRun, writtenPaths } from "../shared/coordination";
 import { askingModeId } from "../shared/model-choice";
 import { controlsPaseo, MAIN_TURN_MAX_REQUESTS, mainChatOptions, TURN_MAX_TOOLS, TurnMeter } from "../shared/runaway";
 import { permissionSubject, shouldAutoApproveMainChat } from "../shared/rules";
@@ -49,6 +51,11 @@ describe("files a command writes", () => {
     expect(paths("perl -pi -e 's/a/b/' f.ts")).toEqual(["/p/f.ts"]);
     expect(paths("ls | tee ~/log.txt")).toEqual(["/me/log.txt"]);
     expect(paths("git -C sub apply fix.diff")).toEqual(["/p/sub"]);
+  });
+  it("counts every file an in-place edit names", () => {
+    expect(paths("perl -pi -e 's/a/b/' a.md /etc/hosts")).toEqual(["/p/a.md", "/etc/hosts"]);
+    expect(paths("sed -i -e 's/a/b/' -e 's/c/d/' a.md b.md")).toEqual(["/p/a.md", "/p/b.md"]);
+    expect(paths("sed -i.bak 's/a/b/' a.md")).toEqual(["/p/a.md"]);
   });
   it("doesn't mistake reading for writing", () => {
     for (const command of ["npm test 2>&1 | tail -5", "ls >/dev/null 2>/dev/null", "grep -rn '=> x' . | head", "echo \"a > b\"", "sed -n '1,20p' a.ts", "awk '$1 > 3' f", "git log --oneline", "grep -i foo a"]) expect(paths(command), command).toEqual([]);
@@ -334,6 +341,45 @@ describe("a chat nobody is watching", () => {
     const others: Record<string, string>[] = [{}, { "paseo-bots.channel": "c" }, { ...routine, "paseo-bots.channel": "c" }];
     for (const labels of others) expect(may(labels, edit("/tmp/a"))).toBe(false);
     expect(may(routine, { kind: "tool", name: "mcp__paseo__respond_to_permission" })).toBe(false);
+  });
+});
+
+describe("an agent's or bot's own memory", () => {
+  const home = "/me";
+  const agent = `${home}/.paseo/claude-oracle/projects/-Users-me-code-app/memory`;
+  const bot = `${home}/.paseo/plugin-data/paseo-bots/shared/Bots/bot-1`;
+  const run = (text: string, cwd = "/w") => workerMayRun({ name: "Bash" }, { kind: "command", command: text, cwd }, "/w", { scratch: ["/tmp"], home });
+  it("names the memory folders and nothing beside them", () => {
+    for (const path of [`${agent}/MEMORY.md`, `${agent}/notes/a.md`, `${bot}/MEMORY.md`, `${bot}/memory/a.md`]) expect(isMemoryPath(path, home), path).toBe(true);
+    for (const path of [agent, `${home}/.paseo/claude-oracle/projects/x/settings.json`, `${bot}/SOUL.md`, `${bot}/memory`, `${home}/.paseo/config.json`, "/etc/MEMORY.md"]) expect(isMemoryPath(path, home), path).toBe(false);
+  });
+  it("lets a worker edit its memory in place, and asks for anything else", () => {
+    for (const text of [
+      `cd ${agent} && perl -pi -e 's/^- \\[old\\]\\(a\\.md\\).*$/- [new](a.md) — ~\\/x/' MEMORY.md`, `sed -i '' 's/a/b/' ${agent}/MEMORY.md`, `printf 'x' > ${agent}/note.md`, `echo hi >> ${bot}/MEMORY.md`, `ls | tee ${bot}/memory/n.md`,
+    ]) expect(run(text), text).toBe(true);
+    for (const text of [
+      `rm ${agent}/MEMORY.md`, `mv /tmp/x ${agent}/MEMORY.md`, `cp /tmp/x ${bot}/memory/a.md`, `perl -pi -e 'system("id")' ${agent}/MEMORY.md`, `perl -pi -e 's/a/b/e' ${agent}/MEMORY.md`, `perl -pi fix.pl ${agent}/MEMORY.md`,
+      `sed -i '1e id' ${agent}/MEMORY.md`, `sed -i 's/a/b/w /etc/x' ${agent}/MEMORY.md`, `perl -pi -e 's/a/b/' /etc/hosts ${agent}/MEMORY.md`, `echo x > ${bot}/SOUL.md`, `echo x > ${agent}/../../other/x`,
+    ]) expect(run(text), text).toBe(false);
+  });
+});
+
+describe("local scripts read for a check", () => {
+  it("reads only the user's own text files, and logs the sha256 of what it read", () => {
+    const dir = join(base, "scripts");
+    mkdirSync(dir, { recursive: true });
+    const write = (name: string, content: string | Buffer, mode = 0o644) => { const path = join(dir, name); writeFileSync(path, content); execFileSync("chmod", [mode.toString(8), path]); return path; };
+    const ok = write("ok.sh", "uptime\n");
+    expect(readLocalScript(ok)).toBe("uptime\n");
+    expect(scriptsField({ kind: "command", command: `ssh ny 'bash -s' < ${ok}`, cwd: "/w" })).toEqual({ scripts: [{ path: ok, sha256: createHash("sha256").update("uptime\n").digest("hex"), bytes: 7 }] });
+    expect(scriptsField({ kind: "command", command: "ssh ny 'bash -s' < /elsewhere.sh", cwd: "/w" })).toEqual({});
+    expect(readLocalScript(write("loose.sh", "uptime\n", 0o666))).toBeNull();
+    expect(readLocalScript(write("binary.sh", Buffer.from([0x75, 0x00, 0x70])))).toBeNull();
+    expect(readLocalScript(write("latin1.sh", Buffer.from([0xff, 0xfe, 0x41])))).toBeNull();
+    expect(readLocalScript(write("big.sh", "a".repeat(300 * 1024)))).toBeNull();
+    expect(readLocalScript(join(dir, "missing.sh"))).toBeNull();
+    expect(readLocalScript(dir)).toBeNull();
+    expect(readLocalScript("relative.sh")).toBeNull();
   });
 });
 

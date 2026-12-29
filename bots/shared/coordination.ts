@@ -2,6 +2,7 @@ import { botToolName, supportsToolGrants } from "./bot-tools";
 import type { Bot } from "./bot";
 import { localCopyDestination } from "./remote";
 import { irreversibleReason, withinFolder, type PermissionSubject } from "./rules";
+import { sedEffects, sedScripts } from "./shell-read-only";
 
 // What keeps a project bot's main chat small: it hands changes and long
 // digging to workers, and starts over once it has grown too long.
@@ -98,25 +99,64 @@ export function shellWords(command: string): string[] {
  * on track, it isn't a sandbox.
  */
 export function writtenPaths(command: string, cwd: string, home: string): string[] {
-  const targets: string[] = [];
+  return writes(command, cwd, home).map((write) => write.path);
+}
+
+/** An in-place edit (`sed -i`, a `perl -pi` substitution, `>`, `tee`) or anything else that writes, like a delete or a copy. */
+type WriteKind = "edit" | "other";
+
+/** A perl -e script that only substitutes text: `s/a/b/g`, without the `e` flag that runs the replacement as code. */
+const PERL_SUBSTITUTION = /^\s*s([^\w\s])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[gimsxr]*\s*;?\s*$/s;
+
+/** The files `perl` or `sed` would change in place, and whether that's only a text edit; null when it doesn't edit in place. */
+function inPlaceEdits(program: string, args: readonly string[]): { files: string[]; kind: WriteKind } | null {
+  if (!args.some((arg) => /^(-[a-zA-Z0-9]*i|--in-place)/.test(arg))) return null;
+  if (program === "sed") {
+    const parsed = sedScripts(args);
+    if (!parsed) return { files: ["."], kind: "other" };
+    const scripts = new Set(parsed.scripts.map((script) => script.index));
+    const files = args.filter((arg, i) => arg !== "" && !scripts.has(i) && !arg.startsWith("-") && !/^(-l|--line-length)$/.test(args[i - 1] ?? "") && !/^(-e|--expression|-f|--file)$/.test(args[i - 1] ?? ""));
+    const plain = !parsed.scriptFile && parsed.scripts.every((script) => { const effects = sedEffects(script.text); return effects !== null && !effects.runs && !effects.writes.length; });
+    return { files: files.length ? files : ["."], kind: plain ? "edit" : "other" };
+  }
+  const scripts: string[] = [];
+  const files: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "-e" || arg === "-E") { scripts.push(args[++i] ?? ""); continue; }
+    if (/^-[a-zA-Z0-9]*[eE]$/.test(arg) && !arg.startsWith("--")) { scripts.push(args[++i] ?? ""); continue; }
+    if (arg.startsWith("-")) continue;
+    files.push(arg);
+  }
+  // Without -e the first word is a script file, which this doesn't read.
+  if (!scripts.length) return { files: files.length ? files : ["."], kind: "other" };
+  return { files: files.length ? files : ["."], kind: scripts.every((script) => PERL_SUBSTITUTION.test(script)) ? "edit" : "other" };
+}
+
+function writes(command: string, cwd: string, home: string): { path: string; kind: WriteKind }[] {
+  const targets: { path: string; kind: WriteKind }[] = [];
   let folder = cwd;
   let segment: string[] = [];
-  const add = (path: string) => { if (!path.startsWith("/dev/")) targets.push(resolvePath(folder, path, home)); };
+  const add = (path: string, kind: WriteKind = "other") => { if (!path.startsWith("/dev/")) targets.push({ path: resolvePath(folder, path, home), kind }); };
   const close = () => {
     const [program, ...args] = segment;
     segment = [];
     if (!program) return;
     const plain = args.filter((arg) => !arg.startsWith("-"));
     if (program === "cd" && plain[0]) folder = resolvePath(folder, plain[0], home);
-    else if (program === "tee") plain.forEach(add);
+    else if (program === "tee") plain.forEach((path) => add(path, "edit"));
     else if (program === "patch") add(".");
-    else if (program === "rm") plain.forEach(add);
+    else if (program === "rm") plain.forEach((path) => add(path));
     // A move also takes the original away.
-    else if (program === "mv") plain.forEach(add);
+    else if (program === "mv") plain.forEach((path) => add(path));
     else if (program === "cp" || program === "ln") { if (plain.length > 1) add(plain.at(-1)!); }
     // A copy to another machine is caught as remote (see remoteReason); one from there lands here.
     else if (localCopyDestination(program, plain) !== null) add(localCopyDestination(program, plain)!);
-    else if ((program === "sed" || program === "perl") && args.some((arg) => /^(-[a-zA-Z]*i|--in-place)/.test(arg))) add(plain.at(-1) ?? ".");
+    else if ((program === "sed" || program === "perl") && inPlaceEdits(program, args)) {
+      // Every file named, not just the last: `perl -pi -e … MEMORY.md /etc/hosts` changes both.
+      const edits = inPlaceEdits(program, args)!;
+      for (const file of edits.files) add(file, edits.kind);
+    }
     else if (program === "git") {
       const at = args[0] === "-C" ? 2 : 0;
       if (args[at] === "apply" || args[at] === "am") add(at ? args[1]! : ".");
@@ -127,7 +167,7 @@ export function writtenPaths(command: string, cwd: string, home: string): string
     const word = all[i]!;
     if (word === ";") close();
     else if (word === ">&") i++;
-    else if (word === ">") { const target = all[++i]; if (target && target !== ";") add(target); }
+    else if (word === ">") { const target = all[++i]; if (target && target !== ";") add(target, "edit"); }
     else segment.push(word);
   }
   close();
@@ -136,9 +176,27 @@ export function writtenPaths(command: string, cwd: string, home: string): string
 
 /** The files a request would write, as absolute paths, as far as can be seen. */
 function targets(request: EditRequest, subject: PermissionSubject, home: string): string[] {
-  if (subject.kind === "command") return writtenPaths(subject.command, subject.cwd, home);
+  return targetWrites(request, subject, home).map((write) => write.path);
+}
+
+function targetWrites(request: EditRequest, subject: PermissionSubject, home: string): { path: string; kind: WriteKind }[] {
+  if (subject.kind === "command") return writes(subject.command, subject.cwd, home);
   const path = editedPath(request);
-  return path === null ? [] : [resolvePath(subject.cwd, path, home)];
+  return path === null ? [] : [{ path: resolvePath(subject.cwd, path, home), kind: "edit" }];
+}
+
+/**
+ * Where agents and bots keep their own memory: an agent's
+ * ~/.paseo/claude-oracle/projects/<project>/memory/, and a bot's
+ * ~/.paseo/plugin-data/paseo-bots/shared/Bots/<bot>/MEMORY.md and memory/.
+ */
+export function isMemoryPath(path: string, home: string): boolean {
+  const under = (root: string) => (path.startsWith(root) ? path.slice(root.length).split("/") : null);
+  const agent = under(`${home}/.paseo/claude-oracle/projects/`);
+  if (agent) return agent.length >= 3 && Boolean(agent[0]) && agent[1] === "memory" && agent.slice(2).every(Boolean);
+  const bot = under(`${home}/.paseo/plugin-data/paseo-bots/shared/Bots/`);
+  if (bot) return Boolean(bot[0]) && ((bot.length === 2 && bot[1] === "MEMORY.md") || (bot.length >= 3 && bot[1] === "memory" && bot.slice(2).every(Boolean)));
+  return false;
 }
 
 /** The one file a request to an editing tool would write; null for commands, other tools and edits that don't say where. */
@@ -171,7 +229,9 @@ export function projectEdit(
 export function workerMayRun(request: EditRequest, subject: PermissionSubject, folder: string | null, project: { scratch: readonly string[]; home: string }): boolean {
   if (irreversibleReason(subject)) return false;
   if (subject.kind !== "command" && editedPath(request) === "") return false;
-  return targets(request, subject, project.home).every((entry) => [...(folder ? [folder] : []), ...project.scratch].some((root) => withinFolder(root, entry)));
+  const roots = [...(folder ? [folder] : []), ...project.scratch];
+  // Its own memory notes may be edited in place too; deleting, moving or copying over them still asks.
+  return targetWrites(request, subject, project.home).every((write) => roots.some((root) => withinFolder(root, write.path)) || (write.kind === "edit" && isMemoryPath(write.path, project.home)));
 }
 
 /** Whether a refused command's reason reaches the model; elsewhere a refusal reads as the person saying no. */
