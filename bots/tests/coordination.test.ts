@@ -84,7 +84,7 @@ describe("a project bot's main chat", () => {
   it("in a mode that runs freely still leaves what can't be taken back to the person", () => {
     const { decide } = setup({ modeId: "full-access" }, "antigravity");
     const labels = { [MAIN_CHAT_LABEL]: "true" };
-    for (const [command, approved] of [["git status", true], ["git push origin topic", true], ["git push origin main", false], ["rm -rf /tmp", false], ["ssh host 'sudo reboot'", false], ["ssh ny 'docker restart xgate'", false], ["ssh ny 'tail /srv/app.log'", true], ["docker logs caddy", false], ["docker inspect app", false]] as const) {
+    for (const [command, approved] of [["git status", true], ["git push origin topic", true], ["git push origin main", false], ["rm -rf /tmp", false], ["ssh host 'sudo reboot'", false], ["ssh ny 'docker restart xgate'", false], ["ssh ny 'tail /srv/app.log'", true], ["docker logs caddy", true], ["docker inspect app", true], ["ssh ny 'docker restart xgate' && curl -X PUT http://x", false]] as const) {
       expect(decide(shell(command)), command).toBe(null);
       expect(shouldAutoApproveMainChat(labels, permissionSubject(shell(command), repo)!), command).toBe(approved);
     }
@@ -113,7 +113,7 @@ describe("a worker's requests", () => {
   });
   it("on another machine are answered only when the remote command reads", () => {
     for (const cwd of ["/repo", "/wt"]) {
-      for (const command of ["ssh ny 'docker ps'", "ssh ny 'ls /srv | head'", "ssh -t ny -- tail -n 50 /srv/app.log", "ssh -p 22 deploy@ny cat /srv/app.log | grep error", "ssh a 'ssh b uptime'"]) expect(may(cwd, shell(command)), command).toBe(command !== "ssh ny 'docker ps'" && command !== "ssh a 'ssh b uptime'");
+      for (const command of ["ssh ny 'docker ps'", "ssh ny 'ls /srv | head'", "ssh -t ny -- tail -n 50 /srv/app.log", "ssh -p 22 deploy@ny cat /srv/app.log | grep error", "ssh a 'ssh b uptime'", "ssh ny 'sudo python3 -' <<'PY'\nimport json\nprint(1)\nPY", "ssh ny 'grep KEY /opt/x/.env'"]) expect(may(cwd, shell(command)), command).toBe(true);
       for (const command of [
         "ssh ny 'docker restart xgate'",
         "ssh ny python3 -c 'import sqlite3; sqlite3.connect(\"x.db\").execute(\"UPDATE t SET a=1\")'",
@@ -133,6 +133,21 @@ describe("a worker's requests", () => {
         "rsync -a ny:/srv/www/ /wt/www/",
         "DOCKER_HOST=ssh://ny docker restart app",
       ]) expect(may(cwd, shell(command)), command).toBe(false);
+    }
+  });
+  it("keep scratch files in the temp folders and run scripts from there without asking", () => {
+    const write = (path: string) => ({ kind: "tool", name: "Write", detail: { type: "write", filePath: path } });
+    for (const cwd of ["/repo", "/wt"]) {
+      for (const request of [
+        write("/tmp/check.py"),
+        shell("cat > /tmp/check.py <<'EOF'\nimport sqlite3\nprint('before deploy: release notes')\nEOF\npython3 /tmp/check.py"),
+        shell("cat > /tmp/notes.md <<'EOF'\nrun make deploy, then DELETE FROM old rows\nEOF"),
+        shell("python3 /tmp/check.py --since 1h > /tmp/out.txt"),
+        shell("mkdir -p $TMPDIR/scan && rg -n foo . > $TMPDIR/scan/hits.txt"),
+        shell("bash /tmp/report.sh | tee /tmp/report.log"),
+      ]) expect(may(cwd, request), JSON.stringify(request)).toBe(true);
+      // The worktree check still holds, and what runs is still looked at.
+      for (const request of [write("/repo2/a.py"), shell("cat > /tmp/x.sh <<'EOF'\nrm -rf /srv\nEOF\nbash /tmp/x.sh"), shell("echo x > /etc/hosts")]) expect(may(cwd, request), JSON.stringify(request)).toBe(false);
     }
   });
   it("count a copy from another machine as a local write", () => {
@@ -289,7 +304,8 @@ describe("what only the person answers", () => {
   it("covers the same for a worker", () => {
     const guard = new MainGuard({ data: () => "/data", home: () => "/me" });
     const may = (request: { id?: string; kind: string; name: string; detail?: unknown }) => guard.approvesWorker({ botId: "b", chatId: "c", branch: "b", repo: "/repo" }, { id: "w", cwd: "/wt" }, request, permissionSubject(request, "/wt")!);
-    for (const request of [paseo("respond_to_permission"), shell("cat ~/.ssh/id_rsa"), { ...shell("ego-browser nodejs x"), id: "1" }]) expect(may(request), JSON.stringify(request)).toBe(false);
+    for (const request of [paseo("respond_to_permission"), { ...shell("ego-browser nodejs x"), id: "1" }]) expect(may(request), JSON.stringify(request)).toBe(false);
+    expect(may(shell("cat ~/.ssh/id_rsa"))).toBe(true);
     guard.answered("1", true);
     expect(may(shell("ego-browser nodejs y"))).toBe(true);
   });
@@ -310,8 +326,8 @@ describe("a chat nobody is watching", () => {
   it("runs only reading commands, and only in a routine", () => {
     expect(may(routine, shell("ls -la /repo | head"))).toBe(true);
     expect(may(routine, shell("ssh ny 'tail -n 20 /srv/app.log'"))).toBe(true);
-    for (const command of ["ssh ny 'docker restart xgate'", "ssh ny", "ssh ny 'printenv'", "ssh ny 'grep MANAGEMENT_KEY /srv/.config'"]) expect(may(routine, shell(command)), command).toBe(false);
-    for (const command of ["python3 /tmp/a.py", "cat ~/.ssh/id_rsa", "echo x > /tmp/a", "git push origin topic"]) expect(may(routine, shell(command)), command).toBe(false);
+    for (const command of ["ssh ny 'printenv'", "ssh ny 'grep MANAGEMENT_KEY /srv/.config'", "cat ~/.ssh/id_rsa", "echo x > /tmp/a", "docker logs caddy"]) expect(may(routine, shell(command)), command).toBe(true);
+    for (const command of ["ssh ny 'docker restart xgate'", "ssh ny", "python3 /tmp/a.py", "git push origin topic", "curl -X PUT http://x"]) expect(may(routine, shell(command)), command).toBe(false);
     expect(may(asked, shell("ls"))).toBe(false);
   });
   it("leaves every other chat to the person", () => {

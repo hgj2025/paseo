@@ -46,6 +46,16 @@ const RECURSIVE_DELETE = /\brm\s+(-\S*r\S*f|-\S*f\S*r|--recursive\s+--force|--fo
 /** One named folder or file below a temp folder, spelled out in full. */
 const TEMP_ITEM = /^(\/private)?(\/tmp|\/var\/folders\/[\w+-]+\/[\w+-]+\/T)(\/[\w.@%+=:,-]+)+\/?$/;
 
+/** Whether a path names one thing inside this computer's temp folders, spelled out in full. */
+export function isTempItem(path: string): boolean {
+  return TEMP_ITEM.test(path) && !path.split("/").includes("..");
+}
+
+/** Whether `systemctl`, `journalctl` and the like only show things with these arguments (joined, with a leading space). */
+export function showsWith(program: string, args: string): boolean {
+  return SHOWS_WITH[program]?.test(args) ?? false;
+}
+
 /** Whether every recursive delete in a command names only things in this computer's temp folders. */
 export function deletesOnlyTemp(command: string): boolean {
   let safe = 0;

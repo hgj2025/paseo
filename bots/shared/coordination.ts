@@ -47,7 +47,8 @@ function editedPath(request: EditRequest): string | null {
 }
 
 export function resolvePath(cwd: string, path: string, home: string): string {
-  const expanded = path.replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, home);
+  // $TMPDIR is the OS temp folder; "/tmp" stands for it, since both count as scratch.
+  const expanded = path.replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, home).replace(/^(\$TMPDIR|\$\{TMPDIR\})(?=\/|$)/, "/tmp");
   const parts: string[] = [];
   for (const part of (expanded.startsWith("/") ? expanded : `${cwd}/${expanded}`).split("/")) {
     if (part === "..") parts.pop();

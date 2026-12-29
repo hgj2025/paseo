@@ -3,51 +3,8 @@ import { shellWords } from "./coordination";
 // Commands that run something on another machine. What a bot does over ssh is
 // out of sight of every local check (the files it writes, the folder it's in),
 // so a remote command is only approved for the person when the remote part is
-// read-only too. Anything this can't read with confidence goes to the person.
-
-/** ssh options that take a value. */
-const SSH_VALUE_OPTIONS = new Set("BbcEeFIiJlmopQS");
-/** ssh flags without a value that leave the command alone. */
-const SSH_FLAGS = new Set("46AaCgKknqTtVvXxYy");
-/** `-o` settings that run a local command or replace the remote one. */
-const SSH_RUNS_SOMETHING = /^\s*(ProxyCommand|LocalCommand|PermitLocalCommand|RemoteCommand|KnownHostsCommand|Match)\b/i;
-
-/**
- * The command an `ssh` invocation runs remotely, from its words after the
- * program name. Null when it can't be read with confidence: no command (a
- * shell, or one fed on stdin), tunnels, control sockets, subsystems, options
- * that run local commands, or options this doesn't know.
- */
-export function sshRemoteCommand(args: readonly string[]): string | null {
-  let host: string | null = null;
-  let i = 0;
-  while (i < args.length) {
-    const arg = args[i]!;
-    if (arg === "--") { i++; if (host) break; continue; }
-    if (arg.startsWith("-") && arg.length > 1) {
-      for (let at = 1; at < arg.length; at++) {
-        const flag = arg[at]!;
-        if (SSH_VALUE_OPTIONS.has(flag)) {
-          const value = at + 1 < arg.length ? arg.slice(at + 1) : args[++i];
-          if (value === undefined) return null;
-          if (flag === "o" && SSH_RUNS_SOMETHING.test(value)) return null;
-          // A config file can set ProxyCommand, -E writes a local file, -I loads a library.
-          if (flag === "F" || flag === "E" || flag === "I") return null;
-          break;
-        }
-        if (!SSH_FLAGS.has(flag)) return null;
-      }
-      i++;
-      continue;
-    }
-    // OpenSSH reads options after the host too, until the first word of the command.
-    if (host) break;
-    host = arg;
-    i++;
-  }
-  const command = args.slice(i).join(" ").trim();
-  return host && command ? command : null;
-}
+// read-only too (shell-read-only.ts decides that). Everything else that
+// reaches another machine is named here, so it goes to the person.
 
 const SHELLS = new Set(["ssh", "autossh", "mosh", "sftp", "sshpass", "ssh-copy-id"]);
 const COPIERS = new Set(["scp", "rsync"]);
@@ -55,6 +12,10 @@ const COPIERS = new Set(["scp", "rsync"]);
 const WRAPPERS = new Set(["env", "timeout", "nohup", "command", "exec", "time", "nice", "stdbuf", "caffeinate", "xargs", "builtin"]);
 /** `host:path`, `user@host:path`, `host::module` or `rsync://`, but not `/a:b` or `./a:b`. */
 const REMOTE_PATH = /^(rsync:\/\/|(?![./~])[^\s/:]+:)/;
+/** Settings that make git or another program run a command of the bot's choosing over ssh. */
+const SSH_SETTINGS = /\b(GIT_SSH_COMMAND|GIT_SSH|RSYNC_RSH)=|\bcore\.sshCommand\b|\bsshCommand=/;
+/** A remote shell started from inside a script fed on stdin. */
+const REMOTE_IN_SCRIPT = /(^|[\s;&|(`'"])(ssh|autossh|mosh|sftp|sshpass|scp|rsync)\s/m;
 const DOCKER_REMOTE = /\bDOCKER_HOST=\S*(ssh|tcp):\/\/|\bdocker\b[^\n]*\s(-H|--host)[\s=]+\S*(ssh|tcp):\/\/|\bdocker\s+(-c|--context)[\s=]/;
 
 function basename(word: string): string {
@@ -96,6 +57,10 @@ export function commandSegments(command: string): string[][] {
  */
 export function remoteReason(command: string, depth = 0): string | null {
   if (DOCKER_REMOTE.test(command)) return "runs docker on another machine";
+  if (SSH_SETTINGS.test(command)) return "runs a command on another machine";
+  // shellWords drops heredoc bodies, and a body fed to a shell is a script of its own.
+  const scripts = writtenScriptsLeftOut(command);
+  if (/<</.test(scripts) && REMOTE_IN_SCRIPT.test(scripts.slice(scripts.indexOf("<<")))) return "runs a command on another machine";
   // Quoting this deep is a command built to be hard to read.
   if (depth > 3) return "runs a command nested too deep to read";
   for (const segment of commandSegments(command)) {
@@ -122,4 +87,17 @@ export function localCopyDestination(program: string, plain: readonly string[]):
   if (!COPIERS.has(program) || plain.length < 2) return null;
   const destination = plain.at(-1)!;
   return REMOTE_PATH.test(destination) ? null : destination;
+}
+
+/**
+ * The command without the bodies of heredocs it only writes to a file
+ * (`cat > /tmp/check.py <<'EOF'`): words like "deploy" in a script being
+ * saved don't do anything. A body that's run in the same command stays.
+ */
+export function writtenScriptsLeftOut(command: string): string {
+  return command.replace(/(\b(?:cat|tee)\b[^\n]*?<<-?\s*(['"]?)([A-Za-z_]\w*)\2[^\n]*\n)([\s\S]*?\n)(\s*\3(?=\s|$))/g, (whole, head: string, _quote: string, _tag: string, _body: string, tail: string, offset: number) => {
+    const target = /(?:>>?|\btee\s+(?:-a\s+)?)\s*(['"]?)([^\s'";|&<>]+)\1/.exec(head)?.[2];
+    const after = command.slice(offset + whole.length);
+    return target && !after.includes(target) ? `${head}${tail}` : whole;
+  });
 }

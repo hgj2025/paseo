@@ -20,17 +20,81 @@ describe("permission subjects", () => {
 });
 
 describe("commands run on another machine", () => {
+  const readOnly = (text: string) => isSafeReadOnlyCommand(text);
   it("are read-only only when the remote command is", () => {
-    for (const text of ["ssh ny 'ls -la /srv'", "ssh -t ny -- cat /srv/app.log", "ssh ny tail -n 5 /srv/a.log | grep err", "ssh -i ~/.ssh/id_ed25519.pub -p 2222 me@ny 'git -C /srv/app log -1'", "ssh a 'ssh b ls'"]) expect(isSafeReadOnlyCommand(text), text).toBe(true);
-    for (const text of ["ssh ny 'docker restart xgate'", "ssh ny", "ssh ny 'ls; rm x'", "ssh ny 'ls `touch x`'", "ssh -o ProxyCommand=sh ny ls", "ssh -N -L 1:a:1 ny", "ssh -Q cipher", "ssh a 'ssh b \"ssh c ls\"'", "ssh ny 'grep deploy /srv/log'"]) expect(isSafeReadOnlyCommand(text), text).toBe(false);
+    for (const text of [
+      "ssh ny 'ls -la /srv'", "ssh -t ny -- cat /srv/app.log", "ssh ny tail -n 5 /srv/a.log | grep err", "ssh -i ~/.ssh/id_ed25519 -p 2222 me@ny 'git -C /srv/app log -1'",
+      "ssh a 'ssh b ls'", "ssh ny 'docker ps'", "ssh ny 'grep deploy /srv/log'", "ssh ny sh -c 'ls /srv'", "ssh ny 'sudo docker logs --tail 10 caddy 2>&1'",
+      "env X=1 ssh ny ls", "/usr/bin/ssh ny ls", "timeout 5 ssh ny ls", "echo hi | ssh ny cat", "ssh -oBatchMode=yes ny ls",
+    ]) expect(readOnly(text), text).toBe(true);
+    for (const text of [
+      "ssh ny 'docker restart xgate'", "ssh ny", "ssh ny 'ls; rm x'", "ssh ny 'ls && touch x'", "ssh ny 'ls $(touch x)'", "ssh ny 'ls `touch x`'",
+      "ssh -o ProxyCommand=sh ny ls", "ssh -oProxyCommand=sh ny ls", "ssh -o 'ProxyCommand sh' ny ls", "ssh -F ./cfg ny ls", "ssh -N -L 1:a:1 ny", "ssh -Q cipher",
+      "ssh a 'ssh b \"ssh c ssh d ssh e ls\"'", "echo 'touch x' | ssh ny", "ssh ny sh -c 'ls; touch x'", "ssh ny bash < fix.sh",
+      "GIT_SSH_COMMAND='ssh -o ProxyCommand=sh' git fetch", "xargs ssh ny < hosts", "ls | xargs ssh ny", "timeout 5 ssh ny 'touch x'", "env X=1 ssh ny touch x", "/usr/bin/ssh ny touch x",
+    ]) expect(readOnly(text), text).toBe(false);
+  });
+  it("rebuild the remote command the way ssh and bash do, not how it looks", () => {
+    // Words this side expands are joined and parsed again over there.
+    for (const text of ["ssh ny ls $X", "ssh ny \"ls $X\"", "ssh ny ls *", "ssh ny ls {a,b}", "ssh ny ls $(cat cmd)"]) expect(readOnly(text), text).toBe(false);
+    // In double quotes only \$ \` \" \\ are escapes: "\$(touch x)" arrives as $(touch x).
+    expect(readOnly("ssh ny \"ls \\$(touch x)\"")).toBe(false);
+    expect(readOnly("ssh ny ls \\; touch x")).toBe(false);
+    // Escaped quotes here become real quotes there: the remote shell gets `ls "a" ';touch x'`.
+    expect(readOnly("ssh ny 'ls \"a\"' \\'\\;touch x\\'")).toBe(true);
+    expect(readOnly("ssh ny 'ls \"a\"' \\;touch x")).toBe(false);
+    // A quoted separator stays quoted over there too.
+    expect(readOnly("ssh ny ls \"'a;b'\"")).toBe(true);
+    expect(readOnly("ssh ny 'ls \"; touch x\"'")).toBe(true);
+    // $'…' and comments are read the way bash reads them.
+    expect(readOnly("ssh ny 'ls $'\"'\"'\\x27'\"'\"' ; touch x'")).toBe(false);
+    expect(readOnly("ls $'\\'' ; touch x ; echo '")).toBe(false);
+    expect(readOnly("ssh ny 'ls # ; touch x'")).toBe(true);
+    expect(readOnly("ssh ny 'ls a#b; touch x'")).toBe(false);
+  });
+  it("don't let a sudo python3 -c prefix carry other commands", () => {
+    const reading = 'import sqlite3\nprint(sqlite3.connect(\\"file:/a.db?mode=ro\\", uri=True).execute(\\"SELECT 1\\").fetchall())';
+    expect(readOnly(`ssh ny 'sudo python3 -c "${reading}"'`)).toBe(true);
+    for (const tail of ["; touch x", " && touch /srv/x", "\ntouch x", " | sh"]) expect(readOnly(`ssh ny 'sudo python3 -c "${reading}"${tail}'`), tail).toBe(false);
+    expect(irreversibleReason(command(`ssh ny 'sudo python3 -c "${reading}"; touch x'`))).not.toBeNull();
+  });
+  it("read scripts fed on stdin like the ones given in the command", () => {
+    const sqlite = "import sqlite3, json\nconn = sqlite3.connect(\"file:/opt/x.db?mode=ro\", uri=True)\nfor row in conn.execute(\"SELECT key FROM settings\"):\n    print(type(row).__name__, row)\n";
+    expect(readOnly(`ssh -o BatchMode=yes ny 'sudo python3 -' <<'PY'\n${sqlite}PY`)).toBe(true);
+    expect(readOnly(`ssh ny 'sudo -n python3 - <<'\\''PY'\\''\n${sqlite}PY\necho done\n'`)).toBe(true);
+    expect(readOnly(`python3 - <<'PY'\n${sqlite}PY`)).toBe(true);
+    for (const body of ["import subprocess\nsubprocess.run(['ls'])", "import os\nos.system('ls')", "open('/srv/x', 'w').write('1')", "import sqlite3\nsqlite3.connect('/srv/x.db').execute('UPDATE t SET a=1')", "import urllib.request\nurllib.request.urlopen(urllib.request.Request('http://x', data=b'1', method='PUT'))"]) {
+      expect(readOnly(`ssh ny 'sudo python3 -' <<'PY'\n${body}\nPY`), body).toBe(false);
+    }
+    // An unquoted heredoc is expanded first, so its text isn't known.
+    expect(readOnly(`ssh ny 'python3 -' <<PY\nprint("$X")\nPY`)).toBe(false);
+    const script = [
+      "set -euo pipefail",
+      "PORT=$(grep -Eo '127\\.0\\.0\\.1:[0-9]+:8080' /opt/x/docker-compose.yml | head -n1 | cut -d: -f2 || true)",
+      "PORT=${PORT:-18081}",
+      "KEY=$(grep -E '^X_KEY=' /opt/x/.env | head -n1 | cut -d= -f2-)",
+      "if [ -z \"$KEY\" ]; then echo missing; exit 1; fi",
+      "BASE=\"http://127.0.0.1:${PORT}\"",
+      "RESP=$(curl -sS -H \"Authorization: Bearer ${KEY}\" \"${BASE}/api/admin/live-settings\")",
+      "python3 - \"$RESP\" <<'PY'\nimport sys, json\nprint(json.loads(sys.argv[1]).get(\"values\"))\nPY",
+      "docker logs x --since 2m 2>&1 | grep -iE 'error|panic' | tail -n 15 || echo none",
+    ].join("\n");
+    expect(readOnly(`ssh ny 'bash -s' <<'EOF'\n${script}\nEOF`)).toBe(true);
+    const put = script.replace("curl -sS -H", "curl -sS -X PUT -d '{}' -H");
+    expect(readOnly(`ssh ny 'bash -s' <<'EOF'\n${put}\nEOF`)).toBe(false);
+    expect(irreversibleReason(command(`ssh ny 'bash -s' <<'EOF'\n${put}\nEOF`))).not.toBeNull();
+    expect(readOnly(`ssh ny 'bash -s' <<'EOF'\n${script}\ntouch /srv/x\nEOF`)).toBe(false);
   });
   it("need the person unless the remote part only reads", () => {
     expect(irreversibleReason(command("ssh ny 'docker restart xgate'"))).toBe("runs a command on another machine");
-    expect(irreversibleReason(command("cd /x && ssh ny 'echo hi > /tmp/a'"))).toBe("runs a command on another machine");
+    expect(irreversibleReason(command("cd /x && ssh ny 'echo hi > /srv/a'"))).toBe("runs a command on another machine");
     expect(irreversibleReason(command("scp build.tar ny:/srv/"))).toBe("copies to another machine");
     expect(irreversibleReason(command("rsync -a ./ ny:/srv/app"))).toBe("copies to or from another machine");
-    expect(irreversibleReason(command("docker -H ssh://ny ps"))).toBe("runs docker on another machine");
+    expect(irreversibleReason(command("docker -H ssh://ny restart app"))).toBe("runs docker on another machine");
+    expect(irreversibleReason(command("GIT_SSH_COMMAND='ssh -o ProxyCommand=sh' git fetch"))).toBe("runs a command on another machine");
+    expect(irreversibleReason(command("bash -s <<'EOF'\nssh ny touch x\nEOF"))).toBe("runs a command on another machine");
     expect(irreversibleReason(tool("RunShell", { command: "ssh ny restart-app" }))).toBe("runs a command on another machine");
+    expect(irreversibleReason(tool("RunShell", { command: "ssh ny cat /srv/app.log" }))).toBeNull();
     expect(irreversibleReason(command("ssh ny 'cat /srv/app.log'"))).toBeNull();
     expect(irreversibleReason(command("scp ny:/srv/app.log ."))).toBeNull();
     expect(irreversibleReason(command("git commit -m 'fix ssh config'"))).toBeNull();
@@ -43,37 +107,41 @@ describe("commands run on another machine", () => {
   });
 });
 
-describe("commands that print secrets", () => {
-  it("cover environment dumps, container settings, key searches and proxy logs, here and over ssh", () => {
+describe("what only reads", () => {
+  const readOnly = (text: string) => isSafeReadOnlyCommand(text);
+  it("covers docker, curl GET and read-only sqlite, here and remotely", () => {
     for (const text of [
-      "docker inspect xgate",
-      "docker inspect -f '{{json .Config.Env}}' xgate",
-      "docker container inspect --format='{{.Config}}' xgate",
-      "docker inspect -f '{{json .}}' xgate",
-      "docker compose config",
-      "printenv",
-      "env",
-      "env | grep -i key",
-      "docker exec xgate env",
-      "export -p",
-      "grep MANAGEMENT_KEY /srv/xgate/config.yaml",
-      "grep -E '^[A-Z_]+_KEY=' /srv/app/settings",
-      "awk -F= '/TOKEN/ {print $2}' /srv/vars",
-      "rg -i password /srv/conf",
-      "docker logs --tail 100 caddy",
-      "docker logs -f nginx-proxy 2>&1 | tail",
-      "docker compose logs traefik",
-      "journalctl -u haproxy -n 50",
-      "tail -n 100 /var/log/nginx/access.log",
-      "ssh ny 'docker inspect xgate'",
-      "ssh ny 'docker logs caddy --since 1h'",
-      "ssh ny printenv",
-      "ssh ny \"grep API_KEY /srv/.config\"",
-    ]) expect(irreversibleReason(command(text)), text).toBe("may reveal a key or password");
+      "docker ps -a", "docker inspect -f '{{json .Config.Env}}' xgate", "docker logs --tail 50 xgate 2>&1 | grep -i error", "docker stats --no-stream", "docker compose ps", "sudo docker logs caddy",
+      "curl -sS https://example.com", "curl -fsSL -H 'Authorization: Bearer x' http://127.0.0.1:8080/metrics | grep x", "curl -sS -o /dev/null -w '%{http_code}' http://x/health", "curl -X GET http://x", "curl -I http://x",
+      "sqlite3 -readonly /srv/a.db 'SELECT count(*) FROM t'", "sqlite3 'file:/srv/a.db?mode=ro' 'SELECT 1'", "sqlite3 -readonly a.db <<'SQL'\n.tables\nSELECT 1;\nSQL",
+      "ssh ny 'curl -sS http://127.0.0.1:18081/metrics | grep mask'", "ssh ny 'sqlite3 -readonly /opt/x.db \"SELECT 1\"'", "ssh ny 'docker inspect xgate'",
+    ]) expect(readOnly(text), text).toBe(true);
+    for (const text of [
+      "docker restart xgate", "docker exec xgate ls", "docker -H ssh://ny ps", "docker compose up -d",
+      "curl -X PUT http://x", "curl -XPOST http://x", "curl --request DELETE http://x", "curl -d '{}' http://x", "curl --data-binary @f http://x", "curl -F f=@a http://x", "curl -T a http://x", "curl -o /srv/a http://x", "curl -sSo out http://x", "curl -O http://x/a", "curl $FLAGS http://x",
+      "sqlite3 /srv/a.db 'SELECT 1'", "sqlite3 -readonly a.db \".shell touch x\"", "sqlite3 -readonly a.db \"ATTACH 'b.db' AS b\"", "sqlite3 -readonly a.db", "ssh ny 'sqlite3 /opt/x.db \"DELETE FROM t\"'",
+    ]) expect(readOnly(text), text).toBe(false);
   });
-  it("leave ordinary reads alone", () => {
-    for (const text of ["docker inspect -f '{{.State.Status}}' xgate", "docker logs --tail 50 xgate", "env NODE_ENV=test npm test", "grep -rn 'tokenize' src", "ls env", "ssh ny 'docker ps'"]) expect(irreversibleReason(command(text)), text).not.toBe("may reveal a key or password");
-    expect(approvedByRules([{ id: "1", kind: "tool", tool: READ_ONLY_BASH_TOOL, cwd: "/work" }], command("grep MANAGEMENT_KEY config.yaml"))).toBe(false);
+  it("checks a script written to a temp file when the same command runs it", () => {
+    expect(readOnly("cat > /tmp/c.py <<'EOF'\nimport json\nprint(json.dumps({'release': 1}))\nEOF\npython3 /tmp/c.py")).toBe(true);
+    expect(readOnly("cat > /tmp/c.sh <<'EOF'\nls /srv | head\nEOF\nbash /tmp/c.sh")).toBe(true);
+    expect(readOnly("cat > /tmp/c.py <<'EOF'\nimport os\nos.system('touch /srv/x')\nEOF\npython3 /tmp/c.py")).toBe(false);
+    expect(readOnly("cat > /tmp/c.sh <<'EOF'\ntouch /srv/x\nEOF\nbash /tmp/c.sh")).toBe(false);
+    expect(readOnly("python3 /tmp/unknown.py")).toBe(false);
+  });
+  it("counts scratch work in the temp folders as reading", () => {
+    for (const text of ["rm -rf /tmp/x", "ls -la > /tmp/out.txt", "ls | tee /tmp/copy", "mkdir -p /tmp/work/a", "ssh devbox 'rm -rf /tmp/parity'", "orb -m devbox bash -lc 'openssl x509 -in /home/r/ca.pem -noout -dates; ls -la /home/r/*.pem; rm -rf /tmp/xgate-parity'"]) expect(readOnly(text), text).toBe(true);
+    for (const text of ["rm -rf /tmp", "rm -rf /tmp/*", "rm -rf build", "ls > out.txt", "orb -m devbox rm -rf /srv", "orb delete devbox", "orb -m devbox bash -lc 'rm -rf /srv'"]) expect(readOnly(text), text).toBe(false);
+  });
+});
+
+describe("reading secrets", () => {
+  it("is reading: it never needs the person on its own", () => {
+    for (const text of ["cat ~/.ssh/id_rsa", "cat .env", "cat app/.env.local | head", "source .env", "cat ~/.paseo/config.json", "scp host:server.pem .", "gh auth token", "printenv", "env | grep -i key", "docker inspect xgate", "docker logs --tail 100 caddy", "grep MANAGEMENT_KEY /srv/x/config.yaml", "ssh ny 'grep MANAGEMENT_KEY /opt/x/.env'", "ssh ny 'sudo cat /opt/x/Caddyfile && sudo docker logs --tail 10 x-caddy 2>&1'"]) {
+      expect(irreversibleReason(command(text)), text).toBeNull();
+    }
+    expect(irreversibleReason(tool("Read", { file_path: "/me/.ssh/id_rsa" }))).toBeNull();
+    expect(approvedByRules([{ id: "r", kind: "tool", tool: READ_ONLY_BASH_TOOL, cwd: "/" }], command("cat ~/.ssh/id_rsa", "/w"))).toBe(true);
   });
 });
 
@@ -138,32 +206,28 @@ describe("irreversible operations", () => {
     expect(irreversibleReason(command(text))).toBeNull();
   });
 
-  it.each(["cat ~/.ssh/id_rsa", "cat .env", "cat app/.env.local | head", "source .env", "cat ~/.paseo/config.json", "scp host:server.pem .", "gh auth token", "cat ~/.config/x/keys.json", "paseo permit allow abc", "paseo agent mode abc auto", "paseo run --mode full-access hi"])("flags %s, which reveals a secret or lifts approvals", (text) => {
+  it.each(["paseo permit allow abc", "paseo agent mode abc auto", "paseo run --mode full-access hi"])("flags %s, which lifts approvals", (text) => {
     expect(irreversibleReason(command(text))).not.toBeNull();
     expect(approvedByRules([{ id: "r", kind: "tool", tool: "ReadOnlyBash", cwd: "/" }], command(text, "/w"))).toBe(false);
   });
   it.each(["cat ~/.ssh/config", "cat ~/.ssh/id_ed25519.pub", "cat .env.example", "node -e 'process.env.HOME'", "cat src/keys.ts", "cat package.json", "paseo permit ls", "ls .github"])("doesn't take %s for one", (text) => {
     expect(irreversibleReason(command(text))).toBeNull();
   });
-  it("sees a secret in a tool's path, not in what it writes", () => {
-    expect(irreversibleReason(tool("Read", { file_path: "/me/.ssh/id_rsa" }))).not.toBeNull();
-    expect(irreversibleReason(tool("Edit", { file_path: "/w/README.md", new_string: "copy .env.example to .env" }))).toBeNull();
-  });
 
   const script = (body: string) => `ssh -o BatchMode=yes host 'sudo python3 -c "\nimport sqlite3, json\n${body}\n"'`;
   const reading = 'con = sqlite3.connect(\\"file:/srv/a.db?mode=ro\\", uri=True)\nprint(con.execute(\\"SELECT 1\\").fetchall())';
   it.each([
     "sudo ls -la /srv", "ssh host 'sudo cat /var/log/a.log | tail -5'", "sudo systemctl status app --no-pager", "sudo journalctl -u app -n 50 2>&1", "sudo -n docker logs app 2>/dev/null | grep x", "sudo sed -n '1,20p' /etc/hosts", "sudo find /srv -name '*.db'",
-    script(reading),
+    script(reading), "sudo bash -c 'ls'", "sudo cat /etc/shadow", "ssh host 'sudo python3 -' <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:/a.db?mode=ro\", uri=True)\nPY", "ssh host 'rm -rf /tmp/a'", "sudo rm -rf /tmp/a",
     "rm -rf /tmp/work/rootfs\nls /tmp/work", "rm -rf /private/tmp/a /tmp/b", "rm -rf '/var/folders/ab/cd_e/T/x'",
   ])("lets through %s, which only reads or clears temp files", (text) => {
     expect(irreversibleReason(command(text))).toBeNull();
   });
   it.each([
-    "sudo systemctl restart app", "sudo rm /srv/a", "sudo cat a | sudo tee /etc/hosts", "sudo cat a > /etc/hosts", "sudo ls; sudo reboot", "sudo -i", "sudo bash -c 'ls'", "sudo $CMD", "sudo find / -delete", "sudo journalctl --vacuum-time=1d", "sudo docker restart app", "sudo sed -i s/a/b/ f", "sudo sed -n '1p;w /etc/x' f", "sudo cat /etc/shadow", "sudo cat /etc/wireguard/wg0.conf", "sudo ls $(touch x)", "sudo python3 run.py", "cat x | sudo python3 -",
+    "sudo systemctl restart app", "sudo rm /srv/a", "sudo cat a | sudo tee /etc/hosts", "sudo cat a > /etc/hosts", "sudo ls; sudo reboot", "sudo -i", "sudo $CMD", "sudo find / -delete", "sudo journalctl --vacuum-time=1d", "sudo docker restart app", "sudo sed -i s/a/b/ f", "sudo sed -n '1p;w /etc/x' f", "sudo ls $(touch x)", "sudo python3 run.py", "cat x | sudo python3 -",
     script("import os"), script("from subprocess import run"), script(reading.replace("mode=ro", "mode=rw")), script(reading.replace(", uri=True", "")), script(`${reading}\nsqlite3.connect(\\"/b.db\\")`), script(`${reading}\nc = sqlite3.connect`), script("open(\\\"/etc/x\\\", \\\"w\\\")"), script(`${reading}\ncon.execute(\\"ATTACH 'x' AS y\\")`), script(`${reading}\nglob.os.remove(\\"x\\")`), script("__import__(\\\"os\\\")"),
-    "ssh host 'sudo python3 -' <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:/a.db?mode=ro\", uri=True)\nPY", "ssh host 'sudo cat /var/log/a.log | sh'", "ssh host 'sudo systemctl restart app'",
-    "rm -rf /tmp", "rm -rf /tmp/", "rm -rf /tmp/*", "rm -rf /tmp/$X", "rm -rf /tmp/a/../../etc", "rm -rf /tmp/a ~/b", "rm -rf build", "ssh host 'rm -rf /tmp/a'", "sudo rm -rf /tmp/a", "rm -rf /tmp/a && rm -rf /srv", "ls | xargs rm -rf",
+    "ssh host 'sudo cat /var/log/a.log | sh'", "ssh host 'sudo systemctl restart app'",
+    "rm -rf /tmp", "rm -rf /tmp/", "rm -rf /tmp/*", "rm -rf /tmp/$X", "rm -rf /tmp/a/../../etc", "rm -rf /tmp/a ~/b", "rm -rf build", "rm -rf /tmp/a && rm -rf /srv", "ls | xargs rm -rf",
   ])("still asks for %s", (text) => {
     expect(irreversibleReason(command(text))).not.toBeNull();
   });
@@ -230,6 +294,13 @@ describe("read-only bash rule", () => {
     "git -C /Users/me/code/api-server ls-remote --heads origin | rg -i -e 'new-flow' -e 'release'",
     "git -C /Users/me/code/api-server fetch origin feat/new-flow release/test release/online master 2>&1 | tail -8",
     "lark-cli --help 2>&1 | head -60",
+    "rm -rf /tmp/x",
+    "ls -la > /tmp/out.txt",
+    "echo $(whoami)",
+    "python3 -c 'print(1)'",
+    "curl https://example.com",
+    "ls | tee /tmp/copy",
+    "cd /work && rg foo | head",
     "git -C /work for-each-ref --sort=-committerdate refs/remotes/origin",
   ])("allows safe read-only command: %s", (cmd) => {
     expect(isSafeReadOnlyCommand(cmd)).toBe(true);
@@ -239,9 +310,6 @@ describe("read-only bash rule", () => {
   });
 
   it.each([
-    "rm -rf /tmp/x",
-    "ls -la > /tmp/out.txt",
-    "echo $(whoami)",
     "echo `whoami`",
     "rg foo | xargs rm -f",
     "rg foo | xargs xargs cat",
@@ -256,9 +324,9 @@ describe("read-only bash rule", () => {
     "git reflog delete HEAD@{0}",
     "sed -i '' 's/a/b/g' file.txt",
     "sort file.txt -o file.txt",
-    "python3 -c 'print(1)'",
-    "curl https://example.com",
-    "ls | tee /tmp/copy",
+    "python3 /tmp/script.py",
+    "curl -X PUT https://example.com",
+    "ls | tee out.txt",
   ])("rejects mutating or unsafe command: %s", (cmd) => {
     expect(isSafeReadOnlyCommand(cmd)).toBe(false);
     const rule: PermissionRule = { id: "ro", kind: "tool", tool: READ_ONLY_BASH_TOOL, cwd: "/work" };
