@@ -71,7 +71,7 @@ describe("a project bot's main chat", () => {
     guard.turnEnded("chat");
     expect(decide(edit("a.ts"))).toBe("deny");
   });
-  it("is told once per turn to hand long digging over, where the reason reaches the model", () => {
+  it("is told every so often to hand long digging over, where the reason reaches the model", () => {
     const { guard, decide } = setup();
     const many = () => Array.from({ length: LOOKUPS_PER_TURN + 3 }, () => decide(shell("git log")));
     expect(many().filter((entry) => entry === "deny")).toHaveLength(1);
@@ -262,5 +262,29 @@ describe("what only the person answers", () => {
     for (const request of [paseo("respond_to_permission"), shell("cat ~/.ssh/id_rsa"), { ...shell("ego-browser nodejs x"), id: "1" }]) expect(may(request), JSON.stringify(request)).toBe(false);
     guard.answered("1", true);
     expect(may(shell("ego-browser nodejs y"))).toBe(true);
+  });
+});
+
+describe("a chat nobody is watching", () => {
+  const guard = new MainGuard({ data: () => "/data", home: () => "/me" });
+  const own = "/data/shared/Bots/bot-1";
+  const may = (labels: Record<string, string>, request: { kind: string; name: string; detail?: unknown; input?: unknown }) => guard.approvesUnattended(makeBot({ id: "bot-1" }), { labels }, request, permissionSubject(request, own)!);
+  const routine = { "paseo-bots.routine": "r" };
+  const asked = { "paseo-bots.asked-by": "bot-2" };
+  it("keeps its notes and scratch files without asking", () => {
+    for (const labels of [routine, asked]) {
+      for (const path of [`${own}/MEMORY.md`, "MEMORY.md", `${own}/memory/log/a.md`, "/tmp/a.py"]) expect(may(labels, edit(path)), path).toBe(true);
+      for (const path of [`${own}/skills/x/SKILL.md`, `${own}/.claude/settings.json`, "/data/shared/Bots/bot-2/MEMORY.md", `${own}/../bot-2/MEMORY.md`, "/me/.zshrc", "/repo/a.ts", "/tmp"]) expect(may(labels, edit(path)), path).toBe(false);
+    }
+  });
+  it("runs only reading commands, and only in a routine", () => {
+    expect(may(routine, shell("ls -la /repo | head"))).toBe(true);
+    for (const command of ["python3 /tmp/a.py", "cat ~/.ssh/id_rsa", "echo x > /tmp/a", "git push origin topic"]) expect(may(routine, shell(command)), command).toBe(false);
+    expect(may(asked, shell("ls"))).toBe(false);
+  });
+  it("leaves every other chat to the person", () => {
+    const others: Record<string, string>[] = [{}, { "paseo-bots.channel": "c" }, { ...routine, "paseo-bots.channel": "c" }];
+    for (const labels of others) expect(may(labels, edit("/tmp/a"))).toBe(false);
+    expect(may(routine, { kind: "tool", name: "mcp__paseo__respond_to_permission" })).toBe(false);
   });
 });

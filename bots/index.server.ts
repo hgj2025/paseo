@@ -462,6 +462,7 @@ export default function contribute(server: PluginServerContext) {
       // pendingPermissions, so returning `{ type: "allow" }` approves cleanly without racing.
       return { type: "allow" } as unknown as void;
     }
+    if (subject && chat && bot && guard.approvesUnattended(bot, chat, request, subject)) return { type: "allow" } as unknown as void;
     const origin = subject ? worker : null;
     if (subject && origin && (await host.bot(origin.botId)) && guard.approvesWorker(origin, agent, request, subject)) return { type: "allow" } as unknown as void;
     // Defer non-blocking observers so the daemon finishes adding the request to

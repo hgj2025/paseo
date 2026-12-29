@@ -89,6 +89,9 @@ export interface WebhookEvent {
   receivedAt: string;
 }
 
+/** Without this a run plans steps that need an approval, then waits for one until it times out. */
+const UNATTENDED = "[From Paseo: nobody is watching this run, and a step that needs an approval can end it. Reading, your own notes and files under /tmp need none; scripts and most other commands may. Work with your tools' results directly instead of writing scripts, leave out what would need an approval, and list what you left out in your answer.]";
+
 /** The prompt a run sends; a webhook's event follows the instructions as marked, untrusted data (OpenMausBot's eventPrompt). */
 export function runPrompt(routine: Routine, event?: WebhookEvent): string {
   if (!event) return routine.prompt;
@@ -437,7 +440,7 @@ export class RoutineScheduler {
     if (!launch) { await this.postCard(routine, run); return run; }
     try {
       if (this.stopped) throw new Error("Paseo stopped before this run could start.");
-      const agentId = await this.newChat(bot, routine, runPrompt(routine, event), run.agentId!);
+      const agentId = await this.newChat(bot, routine, `${runPrompt(routine, event)}\n\n${UNATTENDED}`, run.agentId!);
       // Reserve the agent ID on disk before starting it: an immediate turn-ended
       // hook can now find this run, even before create() returns.
       return await this.update((records) => {

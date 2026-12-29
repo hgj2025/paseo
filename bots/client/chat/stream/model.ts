@@ -70,7 +70,7 @@ export interface WorkerUpdateInfo {
 }
 
 export type StreamRow =
-  | (RowBase & { kind: "user"; text: string; messageId?: string; clientMessageId?: string; cardReply?: string })
+  | (RowBase & { kind: "user"; text: string; messageId?: string; clientMessageId?: string; cardReply?: string; /** Shown on send, before the timeline has it. */ pending?: true })
   | (RowBase & { kind: "worker-update"; update: WorkerUpdateInfo; rawText: string })
   | (RowBase & { kind: "assistant"; text: string; phase: "streaming" | "complete" })
   | ThoughtStreamRow
@@ -527,6 +527,12 @@ function sameFooter(a: TurnFooterInfo | null, b: TurnFooterInfo | null): boolean
  * Keeps the previous object for every row and layout item whose content didn't
  * change, so memoised rows skip rendering while another row streams.
  */
+/** Messages sent from here that the timeline doesn't hold yet go last, as the user's own rows. */
+export function withPendingRows(rows: StreamRow[], pending: readonly { messageId: string; text: string; sentAt: number }[]): StreamRow[] {
+  if (pending.length === 0) return rows;
+  return [...rows, ...pending.map((message): StreamRow => ({ key: `pending:${message.messageId}`, kind: "user", text: message.text, timestamp: message.sentAt, messageId: message.messageId, pending: true }))];
+}
+
 export function retainLayout(previous: StreamLayout | null, next: StreamLayout): StreamLayout {
   if (!previous) return next;
   const byKey = new Map(previous.items.map((item) => [item.row.key, item]));

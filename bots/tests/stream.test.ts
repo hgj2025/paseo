@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildRows, chatKeyboardDismissMode, deriveTurnTiming, findRows, gapBetween, groupToolRows, layoutStream, mergeEntries, parseWorkerUpdate, retainLayout, type StreamEntry, type StreamRow } from "../client/chat/stream/model";
+import { buildRows, chatKeyboardDismissMode, deriveTurnTiming, findRows, gapBetween, groupToolRows, layoutStream, mergeEntries, parseWorkerUpdate, retainLayout, withPendingRows, type StreamEntry, type StreamRow } from "../client/chat/stream/model";
+import { addPending, confirmedPending, discardPending, promotePending, readPending, releaseStarted, removePending, unconfirmedPending, type PendingMessage } from "../client/chat/pending-messages";
 import {
   areQuestionsAnswered,
   buildQuestionFormAnswers,
@@ -359,5 +360,76 @@ describe("chat keyboard dismissal", () => {
   it("preserves native keyboard gestures", () => {
     expect(chatKeyboardDismissMode("ios")).toBe("interactive");
     expect(chatKeyboardDismissMode("android")).toBe("on-drag");
+  });
+});
+
+describe("messages shown on send", () => {
+  const sentAt = Date.parse("2026-12-27T10:00:00.000Z");
+  const pending = (messageId: string, text: string, at = sentAt): PendingMessage => ({ messageId, text, sentAt: at });
+  const user = (seq: number, text: string, ids: { messageId?: string; clientMessageId?: string } = {}, timestamp = "2026-12-27T10:00:01.000Z"): StreamEntry => ({
+    provider: "claude",
+    item: { type: "user_message", text, ...ids },
+    timestamp,
+    seqStart: seq,
+    seqEnd: seq,
+  });
+
+  it("stays until the timeline holds the same message id", () => {
+    const sent = [pending("msg-a", "hello")];
+    expect(unconfirmedPending(sent, [user(1, "earlier", { clientMessageId: "msg-old" })])).toEqual(sent);
+    expect(unconfirmedPending(sent, [user(2, "hello", { clientMessageId: "msg-a" })])).toEqual([]);
+    expect(unconfirmedPending(sent, [user(2, "hello", { messageId: "msg-a" })])).toEqual([]);
+  });
+
+  it("falls back to text only for entries without a client id, from around the send", () => {
+    const sent = [pending("msg-a", "hello")];
+    expect([...confirmedPending(sent, [user(2, " hello ", { messageId: "provider-1" })])]).toEqual(["msg-a"]);
+    // Another client's identical message is not ours.
+    expect(confirmedPending(sent, [user(2, "hello", { clientMessageId: "msg-other" })]).size).toBe(0);
+    // The same words sent long before are history, not this send.
+    expect(confirmedPending(sent, [user(1, "hello", {}, "2026-12-27T09:00:00.000Z")]).size).toBe(0);
+  });
+
+  it("confirms one pending message per timeline entry", () => {
+    const sent = [pending("msg-a", "ok"), pending("msg-b", "ok")];
+    expect(unconfirmedPending(sent, [user(2, "ok")]).map((message) => message.messageId)).toEqual(["msg-b"]);
+    expect(unconfirmedPending(sent, [user(2, "ok"), user(4, "ok")])).toEqual([]);
+    // An id match claims its entry before text matching runs.
+    expect(unconfirmedPending(sent, [user(2, "ok", { messageId: "msg-b" })]).map((message) => message.messageId)).toEqual(["msg-a"]);
+  });
+
+  it("renders after the timeline as the user's own rows, without duplicating a confirmed one", () => {
+    const entries = [user(1, "hello", { clientMessageId: "msg-a" })];
+    const sent = [pending("msg-a", "hello"), pending("msg-b", "next")];
+    const rows = withPendingRows(buildRows(entries, false), unconfirmedPending(sent, entries));
+    expect(rows.map((row) => [row.key, row.kind === "user" ? row.text : null])).toEqual([["e1", "hello"], ["pending:msg-b", "next"]]);
+    expect(rows[1]).toMatchObject({ kind: "user", pending: true, messageId: "msg-b", timestamp: sentAt });
+    expect(withPendingRows(rows, [])).toBe(rows);
+  });
+
+  it("keeps each chat's pending messages apart and drops a failed send", () => {
+    addPending("agent:h:a", pending("msg-1", "to a"));
+    addPending("agent:h:b", pending("msg-2", "to b"));
+    addPending("agent:h:a", pending("msg-1", "to a"));
+    expect(readPending("agent:h:a").map((message) => message.text)).toEqual(["to a"]);
+    expect(readPending("agent:h:b").map((message) => message.text)).toEqual(["to b"]);
+    discardPending("msg-1");
+    expect(readPending("agent:h:a")).toEqual([]);
+    removePending("agent:h:b", ["msg-2"]);
+    expect(readPending("agent:h:b")).toEqual([]);
+  });
+
+  it("moves a new chat's first message to the chat it started", () => {
+    addPending("new:h:bot", pending("msg-1", "start"));
+    promotePending("new:h:bot", "agent:h:chat-1", "msg-1", "chat-1");
+    expect(readPending("agent:h:chat-1")).toEqual([{ ...pending("msg-1", "start"), agentId: "chat-1" }]);
+    // The draft keeps showing it until the started chat is on screen.
+    expect(readPending("new:h:bot")).toHaveLength(1);
+    releaseStarted("new:h:bot", "chat-2");
+    expect(readPending("new:h:bot")).toHaveLength(1);
+    releaseStarted("new:h:bot", "chat-1");
+    expect(readPending("new:h:bot")).toEqual([]);
+    expect(readPending("agent:h:chat-1")).toHaveLength(1);
+    discardPending("msg-1");
   });
 });

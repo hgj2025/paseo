@@ -2,10 +2,12 @@ import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Bot } from "../shared/bot";
-import { MAIN_CHAT_LABEL } from "../shared/chat";
-import { coordinates, EDIT_REFUSED, editsOutside, explainsRefusals, isDirectEditRequest, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, workerMayRun } from "../shared/coordination";
+import { CHANNEL_LABEL } from "../shared/channels";
+import { MAIN_CHAT_LABEL, ROUTINE_LABEL } from "../shared/chat";
+import { coordinates, EDIT_REFUSED, editedFile, editsOutside, explainsRefusals, isDirectEditRequest, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, workerMayRun } from "../shared/coordination";
 import { drivesSignedInBrowser, personOnly } from "../shared/person-only";
-import type { PermissionSubject } from "../shared/rules";
+import { ASKED_BY_LABEL } from "../shared/handoff";
+import { irreversibleReason, isSafeReadOnlyCommand, withinFolder, type PermissionSubject } from "../shared/rules";
 import { controlsPaseo } from "../shared/runaway";
 import type { WorkerOrigin } from "../shared/workers";
 import { pluginDataPath } from "./bot-home";
@@ -71,6 +73,23 @@ export class MainGuard {
     return !this.needsPerson(worker.id, request, subject);
   }
 
+  /**
+   * Routine runs and chats another bot started have nobody watching, so what's
+   * harmless shouldn't stop them: scratch files, the bot's own notes and, for a
+   * routine, commands that only read. A channel's chat carries strangers' words.
+   */
+  approvesUnattended(bot: Bot, chat: { labels: Record<string, string> }, request: GuardRequest, subject: PermissionSubject): boolean {
+    const routine = Boolean(chat.labels[ROUTINE_LABEL]);
+    if ((!routine && !chat.labels[ASKED_BY_LABEL]) || chat.labels[CHANNEL_LABEL] || irreversibleReason(subject)) return false;
+    if (subject.kind === "command") return routine && isSafeReadOnlyCommand(subject.command);
+    const file = editedFile(request, subject, this.paths.home());
+    if (!file) return false;
+    // Skills and agent settings change what the bot does later, so they aren't notes.
+    const own = join(this.paths.data(), "shared", "Bots", bot.id);
+    const notes = withinFolder(own, file) && !/\/(\.[^/]+|skills)(\/|$)/i.test(file.slice(own.length));
+    return notes || SCRATCH.some((folder) => file !== folder && withinFolder(folder, file));
+  }
+
   /** Null leaves the request to the other rules; "ask" is for the person alone. */
   decide(bot: Bot, chat: { id: string; provider: string; cwd: string; labels: Record<string, string> }, request: GuardRequest, subject: PermissionSubject): GuardDecision | null {
     if (chat.labels[MAIN_CHAT_LABEL] !== "true") return null;
@@ -87,8 +106,8 @@ export class MainGuard {
     if (project && !this.editing.has(chat.id) && subject.kind === "command" && explainsRefusals(chat.provider)) {
       const count = (this.lookups.get(chat.id) ?? 0) + 1;
       this.lookups.set(chat.id, count);
-      // Once per turn: a reminder, not a limit.
-      if (count === LOOKUPS_PER_TURN + 1) return { type: "deny", message: LOOKUPS_REFUSED };
+      // A reminder every so often, not a limit.
+      if (count % (LOOKUPS_PER_TURN + 1) === 0) return { type: "deny", message: LOOKUPS_REFUSED };
     }
     return null;
   }

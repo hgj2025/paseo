@@ -25,7 +25,8 @@ import { ui } from "../typography";
 import type { ChatState } from "../useChat";
 import { PermissionCard } from "./Permission";
 import { FindBar } from "./FindBar";
-import { buildRows, chatKeyboardDismissMode, findRows, groupToolRows, layoutStream, retainLayout, type StreamEntry, type StreamLayout, type StreamLayoutItem, type StreamRow } from "./stream/model";
+import type { PendingMessage } from "./pending-messages";
+import { buildRows, chatKeyboardDismissMode, findRows, groupToolRows, layoutStream, retainLayout, withPendingRows, type StreamEntry, type StreamLayout, type StreamLayoutItem, type StreamRow } from "./stream/model";
 import { CompletedTurnFooter, RowContent, RowFrame, WorkingIndicator, type RowContext } from "./stream/rows";
 import { SecondaryButton } from "./stream/ui";
 import { tooltip } from "../ui/Tooltip";
@@ -42,10 +43,13 @@ const WEB_NEAR_BOTTOM = 64;
 const NATIVE_NEAR_BOTTOM = 32;
 const HISTORY_START_THRESHOLD = 96;
 const EMPTY_ATTACHMENTS: ComposerAttachment[] = [];
+const EMPTY_PENDING: readonly PendingMessage[] = [];
 
 export interface ChatStreamProps {
   colors: Colors;
   chat: ChatState;
+  /** Sent messages the timeline doesn't hold yet, shown after it. */
+  pending?: readonly PendingMessage[];
   api: PaseoApi | null;
   agentId: string | null;
   compact: boolean;
@@ -75,7 +79,7 @@ function isTurnRunning(chat: ChatState): boolean {
   return chat.agent?.status === "running" || chat.agent?.status === "initializing";
 }
 
-export function ChatStream({ colors, chat, api, agentId, compact, platform, typeVersion, onOpenChat, onOpenBotChat, onOpenAgent, botId, voice, findOpen = false, onCloseFind, onUseDraft, onQuote, onBookmark, bookmarkedRows, revealBookmark, onRevealComplete }: ChatStreamProps) {
+export function ChatStream({ colors, chat, pending = EMPTY_PENDING, api, agentId, compact, platform, typeVersion, onOpenChat, onOpenBotChat, onOpenAgent, botId, voice, findOpen = false, onCloseFind, onUseDraft, onQuote, onBookmark, bookmarkedRows, revealBookmark, onRevealComplete }: ChatStreamProps) {
   const toast = useToast();
   const running = isTurnRunning(chat);
   const inverted = platform !== "web";
@@ -84,10 +88,10 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
   useEffect(() => () => { if (scrollRetry.current.timer) clearTimeout(scrollRetry.current.timer); }, []);
   const previousLayout = useRef<StreamLayout | null>(null);
   const layout = useMemo(() => {
-    const next = retainLayout(previousLayout.current, layoutStream(groupToolRows(buildRows(chat.entries as unknown as StreamEntry[], running)), running));
+    const next = retainLayout(previousLayout.current, layoutStream(groupToolRows(withPendingRows(buildRows(chat.entries as unknown as StreamEntry[], running), pending)), running));
     previousLayout.current = next;
     return next;
-  }, [chat.entries, running]);
+  }, [chat.entries, running, pending]);
   const data = useMemo(() => (inverted ? [...layout.items].reverse() : layout.items), [layout.items, inverted]);
   const permissions = chat.agent?.pendingPermissions ?? [];
   const cwd = chat.agent?.cwd;
@@ -405,7 +409,7 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
       <ScrollToBottomButton colors={colors} visible={!nearBottom && data.length > 0} onPress={() => scrollToBottom(true)} />
       {chat.error && !chat.loading ? <SyncErrorCallout colors={colors} retrying={chat.retrying} onRetry={chat.retry} /> : null}
       {chat.agent?.archivedAt ? <ArchivedCallout colors={colors} compact={compact} /> : null}
-      {chat.loading ? (
+      {chat.loading && pending.length === 0 ? (
         <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface0, alignItems: "center", justifyContent: "center", zIndex: 40 }}>
           <ActivityIndicator size="large" color={colors.foregroundMuted} />
         </View>

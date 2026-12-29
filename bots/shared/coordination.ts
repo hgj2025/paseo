@@ -7,8 +7,8 @@ import { irreversibleReason, withinFolder, type PermissionSubject } from "./rule
 
 /** A main chat this large is replaced by a fresh one before the next message. */
 export const MAIN_CHAT_MAX_TOKENS = 120_000;
-/** Commands a main chat may run in one turn before it's told, once, to hand the digging over. */
-export const LOOKUPS_PER_TURN = 10;
+/** After every this many commands in one turn, a main chat is told to hand the digging over. */
+export const LOOKUPS_PER_TURN = 8;
 
 /** Bots that run a project from this host: the ones that get the coordination prompt and workers. */
 export function coordinates(bot: Pick<Bot, "hostId" | "cwd" | "repos">): boolean {
@@ -137,6 +137,11 @@ function targets(request: EditRequest, subject: PermissionSubject, home: string)
   return path === null ? [] : [resolvePath(subject.cwd, path, home)];
 }
 
+/** The one file a request to an editing tool would write; null for commands, other tools and edits that don't say where. */
+export function editedFile(request: EditRequest, subject: PermissionSubject, home: string): string | null {
+  return subject.kind !== "command" && editedPath(request) ? (targets(request, subject, home)[0] ?? null) : null;
+}
+
 /** Whether a request would write somewhere that's neither the project, the bot's own folders nor scratch space. */
 export function editsOutside(request: EditRequest, subject: PermissionSubject, folders: readonly string[], home: string): boolean {
   // Claude Code keeps its own notes under its config folder.
@@ -170,7 +175,7 @@ export function explainsRefusals(provider: string): boolean {
 }
 
 export const EDIT_REFUSED = "Not refused by the user: this is the main chat, which coordinates and doesn't change project files. Give the change to a worker with start_worker (or message_worker if one already has this task). Only if the user asked for the change to be made right here, call edit_here first.";
-export const LOOKUPS_REFUSED = `Not refused by the user: you've run ${LOOKUPS_PER_TURN} commands in this turn, and their output stays in this chat for good. If you're still digging, hand the question to a worker with start_worker and mode in_place. If you're nearly done, run the command again; it will go through.`;
+export const LOOKUPS_REFUSED = `Not refused by the user: you've run ${LOOKUPS_PER_TURN} more commands in this turn, and their output stays in this chat for good. If you're still digging, hand the question to a worker with start_worker and mode in_place. If you're nearly done, run the command again; it will go through.`;
 
 /** Whether a main chat should be replaced before its next message. */
 export function mainChatIsFull(agent: { status?: string; pendingPermissions?: readonly unknown[] | null; lastUsage?: { contextWindowUsedTokens?: number | null } | null } | null | undefined): boolean {

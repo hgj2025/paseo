@@ -49,6 +49,7 @@ import { useSurfaceVisibility } from "./useSurfaceVisibility";
 import { insertDraftText, useDraftStore } from "./chat/composer/drafts";
 import { composerDraftKey } from "./chat/composer/logic";
 import { beginDraftCreation } from "./chat/composer/draft-creation";
+import { addPending, discardPending, promotePending, releaseStarted } from "./chat/pending-messages";
 
 type Colors = PluginTheme["colors"];
 
@@ -58,6 +59,8 @@ const SETUP_PROMPT =
 
 /** Autosave delay after the last edit in the settings panel. */
 const SAVE_DELAY_MS = 600;
+/** How long a started chat's first message stays on the "new chat" draft if the chat doesn't open. */
+const STARTED_COPY_MS = 3000;
 
 interface BotsSurfaceProps extends PluginScreenProps {
   screen?: BotScreen;
@@ -959,7 +962,10 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
 
   const start = async (message: OutgoingMessage, title?: string) => {
     if (!host.api) throw new Error(`${host.label} is offline.`);
-    const release = beginDraftCreation(composerDrafts, composerDraftKey(host.key, bot.id, null));
+    const draftKey = composerDraftKey(host.key, bot.id, null);
+    const release = beginDraftCreation(composerDrafts, draftKey);
+    // The first message shows while the chat is created (that takes a few seconds).
+    addPending(draftKey, { messageId: message.messageId, text: message.text, sentAt: Date.now() });
     try {
       // The bot's folder holds its memory and skills even when it works elsewhere.
       const home = await ensureHome({ botId: bot.id });
@@ -990,6 +996,7 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
         attachments: message.attachments,
         clientMessageId: message.messageId,
       });
+      promotePending(draftKey, composerDraftKey(host.key, bot.id, id), message.messageId, id);
       if (message.continues) {
         // Already running at this point, so a failure here must not send the message again.
         await host.api.agents.ref(message.continues).archive().catch((error: unknown) => toast.error(`旧的主对话没能归档：${errorText(error)}`));
@@ -997,6 +1004,11 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       }
       await queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", host.key, bot.id] });
       onStarted(id);
+      // The chat's pane releases the draft's copy when it opens; this covers a chat opened elsewhere.
+      setTimeout(() => releaseStarted(draftKey, id), STARTED_COPY_MS);
+    } catch (error) {
+      discardPending(message.messageId);
+      throw error;
     } finally {
       release();
     }
