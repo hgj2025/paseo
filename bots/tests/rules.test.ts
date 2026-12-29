@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CommandAllowlist } from "../server/commands";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
+import { setScriptReader } from "../shared/shell-read-only";
 import { approvedByRules, commandPrefix, irreversibleReason, isSafeReadOnlyCommand, permissionSubject, READ_ONLY_BASH_TOOL, ruleMatches, shouldAutoApproveMainChat, type PermissionRule } from "../shared/rules";
 
 const command = (text: string, cwd = "/work/app") => ({ kind: "command" as const, command: text, cwd });
@@ -205,6 +206,57 @@ describe("programs that run or write something of the bot's choosing", () => {
     // Here, a mutating argv is checked like the same command typed in the shell.
     expect(irreversibleReason(command("python3 -c 'import subprocess; subprocess.run([\"ssh\", \"prod\", \"touch\", \"/srv/x\"])'"))).toBe("runs a command on another machine");
     expect(irreversibleReason(command("python3 -c 'import subprocess; subprocess.run([\"git\", \"push\", \"--force\"])'"))).not.toBeNull();
+  });
+});
+
+describe("local scripts fed to a shell on stdin", () => {
+  const scripts: Record<string, string> = {
+    "/s/audit.sh": [
+      "#!/usr/bin/env bash", "set -u", 'SUDO=""', 'if [ "$(id -u)" -ne 0 ]; then', '  if sudo -n true 2>/dev/null; then', '    SUDO="sudo -n"', "  fi", "fi",
+      '$SUDO ss -tulpn 2>/dev/null | awk \'NR==1 || /LISTEN|UNCONN/\' | head -n 60',
+      "if command -v ufw >/dev/null 2>&1; then $SUDO ufw status numbered; fi", "$SUDO iptables -S INPUT 2>/dev/null | head -n 35", "$SUDO nft list ruleset | wc -l", "$SUDO firewall-cmd --list-all",
+      "$SUDO sshd -T 2>/dev/null | grep -E '^(port|permitrootlogin) ' | sort", '$SUDO crontab -l 2>/dev/null || echo none', 'systemctl list-timers --no-pager | head -n 20',
+      'for f in /root/.ssh/authorized_keys "$HOME/.ssh/authorized_keys"; do', '  $SUDO awk \'!/^\\s*$/ {print "    ", $1, (NF>=3 ? $NF : "(no-comment)")}\' "$f"', "done",
+      'CNAME=$($SUDO docker ps --format \'{{.Names}}\' | grep -i caddy | head -n 1)', '$SUDO docker logs --since 24h "$CNAME" 2>&1 | tail -n 5',
+    ].join("\n"),
+    "/s/rm.sh": "uptime\nrm -rf /srv/app\n",
+    "/s/write.sh": "df -h\necho x > /etc/motd\n",
+    "/s/restart.sh": 'SUDO="sudo -n"\n$SUDO systemctl restart caddy\n',
+    "/s/env.sh": "$SUDO ls\n",
+    "/s/late.sh": '$S ls\nS=""\n',
+    "/s/branch.sh": "if true; then S=ssh; fi\n$S host ls\n",
+    "/s/rmvar.sh": 'S="rm -rf"\n$S /srv\n',
+    "/s/computed.sh": "S=$(echo rm)\n$S /srv\n",
+    "/s/ok.py": "import json\nprint(json.dumps({'a': 1}))\n",
+    "/s/bad.py": "import os\nos.remove('/srv/x')\n",
+  };
+  beforeAll(() => setScriptReader((path) => scripts[path] ?? null));
+  afterAll(() => setScriptReader(null));
+
+  it("reads the script and allows it when it only reads", () => {
+    for (const text of ["ssh -o BatchMode=yes -o ConnectTimeout=10 oracle 'bash -s' < /s/audit.sh", "ssh ny bash -s < /s/audit.sh", "ssh ny 'sudo bash -s' < /s/audit.sh", "ssh ny sh -s < '/s/audit.sh'", "bash -s < /s/audit.sh", "ssh ny python3 - < /s/ok.py"]) {
+      expect(isSafeReadOnlyCommand(text), text).toBe(true);
+      expect(irreversibleReason(command(text)), text).toBeNull();
+    }
+  });
+
+  it("asks when the script writes, can't be read, or names a program it doesn't pin down", () => {
+    for (const text of [
+      "ssh ny 'bash -s' < /s/rm.sh", "ssh ny 'bash -s' < /s/write.sh", "ssh ny 'bash -s' < /s/restart.sh", "ssh ny 'bash -s' < /s/env.sh", "ssh ny 'bash -s' < /s/late.sh", "ssh ny 'bash -s' < /s/branch.sh",
+      "ssh ny 'bash -s' < /s/rmvar.sh", "ssh ny 'bash -s' < /s/computed.sh", "ssh ny python3 - < /s/bad.py", "ssh ny 'bash -s' < /s/missing.sh", "ssh ny 'bash -s' < s/audit.sh", "ssh ny 'bash -s' < $F",
+    ]) {
+      expect(isSafeReadOnlyCommand(text), text).toBe(false);
+      expect(irreversibleReason(command(text)), text).not.toBeNull();
+    }
+    // Without a reader (the client) nothing is read.
+    setScriptReader(null);
+    expect(isSafeReadOnlyCommand("ssh ny bash -s < /s/audit.sh")).toBe(false);
+    setScriptReader((path) => scripts[path] ?? null);
+  });
+
+  it("knows the listing forms of firewall, sshd and cron tools, and nothing else they do", () => {
+    for (const text of ["ufw status", "sudo iptables -nvL INPUT --line-numbers", "iptables -t nat -S", "nft -a list ruleset", "sshd -T -C user=root", "crontab -l -u root", "firewall-cmd --zone=public --list-all", "iptables-save -t filter", "awk '{print (NF>=3 ? $NF : \"-\")}' f", "docker logs --tail 5 \"$NAME\""]) expect(isSafeReadOnlyCommand(text), text).toBe(true);
+    for (const text of ["ufw allow 22", "ufw disable", "iptables -F", "iptables -L -Z", "iptables -A INPUT -j DROP", "nft flush ruleset", "nft -f rules.nft", "sshd", "sshd -D", "crontab -r", "crontab jobs.txt", "firewall-cmd --add-port=80/tcp", "iptables-save -f /etc/x", "awk '{print > $1}' f", "docker \"$SUB\" ls"]) expect(isSafeReadOnlyCommand(text), text).toBe(false);
   });
 });
 

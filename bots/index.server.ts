@@ -38,7 +38,9 @@ import { setWorkBoard } from "./server/tools/work";
 import { setMainGuard } from "./server/tools/edit";
 import { MAIN_CHAT_LABEL } from "./shared/chat";
 import { MainGuard } from "./server/main-guard";
-import { ApprovalLog, describeRequest, sessionKind, type ApprovalDecision } from "./server/approval-log";
+import { ApprovalLog, describeRequest, scriptsField, sessionKind, type ApprovalDecision } from "./server/approval-log";
+import { readLocalScript } from "./server/script-files";
+import { setScriptReader } from "./shared/shell-read-only";
 import { EDIT_REFUSED, LOOKUPS_REFUSED } from "./shared/coordination";
 import { RUNAWAY_REFUSED, TurnMeter } from "./shared/runaway";
 import { readHandover } from "./server/handover";
@@ -191,6 +193,8 @@ export default function contribute(server: PluginServerContext) {
   setMainGuard(guard);
   const meter = new TurnMeter();
   const approvals = new ApprovalLog();
+  // Scripts redirected into a shell (`ssh host 'bash -s' < /abs/audit.sh`) are read and judged by what's in them.
+  setScriptReader(readLocalScript);
   // Pull requests are often merged after the work was closed.
   const tidyTimer = setInterval(() => { void tidyAll(host, board).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); }, 30 * 60_000);
   tidyTimer.unref();
@@ -450,7 +454,7 @@ export default function contribute(server: PluginServerContext) {
     const note = (decision: ApprovalDecision, by: string, reason: string | null = null) => {
       if (!loggedBotId) return;
       try {
-        approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), decision, decided_by: by, reason, ...(request.id ? { requestId: request.id } : {}) });
+        approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), ...scriptsField(subject), decision, decided_by: by, reason, ...(request.id ? { requestId: request.id } : {}) });
       } catch (error) {
         console.error("paseo-bots: couldn't log a permission decision", error);
       }

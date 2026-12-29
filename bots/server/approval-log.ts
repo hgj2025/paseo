@@ -6,6 +6,7 @@ import { MAIN_CHAT_LABEL, ROUTINE_LABEL } from "../shared/chat";
 import { ASKED_BY_LABEL } from "../shared/handoff";
 import type { PermissionSubject } from "../shared/rules";
 import { pluginDataPath } from "./bot-home";
+import { type ScriptRead, scriptsReadFor } from "./script-files";
 
 // One JSON line per permission decision about a bot's session, in
 // approvals/YYYY-MM-DD.jsonl under the plugin's data folder (the local date;
@@ -31,6 +32,8 @@ export interface ApprovalEntry {
   decided_by: string;
   reason: string | null;
   requestId?: string;
+  /** Local scripts the command feeds to a shell, as they were when judged; the agent reads them again when it runs. */
+  scripts?: ScriptRead[];
 }
 
 export function sessionKind(labels: Record<string, string> | null): SessionKind {
@@ -93,6 +96,13 @@ export function describeRequest(request: { name?: string }, subject: PermissionS
     try { summary = JSON.stringify(subject?.input ?? null) ?? ""; } catch { summary = ""; }
   }
   return { tool, summary: cut(summary) };
+}
+
+/** The scripts a command was judged by, for its log line. */
+export function scriptsField(subject: PermissionSubject | null): { scripts?: ScriptRead[] } {
+  if (subject?.kind !== "command") return {};
+  const scripts = scriptsReadFor(subject.command);
+  return scripts.length ? { scripts } : {};
 }
 
 type Pending = Omit<ApprovalEntry, "time" | "decision" | "decided_by" | "reason">;

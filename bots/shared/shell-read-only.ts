@@ -35,6 +35,15 @@ interface Stdin {
   text: string | null;
   /** An unquoted heredoc: `$` in it is expanded first. */
   expands: boolean;
+  /** A local file redirected in (`< /abs/audit.sh`), read only when something runs it as a script. */
+  path?: string;
+}
+
+/** Reads a local script given on stdin; the server sets it (the client never reads files). Null for a file it won't vouch for. */
+let scriptReader: ((path: string) => string | null) | null = null;
+
+export function setScriptReader(reader: ((path: string) => string | null) | null): void {
+  scriptReader = reader;
 }
 
 interface Redirect {
@@ -48,6 +57,8 @@ interface Command {
   words: Word[];
   redirects: Redirect[];
   piped: boolean;
+  /** Runs every time the script gets here, in this shell: not in an if, loop, group, pipeline or after && / ||. */
+  unconditional: boolean;
 }
 
 const MAX_DEPTH = 4;
@@ -73,14 +84,24 @@ class Parser {
   /** Commands up to the end, or up to the `)` closing a `$(`. */
   private list(inSubstitution: boolean): Command[] {
     const commands: Command[] = [];
-    let current: Command = { assigns: [], words: [], redirects: [], piped: false };
+    let current: Command = { assigns: [], words: [], redirects: [], piped: false, unconditional: false };
     let piped = false;
     let groups = 0;
-    const finish = (nextPiped: boolean) => {
-      if (current.words.length || current.assigns.length || current.redirects.length) commands.push(current);
-      else if (nextPiped) throw new Unsafe();
+    /** Open if/while/until/for/{ blocks. */
+    let nest = 0;
+    /** The next command runs only depending on the one before (`&&`, `||`). */
+    let chained = false;
+    const empty = () => !current.words.length && !current.assigns.length && !current.redirects.length;
+    const start = () => { if (empty()) current.unconditional = !inSubstitution && !nest && !groups && !chained && !piped; };
+    const finish = (nextPiped: boolean, nextChained = false) => {
+      if (!empty()) {
+        if (nextPiped) current.unconditional = false;
+        if (current.words[0]?.literal && current.words[0].value === "for") nest++;
+        commands.push(current);
+      } else if (nextPiped) throw new Unsafe();
       piped = nextPiped;
-      current = { assigns: [], words: [], redirects: [], piped };
+      if (!nextPiped) chained = nextChained;
+      current = { assigns: [], words: [], redirects: [], piped, unconditional: false };
     };
     for (;;) {
       const ch = this.peek();
@@ -98,11 +119,11 @@ class Parser {
         this.pos++; finish(false); continue;
       }
       if (ch === "&") {
-        if (this.peek(1) === "&") { this.pos += 2; finish(false); continue; }
+        if (this.peek(1) === "&") { this.pos += 2; finish(false, true); continue; }
         if (this.peek(1) !== ">") throw new Unsafe();
       }
       if (ch === "|") {
-        if (this.peek(1) === "|") { this.pos += 2; finish(false); continue; }
+        if (this.peek(1) === "|") { this.pos += 2; finish(false, true); continue; }
         this.pos += this.peek(1) === "&" ? 2 : 1;
         finish(true);
         continue;
@@ -118,12 +139,19 @@ class Parser {
         finish(false);
         return commands;
       }
+      start();
       const redirect = this.redirect();
       if (redirect) { current.redirects.push(redirect); continue; }
       const word = this.word();
       if (!current.words.length) {
         // Reserved words only matter where a command starts; the commands inside them are checked one by one.
-        if (word.literal && /^(if|then|elif|else|fi|do|done|while|until|\{|\}|!|time)$/.test(word.value) && !current.assigns.length) continue;
+        if (word.literal && /^(if|then|elif|else|fi|do|done|while|until|\{|\}|!|time)$/.test(word.value) && !current.assigns.length) {
+          if (/^(if|while|until|\{)$/.test(word.value)) nest++;
+          if (/^(fi|done|\})$/.test(word.value)) nest = Math.max(0, nest - 1);
+          // `! x` and the commands after `then`/`do` don't run unconditionally either.
+          current.unconditional = false;
+          continue;
+        }
         if (word.literal && /^(case|esac|function|select|coproc)$/.test(word.value)) throw new Unsafe();
         const assign = /^[A-Za-z_][A-Za-z0-9_]*\+?=/.exec(word.value);
         if (assign && !word.value.slice(0, assign[0].length).includes("$")) { current.assigns.push(word); continue; }
@@ -346,18 +374,62 @@ interface Context {
   safeVars: Set<string>;
   /** Scratch files this command wrote from a heredoc, so running one later checks what's in it. */
   files: Map<string, string>;
+  /** Every value the script gives a variable, when they're all plain words; null when it's set some other way. */
+  values: Map<string, Set<string> | null>;
+  /** Variables the script has already set unconditionally, so they no longer hold whatever the environment gave them. */
+  based: Set<string>;
+}
+
+/** A value `$VAR` can stand for as a program: plain words. */
+const PLAIN_VALUE = /^([\w./:=@%+-]+( [\w./:=@%+-]+)*)?$/;
+/** Builtins that set the variables they name. */
+const SETS_VARIABLES = /^(export|declare|typeset|local|readonly|read|mapfile|readarray|getopts|for|printf)$/;
+
+/** What each variable in a script is set to, wherever that happens. */
+function variableValues(commands: readonly Command[], values = new Map<string, Set<string> | null>()): Map<string, Set<string> | null> {
+  const poison = (name: string) => values.set(name, null);
+  for (const command of commands) {
+    for (const word of [...command.assigns, ...command.words, ...command.redirects.flatMap((redirect) => (redirect.target ? [redirect.target] : []))]) {
+      for (const sub of word.subs) variableValues(sub, values);
+    }
+    // `X=1 cmd` sets X for cmd only.
+    if (!command.words.length) {
+      for (const assign of command.assigns) {
+        const [, name, operator, value] = /^([A-Za-z_]\w*)(\+?=)(.*)$/s.exec(assign.value) ?? [];
+        if (!name) continue;
+        if (!exact(assign) || operator === "+=" || !PLAIN_VALUE.test(value!)) { poison(name); continue; }
+        const known = values.get(name);
+        if (known !== null) values.set(name, new Set([...(known ?? []), value!]));
+      }
+    }
+    const program = command.words[0];
+    if (program?.literal && SETS_VARIABLES.test(program.value)) {
+      for (const word of command.words.slice(1)) {
+        const name = /^([A-Za-z_]\w*)(=|$)/.exec(word.value)?.[1];
+        if (name) poison(name);
+      }
+    }
+  }
+  return values;
+}
+
+function literalWord(value: string): Word {
+  return { value, literal: true, splits: false, first: value[0] ?? null, startVar: null, quoted: false, subs: [] };
 }
 
 export function base(value: string): string {
   return value.slice(value.lastIndexOf("/") + 1);
 }
 
+/** Variables the environment always sets to a path, so they can't start with "-". */
+const PATH_VARIABLES = new Set(["HOME", "PWD", "TMPDIR"]);
+
 /** A word a program gets as-is, or one that can't turn into an option or more words. */
 function argSafe(word: Word, context: Context): boolean {
   if (word.literal) return true;
   if (word.splits) return false;
   if (word.first !== null) return word.first !== "-";
-  return word.startVar !== null && context.safeVars.has(word.startVar);
+  return word.startVar !== null && (context.safeVars.has(word.startVar) || PATH_VARIABLES.has(word.startVar));
 }
 
 /** Words the remote shell gets exactly, so they can be read again as a command. */
@@ -570,7 +642,12 @@ export function sedScripts(values: readonly string[]): { scripts: { index: numbe
     if (options && value.startsWith("-") && value.length > 1) {
       for (let at = 1; at < value.length; at++) {
         const flag = value[at]!;
-        if (flag === "i") { inPlace = true; break; }
+        if (flag === "i") {
+          inPlace = true;
+          // BSD sed: `-i ''` or `-i .bak` gives the backup suffix as the next word.
+          if (at === value.length - 1 && (values[i + 1] === "" || /^\.\w*$/.test(values[i + 1] ?? ""))) i++;
+          break;
+        }
         if (flag === "e" || flag === "f" || flag === "l") {
           const inline = value.slice(at + 1);
           if (!inline) i++;
@@ -597,7 +674,22 @@ export function awkEffects(program: string): { runs: boolean; writes: string[] }
   const strings: string[] = [];
   const code = program.replace(/"((?:\\.|[^"\\])*)"/g, (_whole, text: string) => `"#${strings.push(text) - 1}"`);
   const runs = /\bsystem\s*\(|\|\s*getline|\|&|\b(print|printf)\b[^;}\n]*?(?<!\|)\|(?!\|)/.test(code);
-  const writes = [...code.matchAll(/\b(?:print|printf)\b[^;}\n]*?>>?\s*("#(\d+)"|[^\s;})]+)/g)].map((match) => (match[2] !== undefined ? strings[Number(match[2])]! : match[1]!));
+  // A `>` after print is a redirect, unless it's in parentheses or part of `>=`.
+  const writes: string[] = [];
+  for (const match of code.matchAll(/\b(?:print|printf)\b/g)) {
+    let depth = 0;
+    for (let i = match.index + match[0].length; i < code.length; i++) {
+      const ch = code[i]!;
+      if (ch === ";" || ch === "}" || ch === "\n") break;
+      if (ch === "(") depth++;
+      else if (ch === ")") depth--;
+      else if (ch === ">" && depth <= 0 && code[i + 1] !== "=") {
+        const target = /^>?\s*("#(\d+)"|[^\s;})]+)/.exec(code.slice(i + 1));
+        writes.push(target ? (target[2] !== undefined ? strings[Number(target[2])]! : target[1]!) : "");
+        break;
+      }
+    }
+  }
   return { runs, writes };
 }
 
@@ -611,6 +703,7 @@ function sqliteReads(sql: string): boolean {
 }
 
 function scriptText(stdin: Stdin | null): string | null {
+  if (stdin?.path !== undefined) return scriptReader?.(stdin.path) ?? null;
   if (!stdin || stdin.text === null) return null;
   return stdin.expands && /\$/.test(stdin.text) ? null : stdin.text;
 }
@@ -619,7 +712,7 @@ export function readsOnly(command: string, depth = 0, stdin: Stdin | null = null
   if (depth > MAX_DEPTH) return false;
   const commands = parse(command);
   if (!commands) return false;
-  const context: Context = { depth, stdin, safeVars: new Set(), files: new Map() };
+  const context: Context = { depth, stdin, safeVars: new Set(), files: new Map(), values: variableValues(commands), based: new Set() };
   try {
     for (const entry of commands) checkCommand(entry, context);
     return true;
@@ -633,8 +726,9 @@ export function readsOnly(command: string, depth = 0, stdin: Stdin | null = null
 export function wordsReadOnly(words: readonly Word[], depth = 0): boolean {
   if (depth > MAX_DEPTH) return false;
   try {
-    checkSubs(words, { depth, stdin: null, safeVars: new Set(), files: new Map() });
-    checkProgram(words, { text: "", expands: false }, { depth, stdin: null, safeVars: new Set(), files: new Map() });
+    const context: Context = { depth, stdin: null, safeVars: new Set(), files: new Map(), values: new Map(), based: new Set() };
+    checkSubs(words, context);
+    checkProgram(words, { text: "", expands: false }, context);
     return true;
   } catch (error) {
     if (error instanceof Unsafe) return false;
@@ -643,7 +737,7 @@ export function wordsReadOnly(words: readonly Word[], depth = 0): boolean {
 }
 
 function checkSubs(words: readonly Word[], context: Context): void {
-  for (const word of words) for (const sub of word.subs) for (const entry of sub) checkCommand(entry, { ...context, stdin: null, safeVars: new Set(context.safeVars), files: new Map(context.files) });
+  for (const word of words) for (const sub of word.subs) for (const entry of sub) checkCommand(entry, { ...context, stdin: null, safeVars: new Set(context.safeVars), files: new Map(context.files), based: new Set(context.based) });
 }
 
 function checkCommand(command: Command, context: Context): void {
@@ -652,6 +746,7 @@ function checkCommand(command: Command, context: Context): void {
   for (const redirect of command.redirects) {
     if (redirect.heredoc) stdin = { text: redirect.heredoc.body, expands: !redirect.heredoc.quoted };
     else if (redirect.op === "<<<") stdin = { text: exact(redirect.target!) ? `${redirect.target!.value}\n` : null, expands: false };
+    else if (redirect.op === "<" && exact(redirect.target!) && redirect.target!.value.startsWith("/")) stdin = { text: null, expands: false, path: redirect.target!.value };
     else if (redirect.op === "<" || redirect.op === "<&") stdin = { text: null, expands: false };
     else if (redirect.op === ">&" && /^(\d+|-)$/.test(redirect.target!.value)) continue;
     else if (redirect.op === "<>" || !redirect.target!.literal || !writesTo(redirect.target!.value)) throw new Unsafe();
@@ -665,8 +760,22 @@ function checkCommand(command: Command, context: Context): void {
     const from = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)(\}|:-[^-$]|$)/.exec(value)?.[1];
     if ((value && !/^[-$]/.test(value)) || (from && context.safeVars.has(from))) context.safeVars.add(name);
     else context.safeVars.delete(name);
+    if (command.unconditional && exact(assign)) context.based.add(name);
   }
   if (!command.words.length) return;
+  // `$SUDO cmd`, where the script set SUDO to "" or "sudo -n": checked once for each value it can have.
+  const head = command.words[0]!;
+  const ref = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))$/.exec(head.value);
+  if (ref && !head.literal && !head.quoted && !head.subs.length) {
+    const name = (ref[1] ?? ref[2])!;
+    const values = context.values.get(name);
+    if (!values || !context.based.has(name)) throw new Unsafe();
+    for (const value of new Set(["", ...values])) {
+      const words = [...value.split(" ").filter(Boolean).map(literalWord), ...command.words.slice(1)];
+      if (words.length) checkProgram(words, stdin, context);
+    }
+    return;
+  }
   checkProgram(command.words, stdin, context);
   // `cat > /tmp/check.py <<'EOF'` keeps the script, for when it's run.
   const program = base(command.words[0]!.value);
@@ -695,6 +804,9 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
   switch (program) {
     case "for":
       if (!args[0] || !/^[A-Za-z_]\w*$/.test(values[0]!) || (args[1] && values[1] !== "in")) throw new Unsafe();
+      // `for f in /etc/a "$HOME/b"`: the variable is as safe to pass on as every word it takes.
+      if (args.length > 2 && args.slice(2).every((arg) => argSafe(arg, context))) context.safeVars.add(values[0]!);
+      else context.safeVars.delete(values[0]!);
       return;
     case "export": case "declare": case "typeset": case "readonly": {
       for (const arg of args) {
@@ -797,6 +909,49 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
       }
       return;
     }
+    case "ufw":
+      allExact();
+      if (values[0] !== "status" || values.slice(1).some((value) => !/^(verbose|numbered)$/.test(value))) throw new Unsafe();
+      return;
+    case "firewall-cmd":
+      allExact();
+      if (!values.some((value) => /^--(list|get|state|query|info)/.test(value)) || !values.every((value) => /^--(list-[\w-]+|get-[\w-]+|state|(query|info)-[\w-]+(=\S+)?|zone=[\w-]+|permanent)$/.test(value))) throw new Unsafe();
+      return;
+    case "iptables": case "ip6tables": case "iptables-legacy": case "iptables-nft": case "ip6tables-legacy": case "ip6tables-nft": {
+      allExact();
+      // Listing only: -S/-L with display flags, a table and a chain; -Z (zero counters) and every change are refused.
+      let lists = false;
+      for (let i = 0; i < values.length; i++) {
+        const value = values[i]!;
+        if (/^-[SLnvx]+$/.test(value)) { lists ||= /[SL]/.test(value); continue; }
+        if (/^--(list|list-rules|numeric|verbose|exact|line-numbers|wait)$/.test(value)) { lists ||= value.startsWith("--list"); continue; }
+        if (value === "-t" || value === "--table") { i++; continue; }
+        if (value === "-w") continue;
+        if (value.startsWith("-")) throw new Unsafe();
+      }
+      if (!lists) throw new Unsafe();
+      return;
+    }
+    case "iptables-save": case "ip6tables-save":
+      allExact();
+      if (values.some((value, i) => !/^(-c|--counters|-t|--table)$/.test(value) && !/^(-t|--table)$/.test(values[i - 1] ?? ""))) throw new Unsafe();
+      return;
+    case "nft": {
+      allExact();
+      let i = 0;
+      while (i < values.length && /^(-[anjsty]+|--(handle|numeric|json|stateless|terse))$/.test(values[i]!)) i++;
+      if (values[i] !== "list") throw new Unsafe();
+      return;
+    }
+    case "sshd":
+      // -T and -t test and print the configuration; without them sshd starts a server.
+      allExact();
+      if (!values.some((value) => value === "-T" || value === "-t") || values.some((value, i) => !/^(-T|-t|-G|-C|-f)$/.test(value) && !/^(-C|-f)$/.test(values[i - 1] ?? ""))) throw new Unsafe();
+      return;
+    case "crontab":
+      allExact();
+      if (!values.includes("-l") || values.some((value, i) => value !== "-l" && value !== "-u" && values[i - 1] !== "-u")) throw new Unsafe();
+      return;
     case "git": return checkGit(args, context);
     case "docker": case "podman": case "docker-compose": return checkDocker(program, args, stdin, context);
     case "kubectl": case "oc": {
@@ -866,13 +1021,15 @@ function checkDocker(program: string, args: readonly Word[], stdin: Stdin | null
     const interactive = args.some((arg) => /^-[a-zA-Z]*i|^--interactive$/.test(arg.value));
     return checkProgram(inner, interactive ? stdin : { text: "", expands: false }, { ...context, depth: context.depth + 1 });
   }
-  if (!args.every((arg) => argSafe(arg, context))) throw new Unsafe();
   const values = args.map((arg) => arg.value);
   const [sub, sub2] = program === "docker-compose" ? ["compose", values[0]] : [values[0], values[1]];
-  if (!sub) throw new Unsafe();
+  if (!sub || !args[0] || !exact(args[0])) throw new Unsafe();
+  // These only show things, whatever else they're given (`docker logs "$NAME"`): global options, the only ones that
+  // pick another host, come before the subcommand.
   if (DOCKER_READS.has(sub)) return;
   const group = DOCKER_GROUP_READS[sub];
-  if (group && sub2 && group.has(sub2)) return;
+  const sub2Word = program === "docker-compose" ? args[0] : args[1];
+  if (group && sub2 && sub2Word && exact(sub2Word) && group.has(sub2)) return;
   throw new Unsafe();
 }
 
