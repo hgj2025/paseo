@@ -281,7 +281,9 @@ class Parser {
   }
 }
 
-function parse(text: string): Command[] | null {
+export type { Command, Stdin, Word };
+
+export function parse(text: string): Command[] | null {
   if (!text.trim() || text.length > MAX_LENGTH) return null;
   try {
     return new Parser(text).parse();
@@ -302,7 +304,7 @@ const ANY_ARGS = new Set([
   "cat", "ls", "head", "tail", "wc", "cut", "tr", "pwd", "basename", "dirname", "realpath", "readlink", "stat", "file",
   "du", "df", "uname", "which", "echo", "printf", "grep", "egrep", "fgrep", "zgrep", "zcat", "jq", "nl", "rev", "paste",
   "comm", "ps", "id", "whoami", "uptime", "free", "nproc", "test", "[", "[[", "]]", "true", "false", ":", "sleep", "md5sum",
-  "sha1sum", "sha256sum", "shasum", "md5", "column", "fold", "tac", "strings", "od", "hexdump", "ss", "netstat", "lsof",
+  "sha1sum", "sha256sum", "shasum", "md5", "column", "fold", "tac", "strings", "od", "hexdump", "netstat", "lsof",
   "getent", "type", "wait", "shift", "exit", "return", "unset", "set", "read", "cd", "pushd", "popd", "local", "seq",
   "expr", "printenv", "groups", "last", "w", "who", "vm_stat", "sw_vers", "arch", "locale",
 ]);
@@ -313,7 +315,7 @@ const GIT_READ_ONLY = new Set([
   "diff-tree", "symbolic-ref", "check-ignore", "count-objects", "grep", "reflog", "worktree", "stash", "config", "help", "version",
 ]);
 const GIT_BRANCH_WRITES = new Set(["-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream", "--edit-description"]);
-const GIT_FETCH_WRITES = new Set(["-f", "--force", "-p", "--prune", "--prune-tags", "--update-head-ok", "--write-fetch-head", "--upload-pack"]);
+const GIT_FETCH_WRITES = new Set(["-f", "--force", "-p", "--prune", "--prune-tags", "--update-head-ok", "--write-fetch-head", "--upload-pack", "-u"]);
 
 const DOCKER_READS = new Set(["ps", "logs", "inspect", "stats", "images", "version", "info", "top", "port", "history", "events", "diff"]);
 const DOCKER_GROUP_READS: Record<string, Set<string>> = {
@@ -346,7 +348,7 @@ interface Context {
   files: Map<string, string>;
 }
 
-function base(value: string): string {
+export function base(value: string): string {
   return value.slice(value.lastIndexOf("/") + 1);
 }
 
@@ -359,16 +361,54 @@ function argSafe(word: Word, context: Context): boolean {
 }
 
 /** Words the remote shell gets exactly, so they can be read again as a command. */
-function exact(word: Word): boolean {
+export function exact(word: Word): boolean {
   return word.literal && !word.subs.length;
 }
 
-function writesTo(path: string): boolean {
+/** Where writing is scratch: nowhere, or a named item in the temp folders. */
+export function writesTo(path: string): boolean {
   return path === "/dev/null" || path === "/dev/stdout" || path === "/dev/stderr" || path === "-" || isTempItem(path);
 }
 
-function pythonReads(script: string): boolean {
-  if (script.length > MAX_LENGTH || PYTHON_ACTS.test(script)) return false;
+const SUBPROCESS_CALL = /\bsubprocess\s*\.\s*(run|Popen|check_output|check_call|call)\s*\(/g;
+const SUBPROCESS_KEYWORD = /^(stdout|stderr|stdin)\s*=\s*(subprocess\s*\.\s*(PIPE|STDOUT|DEVNULL)|None)$|^(text|universal_newlines|check|capture_output)\s*=\s*(True|False)$|^timeout\s*=\s*[\d.]+$|^(encoding|errors)\s*=\s*(['"])[\w-]+\6$|^bufsize\s*=\s*-?\d+$/;
+const PYTHON_ARGV = /^\[\s*((['"])[^'"\\\n]*\2\s*,\s*)*(['"])[^'"\\\n]*\3\s*,?\s*\]$/;
+
+export interface SubprocessCall {
+  start: number;
+  end: number;
+  /** The program and its arguments, when they're a list of plain strings with no shell and nothing else this can't read. */
+  argv: string[] | null;
+}
+
+/** Every `subprocess.run/Popen/check_output/check_call/call(` in a Python script. */
+export function subprocessCalls(script: string): SubprocessCall[] {
+  return calls(script, SUBPROCESS_CALL).map(({ start, end, args }) => {
+    const [first, ...keywords] = args ?? [];
+    const literal = args !== null && first !== undefined && PYTHON_ARGV.test(first) && keywords.every((keyword) => SUBPROCESS_KEYWORD.test(keyword));
+    return { start, end, argv: literal ? [...first.matchAll(/(['"])([^'"\\\n]*)\1/g)].map((match) => match[2]!) : null };
+  });
+}
+
+/** An argv list as one shell command, each word quoted. */
+export function shellJoin(argv: readonly string[]): string {
+  return argv.map((word) => (/^[\w./:=@%+,-]+$/.test(word) ? word : `'${word}'`)).join(" ");
+}
+
+function pythonReads(script: string, depth: number): boolean {
+  if (script.length > MAX_LENGTH) return false;
+  // A subprocess given a plain argv list, no shell, runs exactly that command; it may if the command only reads.
+  if (/\bsubprocess\b/.test(script)) {
+    const found = subprocessCalls(script);
+    if (found.some((call) => call.argv === null || !call.argv.length || !readsOnly(shellJoin(call.argv), depth + 1, { text: null, expands: false }))) return false;
+    for (const call of [...found].reverse()) script = `${script.slice(0, call.start)}None${script.slice(call.end)}`;
+    script = script.replace(/^(\s*import\s+)([\w., \t]+?)(?=\s*(;|$))/gm, (_line, head: string, names: string) => {
+      const kept = names.split(",").map((name) => name.trim()).filter((name) => name && name !== "subprocess");
+      return kept.length ? `${head}${kept.join(", ")}` : "";
+    });
+    if (/\bsubprocess\b/.test(script)) return false;
+  }
+  if (PYTHON_ACTS.test(script)) return false;
   for (const dunder of script.match(/__\w+__/g) ?? []) if (!SAFE_DUNDERS.has(dunder)) return false;
   const imports = [...script.matchAll(/^\s*from\s+([\w.]+)\s+import\b|^\s*import\s+([\w., \t]+)/gm)].flatMap((match) =>
     match[1] ? [match[1]] : (match[2] ?? "").split(",").map((name) => name.trim().split(/\s+/)[0] ?? ""));
@@ -395,13 +435,18 @@ function pythonReads(script: string): boolean {
 
 /** The arguments of every call to `name(`, split at top-level commas; null for a call this can't read. */
 function callArguments(script: string, name: string): (string[] | null)[] {
-  const calls: (string[] | null)[] = [];
-  for (const match of script.matchAll(new RegExp(`\\b${name}\\s*\\(`, "g"))) {
+  return calls(script, new RegExp(`\\b${name}\\s*\\(`, "g")).map((call) => call.args);
+}
+
+/** Each match of `opening` (ending in `(`), with where the call ends and its arguments; args is null for a call that never closes. */
+function calls(script: string, opening: RegExp): { start: number; end: number; args: string[] | null }[] {
+  const found: { start: number; end: number; args: string[] | null }[] = [];
+  for (const match of script.matchAll(opening)) {
     let depth = 0;
     let quote: string | null = null;
     let current = "";
     const args: string[] = [];
-    let ok = false;
+    let end = -1;
     for (let i = match.index + match[0].length; i < script.length; i++) {
       const ch = script[i]!;
       if (quote) {
@@ -413,15 +458,147 @@ function callArguments(script: string, name: string): (string[] | null)[] {
       if (ch === "'" || ch === '"') { quote = ch; current += ch; continue; }
       if (ch === "(" || ch === "[" || ch === "{") depth++;
       if (ch === ")" || ch === "]" || ch === "}") {
-        if (depth === 0) { args.push(current.trim()); ok = true; break; }
+        if (depth === 0) { args.push(current.trim()); end = i + 1; break; }
         depth--;
       }
       if (ch === "," && depth === 0) { args.push(current.trim()); current = ""; continue; }
       current += ch;
     }
-    calls.push(ok ? args.filter(Boolean) : null);
+    found.push({ start: match.index, end: end < 0 ? script.length : end, args: end < 0 ? null : args.filter(Boolean) });
   }
-  return calls;
+  return found;
+}
+
+/** What a sed script does besides editing the text it prints. */
+export interface SedEffects {
+  runs: boolean;
+  writes: string[];
+}
+
+/** Reads a sed script the way GNU sed does; null when it can't be read. */
+export function sedEffects(script: string): SedEffects | null {
+  const effects: SedEffects = { runs: false, writes: [] };
+  const n = script.length;
+  let i = 0;
+  const at = (offset = 0) => script[i + offset] ?? "";
+  const blanks = () => { while (at() === " " || at() === "\t") i++; };
+  const toLineEnd = () => { const start = i; while (i < n && at() !== "\n") i++; return script.slice(start, i); };
+  /** Past the next unescaped `delimiter` on this line. */
+  const past = (delimiter: string) => {
+    while (i < n) {
+      const ch = at();
+      if (ch === "\\") { i += 2; continue; }
+      if (ch === "\n") return false;
+      i++;
+      if (ch === delimiter) return true;
+    }
+    return false;
+  };
+  const address = () => {
+    const ch = at();
+    if (/[0-9]/.test(ch)) { while (/[0-9~]/.test(at())) i++; return true; }
+    if (ch === "$") { i++; return true; }
+    if (ch === "/" || ch === "\\") {
+      const delimiter = ch === "/" ? "/" : at(1);
+      if (!delimiter || delimiter === "\n") return false;
+      i += ch === "/" ? 1 : 2;
+      if (!past(delimiter)) return false;
+      while (/[IM]/.test(at())) i++;
+    }
+    return true;
+  };
+  for (;;) {
+    while (i < n && /[\s;}]/.test(at())) i++;
+    if (i >= n) return effects;
+    if (at() === "#") { toLineEnd(); continue; }
+    if (!address()) return null;
+    blanks();
+    if (at() === ",") {
+      i++;
+      blanks();
+      if (at() === "+" || at() === "~") { i++; while (/[0-9]/.test(at())) i++; }
+      else if (!address()) return null;
+      blanks();
+    }
+    while (at() === "!") { i++; blanks(); }
+    const command = at();
+    i++;
+    if (command === "{") continue;
+    if (command === "e") { effects.runs = true; toLineEnd(); continue; }
+    if (command === "w" || command === "W") { effects.writes.push(toLineEnd().trim()); continue; }
+    if (command === "r" || command === "R" || command === "v") { toLineEnd(); continue; }
+    if (command === "a" || command === "i" || command === "c") {
+      // The text runs to the end of the line; a backslash there carries it on.
+      while (/\\$/.test(toLineEnd()) && i < n) i++;
+      continue;
+    }
+    if (command === ":" || command === "b" || command === "t" || command === "T") { while (i < n && at() !== "\n" && at() !== ";") i++; continue; }
+    if (command === "s" || command === "y") {
+      const delimiter = at();
+      if (!delimiter || delimiter === "\n" || delimiter === "\\") return null;
+      i++;
+      if (!past(delimiter) || !past(delimiter)) return null;
+      if (command === "y") continue;
+      while (/[gpiImMe0-9]/.test(at())) { if (at() === "e") effects.runs = true; i++; }
+      if (at() === "w") { i++; effects.writes.push(toLineEnd().trim()); }
+      continue;
+    }
+    if (command === "q" || command === "Q" || command === "l" || command === "L") { blanks(); while (/[0-9]/.test(at())) i++; continue; }
+    if (command && "=dDgGhHnNpPxzF".includes(command)) continue;
+    return null;
+  }
+}
+
+/** The scripts a sed command line runs, by argument index, and the options that change what it touches. */
+export function sedScripts(values: readonly string[]): { scripts: { index: number; text: string }[]; scriptFile: boolean; inPlace: boolean } | null {
+  const scripts: { index: number; text: string }[] = [];
+  const positional: number[] = [];
+  let scriptFile = false;
+  let inPlace = false;
+  let options = true;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]!;
+    if (options && value === "--") { options = false; continue; }
+    if (options && value.startsWith("--")) {
+      const [flag, inline] = value.split(/=(.*)/s);
+      if (flag === "--expression") { if (inline === undefined) i++; scripts.push({ index: i, text: inline ?? values[i] ?? "" }); }
+      else if (flag === "--file") { scriptFile = true; if (inline === undefined) i++; }
+      else if (flag === "--in-place") inPlace = true;
+      else if (flag === "--line-length" && inline === undefined) i++;
+      continue;
+    }
+    if (options && value.startsWith("-") && value.length > 1) {
+      for (let at = 1; at < value.length; at++) {
+        const flag = value[at]!;
+        if (flag === "i") { inPlace = true; break; }
+        if (flag === "e" || flag === "f" || flag === "l") {
+          const inline = value.slice(at + 1);
+          if (!inline) i++;
+          if (flag === "e") scripts.push({ index: i, text: inline || (values[i] ?? "") });
+          if (flag === "f") scriptFile = true;
+          break;
+        }
+      }
+      continue;
+    }
+    positional.push(i);
+  }
+  if (!scripts.length && !scriptFile) {
+    const first = positional[0];
+    if (first === undefined) return null;
+    scripts.push({ index: first, text: values[first]! });
+  }
+  return { scripts, scriptFile, inPlace };
+}
+
+/** What an awk program does besides printing to stdout. */
+export function awkEffects(program: string): { runs: boolean; writes: string[] } {
+  // String literals are set aside first, so a `>` or `|` in one isn't read as a redirect.
+  const strings: string[] = [];
+  const code = program.replace(/"((?:\\.|[^"\\])*)"/g, (_whole, text: string) => `"#${strings.push(text) - 1}"`);
+  const runs = /\bsystem\s*\(|\|\s*getline|\|&|\b(print|printf)\b[^;}\n]*?(?<!\|)\|(?!\|)/.test(code);
+  const writes = [...code.matchAll(/\b(?:print|printf)\b[^;}\n]*?>>?\s*("#(\d+)"|[^\s;})]+)/g)].map((match) => (match[2] !== undefined ? strings[Number(match[2])]! : match[1]!));
+  return { runs, writes };
 }
 
 /** SQL for the sqlite3 shell that only reads: no ATTACH, and only dot commands that show things. */
@@ -445,6 +622,19 @@ export function readsOnly(command: string, depth = 0, stdin: Stdin | null = null
   const context: Context = { depth, stdin, safeVars: new Set(), files: new Map() };
   try {
     for (const entry of commands) checkCommand(entry, context);
+    return true;
+  } catch (error) {
+    if (error instanceof Unsafe) return false;
+    throw error;
+  }
+}
+
+/** Whether one program with these words, given nothing on stdin, only reads. */
+export function wordsReadOnly(words: readonly Word[], depth = 0): boolean {
+  if (depth > MAX_DEPTH) return false;
+  try {
+    checkSubs(words, { depth, stdin: null, safeVars: new Set(), files: new Map() });
+    checkProgram(words, { text: "", expands: false }, { depth, stdin: null, safeVars: new Set(), files: new Map() });
     return true;
   } catch (error) {
     if (error instanceof Unsafe) return false;
@@ -567,7 +757,10 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
       return;
     }
     case "sort":
-      if (values.some((value) => /^-[^-]*o|^--output/.test(value))) throw new Unsafe();
+      if (values.some((value) => /^-[^-]*o|^--output|^--compress-program/.test(value))) throw new Unsafe();
+      return allSafe();
+    case "ss":
+      if (values.some((value) => /^-[^-]*K|^--kill/.test(value))) throw new Unsafe();
       return allSafe();
     case "uniq":
       if (values.filter((value) => !value.startsWith("-")).length > 1) throw new Unsafe();
@@ -578,24 +771,39 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
     case "date":
       if (values.some((value) => /^-[^-]*s|^--set/.test(value) || /^[^-+]/.test(value))) throw new Unsafe();
       return allSafe();
-    case "find":
-      if (values.some((value) => /^-(delete|exec|execdir|ok|okdir|fls|fprint\w*)$/.test(value))) throw new Unsafe();
-      return allSafe();
+    case "find": {
+      allSafe();
+      // `-exec grep … {} \;` only reads when the command it runs does.
+      for (const run of findRuns(args)) if (run.words === null) throw new Unsafe(); else checkProgram(run.words, { text: null, expands: false }, context);
+      if (values.some((value) => /^-(delete|fls|fprint\w*)$/.test(value))) throw new Unsafe();
+      return;
+    }
     case "sed": case "gsed": {
       allSafe();
-      if (values.some((value) => /^(-[a-zA-Z]*i|--in-place)/.test(value))) throw new Unsafe();
-      // `w` writes a file, `e` runs one.
-      if (values.some((value) => /(^|[;{}\s])[wWe](\s|;|$)|\/[gpIiMm0-9]*[wWe][gpIiMm0-9]*\s*($|[;}\s])/.test(value))) throw new Unsafe();
+      const parsed = sedScripts(values);
+      if (!parsed || parsed.inPlace || parsed.scriptFile) throw new Unsafe();
+      for (const script of parsed.scripts) {
+        const effects = exact(args[script.index]!) ? sedEffects(script.text) : null;
+        if (!effects || effects.runs || !effects.writes.every(writesTo)) throw new Unsafe();
+      }
       return;
     }
     case "awk": case "gawk": case "mawk": case "nawk": {
       allSafe();
       if (values.some((value) => value === "-f" || value === "-i" || value.startsWith("--include") || value.startsWith("--load"))) throw new Unsafe();
-      if (values.some((value) => /\bsystem\s*\(|getline|\|&|\bprintf?\b[^;}\n]*[>|]|\bclose\s*\(|\bfflush\b/.test(value))) throw new Unsafe();
+      for (const value of values) {
+        const effects = awkEffects(value);
+        if (effects.runs || !effects.writes.every(writesTo)) throw new Unsafe();
+      }
       return;
     }
     case "git": return checkGit(args, context);
-    case "docker": case "podman": case "docker-compose": return checkDocker(program, args, context);
+    case "docker": case "podman": case "docker-compose": return checkDocker(program, args, stdin, context);
+    case "kubectl": case "oc": {
+      const inner = kubectlExecCommand(args);
+      if (!inner || context.depth >= MAX_DEPTH) throw new Unsafe();
+      return checkProgram(inner, { text: null, expands: false }, { ...context, depth: context.depth + 1 });
+    }
     case "systemctl": case "journalctl":
       allExact();
       if (!showsWith(program, ` ${values.join(" ")}`)) throw new Unsafe();
@@ -637,7 +845,7 @@ function checkGit(args: readonly Word[], context: Context): void {
   const sub = values[i];
   const rest = values.slice(i + 1);
   if (!sub || !GIT_READ_ONLY.has(sub)) throw new Unsafe();
-  if (rest.some((value) => value.startsWith("--output") || value === "-O" || value.startsWith("--open-files-in-pager") || value.startsWith("--ext-diff") || value.startsWith("--upload-pack"))) throw new Unsafe();
+  if (rest.some((value) => value.startsWith("--output") || value === "-O" || value.startsWith("--open-files-in-pager") || value.startsWith("--ext-diff") || /^--(upload-pack|receive-pack|exec)(=|$)/.test(value)) || (sub === "ls-remote" && rest.includes("-u"))) throw new Unsafe();
   if (sub === "worktree" || sub === "stash") { if (rest[0] !== "list") throw new Unsafe(); return; }
   if (sub === "config") {
     if (!rest.some((value) => /^(--get|--get-all|--get-regexp|--list|-l)$/.test(value)) || rest.some((value) => /^--(unset|unset-all|add|replace-all|edit|rename-section|remove-section)$/.test(value))) throw new Unsafe();
@@ -649,17 +857,78 @@ function checkGit(args: readonly Word[], context: Context): void {
   if (sub === "reflog" && rest.some((value) => /^(expire|delete|drop)$/.test(value))) throw new Unsafe();
 }
 
-function checkDocker(program: string, args: readonly Word[], context: Context): void {
+function checkDocker(program: string, args: readonly Word[], stdin: Stdin | null, context: Context): void {
+  // Global options (a remote host, a config folder) aren't read here.
+  if (args[0]?.value.startsWith("-")) throw new Unsafe();
+  const inner = dockerExecCommand(program, args);
+  if (inner) {
+    if (context.depth >= MAX_DEPTH) throw new Unsafe();
+    const interactive = args.some((arg) => /^-[a-zA-Z]*i|^--interactive$/.test(arg.value));
+    return checkProgram(inner, interactive ? stdin : { text: "", expands: false }, { ...context, depth: context.depth + 1 });
+  }
   if (!args.every((arg) => argSafe(arg, context))) throw new Unsafe();
   const values = args.map((arg) => arg.value);
-  // Global options (a remote host, a config folder) aren't read here.
-  if (values[0]?.startsWith("-")) throw new Unsafe();
   const [sub, sub2] = program === "docker-compose" ? ["compose", values[0]] : [values[0], values[1]];
   if (!sub) throw new Unsafe();
   if (DOCKER_READS.has(sub)) return;
   const group = DOCKER_GROUP_READS[sub];
   if (group && sub2 && group.has(sub2)) return;
   throw new Unsafe();
+}
+
+const DOCKER_EXEC_VALUES = /^(-e|--env|--env-file|-u|--user|-w|--workdir|--detach-keys|--index)$/;
+
+/**
+ * The command `docker exec`, `docker container exec` or `docker compose exec`
+ * runs inside the container, as argv; null for any other docker command, or
+ * when the words before it aren't exact.
+ */
+export function dockerExecCommand(program: string, args: readonly Word[]): Word[] | null {
+  const values = args.map((arg) => arg.value);
+  let i = 0;
+  if (program === "docker-compose") {
+    if (values[0] !== "exec") return null;
+    i = 1;
+  } else if (values[0] === "exec") i = 1;
+  else if ((values[0] === "container" || values[0] === "compose") && values[1] === "exec") i = 2;
+  else return null;
+  for (; i < args.length; i++) {
+    if (!exact(args[i]!)) return null;
+    const value = values[i]!;
+    if (value === "--") { i++; break; }
+    if (!value.startsWith("-")) break;
+    if (DOCKER_EXEC_VALUES.test(value)) i++;
+  }
+  // The container (or service), then the command.
+  const target = args[i];
+  if (!target || !exact(target)) return null;
+  const inner = args.slice(i + 1);
+  return inner.length ? inner : null;
+}
+
+/** The command `kubectl exec … -- command` runs in the pod; null for anything else, or when the words before it aren't exact. */
+export function kubectlExecCommand(args: readonly Word[]): Word[] | null {
+  const separator = args.findIndex((arg) => arg.value === "--" && arg.literal);
+  if (separator < 0 || !args.slice(0, separator).every(exact)) return null;
+  const before = args.slice(0, separator).map((arg) => arg.value);
+  const valueOptions = /^(-n|--namespace|-c|--container|--context|--kubeconfig|--cluster|--user|-f|--filename|--pod-running-timeout)$/;
+  const plain = before.filter((value, i) => !value.startsWith("-") && !valueOptions.test(before[i - 1] ?? ""));
+  if (plain[0] !== "exec" || plain.length !== 2) return null;
+  const inner = args.slice(separator + 1);
+  return inner.length ? inner : null;
+}
+
+/** The commands `find -exec/-execdir/-ok/-okdir … ;` runs on what it finds; words is null when one has no end. */
+export function findRuns(args: readonly Word[]): { words: Word[] | null }[] {
+  const runs: { words: Word[] | null }[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (!/^-(exec|execdir|ok|okdir)$/.test(args[i]!.value)) continue;
+    const end = args.findIndex((arg, at) => at > i && (arg.value === ";" || (arg.value === "+" && args[at - 1]?.value === "{}")));
+    runs.push({ words: end < 0 || end === i + 1 ? null : args.slice(i + 1, end) });
+    if (end < 0) break;
+    i = end;
+  }
+  return runs;
 }
 
 const CURL_VALUE_FLAGS = new Set("AbcCdDeEFHKmoQrtTuUwxXyYz");
@@ -748,7 +1017,7 @@ function checkPython(args: readonly Word[], stdin: Stdin | null, context: Contex
     // A script file is only known when this command wrote it.
     script = mode !== undefined && args[i]!.literal ? (context.files.get(mode) ?? null) : null;
   }
-  if (script === null || !pythonReads(script)) throw new Unsafe();
+  if (script === null || !pythonReads(script, context.depth)) throw new Unsafe();
 }
 
 function checkShell(args: readonly Word[], stdin: Stdin | null, context: Context): void {

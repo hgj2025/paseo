@@ -63,7 +63,7 @@ describe("commands run on another machine", () => {
     expect(readOnly(`ssh -o BatchMode=yes ny 'sudo python3 -' <<'PY'\n${sqlite}PY`)).toBe(true);
     expect(readOnly(`ssh ny 'sudo -n python3 - <<'\\''PY'\\''\n${sqlite}PY\necho done\n'`)).toBe(true);
     expect(readOnly(`python3 - <<'PY'\n${sqlite}PY`)).toBe(true);
-    for (const body of ["import subprocess\nsubprocess.run(['ls'])", "import os\nos.system('ls')", "open('/srv/x', 'w').write('1')", "import sqlite3\nsqlite3.connect('/srv/x.db').execute('UPDATE t SET a=1')", "import urllib.request\nurllib.request.urlopen(urllib.request.Request('http://x', data=b'1', method='PUT'))"]) {
+    for (const body of ["import subprocess\nsubprocess.run(['touch', '/srv/x'])", "import os\nos.system('ls')", "open('/srv/x', 'w').write('1')", "import sqlite3\nsqlite3.connect('/srv/x.db').execute('UPDATE t SET a=1')", "import urllib.request\nurllib.request.urlopen(urllib.request.Request('http://x', data=b'1', method='PUT'))"]) {
       expect(readOnly(`ssh ny 'sudo python3 -' <<'PY'\n${body}\nPY`), body).toBe(false);
     }
     // An unquoted heredoc is expanded first, so its text isn't known.
@@ -115,9 +115,10 @@ describe("what only reads", () => {
       "curl -sS https://example.com", "curl -fsSL -H 'Authorization: Bearer x' http://127.0.0.1:8080/metrics | grep x", "curl -sS -o /dev/null -w '%{http_code}' http://x/health", "curl -X GET http://x", "curl -I http://x",
       "sqlite3 -readonly /srv/a.db 'SELECT count(*) FROM t'", "sqlite3 'file:/srv/a.db?mode=ro' 'SELECT 1'", "sqlite3 -readonly a.db <<'SQL'\n.tables\nSELECT 1;\nSQL",
       "ssh ny 'curl -sS http://127.0.0.1:18081/metrics | grep mask'", "ssh ny 'sqlite3 -readonly /opt/x.db \"SELECT 1\"'", "ssh ny 'docker inspect xgate'",
+      "docker exec xgate ls /srv", "docker compose exec -T app cat /etc/hosts", "kubectl exec -n prod app -- cat /etc/hosts", "find . -name '*.ts' -exec grep -l TODO {} +",
     ]) expect(readOnly(text), text).toBe(true);
     for (const text of [
-      "docker restart xgate", "docker exec xgate ls", "docker -H ssh://ny ps", "docker compose up -d",
+      "docker restart xgate", "docker exec xgate touch /srv/x", "docker -H ssh://ny ps", "docker compose up -d",
       "curl -X PUT http://x", "curl -XPOST http://x", "curl --request DELETE http://x", "curl -d '{}' http://x", "curl --data-binary @f http://x", "curl -F f=@a http://x", "curl -T a http://x", "curl -o /srv/a http://x", "curl -sSo out http://x", "curl -O http://x/a", "curl $FLAGS http://x",
       "sqlite3 /srv/a.db 'SELECT 1'", "sqlite3 -readonly a.db \".shell touch x\"", "sqlite3 -readonly a.db \"ATTACH 'b.db' AS b\"", "sqlite3 -readonly a.db", "ssh ny 'sqlite3 /opt/x.db \"DELETE FROM t\"'",
     ]) expect(readOnly(text), text).toBe(false);
@@ -132,6 +133,78 @@ describe("what only reads", () => {
   it("counts scratch work in the temp folders as reading", () => {
     for (const text of ["rm -rf /tmp/x", "ls -la > /tmp/out.txt", "ls | tee /tmp/copy", "mkdir -p /tmp/work/a", "ssh devbox 'rm -rf /tmp/parity'", "orb -m devbox bash -lc 'openssl x509 -in /home/r/ca.pem -noout -dates; ls -la /home/r/*.pem; rm -rf /tmp/xgate-parity'"]) expect(readOnly(text), text).toBe(true);
     for (const text of ["rm -rf /tmp", "rm -rf /tmp/*", "rm -rf build", "ls > out.txt", "orb -m devbox rm -rf /srv", "orb delete devbox", "orb -m devbox bash -lc 'rm -rf /srv'"]) expect(readOnly(text), text).toBe(false);
+  });
+});
+
+describe("programs that run or write something of the bot's choosing", () => {
+  const asks = (texts: readonly string[]) => {
+    for (const text of texts) {
+      expect(isSafeReadOnlyCommand(text), text).toBe(false);
+      expect(irreversibleReason(command(text)), text).not.toBeNull();
+      expect(shouldAutoApproveMainChat({ [MAIN_CHAT_LABEL]: "true" }, command(text)), text).toBe(false);
+    }
+  };
+  const passes = (texts: readonly string[]) => {
+    for (const text of texts) expect(irreversibleReason(command(text)), text).toBeNull();
+  };
+
+  it("ask when an option of an allowed program runs a command or writes a file", () => {
+    asks([
+      "git ls-remote --upload-pack='touch /srv/pwn' host:repo", "git ls-remote -u 'touch /srv/pwn' origin", "git fetch --upload-pack='touch /srv/pwn' origin",
+      "git push --receive-pack='touch /srv/pwn' origin feature", "git -c core.pager='touch /srv/pwn' log", "git -ccore.pager=x log", "git --config-env=core.pager=X log",
+      "git diff --output=/srv/x", "git log -p --output /srv/x", "git rebase -x 'touch /srv/pwn' HEAD~2", "git config core.fsmonitor 'touch /srv/pwn'", "git clone -c core.hooksPath=/srv/h repo",
+      "GIT_PAGER='touch /srv/pwn' git log", "PAGER='sh -c id' man ls",
+      "rg --pre 'touch /srv/pwn' x", "rg --pre=./pre.sh x", "rg --pre-glob '*.gz' --pre zcat x",
+      "sed '1e touch /srv/pwn' f", "sed -n '/a/e touch /srv/pwn' f", "sed 's/a/b/e' f", "sed 's/a/b/w /srv/x' f", "sed -e 'p;w /srv/x' f", "sed --expression='$e id' f",
+      "tree -o /srv/x", "date -s '2020-01-01'", "date --set='2020-01-01'", "date 0101000020",
+      "sort --compress-program=sh x", "sort -o /srv/x x", "sort -uo/srv/x x",
+      "find . -exec touch {} \\;", "find . -execdir sh -c 'id > /srv/x' \\;", "find . -delete", "find . -fprint /srv/x",
+      "awk 'BEGIN{system(\"touch /srv/pwn\")}'", "awk '{print > \"/srv/x\"}' f", "awk '{print | \"sh\"}' f", "awk 'BEGIN{\"id\" | getline x}'",
+      "ssh host 'sed \"1e touch /srv/pwn\" f'", "ssh host 'sort --compress-program=sh x'",
+    ]);
+  });
+
+  it("let the same programs through when they only read or write scratch", () => {
+    passes([
+      "git log --oneline -5", "git diff --stat", "git push -u origin feature", "git commit -c HEAD", "git diff --output=/tmp/a.diff", "GIT_PAGER=cat git log", "PAGER=less git log", "git config --get core.pager",
+      "rg -n --hidden TODO", "sed -n '1,200p' f", "sed 's/a/b/g; /x/d' f", "sed -e 's|/e|/x|' f", "sed '1i\\\nheader' f", "sed 's/a/b/w /dev/stdout' f",
+      "tree -L 2", "tree -o /tmp/tree.txt", "date +%s", "date -u", "date -j -f '%Y-%m-%d' 2026-01-01 +%s", "date -d yesterday",
+      "sort -u x", "sort -o /tmp/sorted x", "find . -name '*.ts' -exec grep -l TODO {} +", "find /tmp/work -delete", "find . -name '*.log' -print",
+      "awk '{print $1 \" -> \" $2}' f", "awk -F: '$3 > 100 {print $1}' /etc/passwd", "awk '/a|b/ {print}' f", "awk '{print > \"/dev/stderr\"}' f",
+    ]);
+    expect(isSafeReadOnlyCommand("awk '{print $1 \" -> \" $2}' f")).toBe(true);
+    expect(isSafeReadOnlyCommand("sed -n '1,5p;$p' f")).toBe(true);
+  });
+
+  it("ask when the command is built at run time or run somewhere else", () => {
+    asks([
+      "eval ssh host touch x", "eval \"$CMD\"", "s=ssh; $s host touch x", "$(echo ssh) host touch x", "`echo ssh` host touch x", "ssh${IFS}host${IFS}touch${IFS}x", "\"$TOOL\" run",
+      "find . -maxdepth 0 -exec ssh host touch x \\;", "sudo $CMD", "timeout 5 $CMD", "xargs -I{} sh -c 'eval {}'", "bash -c \"$CMD\"", "env -S 'ssh host touch x'",
+      "watch -n 5 'touch /srv/x'", "parallel touch ::: a b", "kubectl exec pod -- touch x", "kubectl exec -it pod -- sh", "kubectl exec pod touch x", "docker exec c touch x",
+      "docker exec -u root c rm /etc/x", "docker compose exec app touch x", "docker container exec c touch x", "docker context use prod", "kubectl config use-context prod",
+      "cat > /tmp/r.sh <<'EOF'\neval \"$X\"\nEOF\nbash /tmp/r.sh",
+    ]);
+  });
+
+  it("let read-only commands through wherever they run", () => {
+    passes([
+      "eval ls -la", "\"$HOME/.local/bin/tool\" --version", "docker exec c cat /etc/hosts", "docker exec c sh -c 'echo $API_KEY'", "kubectl exec -n prod app -- ls /srv",
+      "watch -n 5 docker ps", "find . -exec grep -H x {} \\;", "docker context ls", "kubectl get pods", "sudo docker logs app",
+    ]);
+  });
+
+  it("checks what a Python script runs from a plain argv list", () => {
+    const script = (call: string) => `ssh ny 'sudo python3 - <<"PY"\nimport subprocess, json\np = ${call}\nfor line in p.stdout:\n    print(json.loads(line))\np.wait()\nPY'`;
+    expect(isSafeReadOnlyCommand(script('subprocess.Popen(["docker", "logs", "xgate"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)'))).toBe(true);
+    expect(isSafeReadOnlyCommand("python3 -c 'import subprocess; print(subprocess.check_output([\"git\", \"log\", \"-1\"], text=True))'")).toBe(true);
+    for (const call of [
+      'subprocess.Popen(["docker", "restart", "xgate"], stdout=subprocess.PIPE)', 'subprocess.Popen("docker logs xgate", shell=True, stdout=subprocess.PIPE)',
+      'subprocess.Popen(["docker", "logs", name], stdout=subprocess.PIPE)', 'subprocess.Popen(["docker", "logs", "x"], env={"DOCKER_HOST": "ssh://prod"})', 'subprocess.Popen(["sh", "-c", "touch /srv/x"])',
+    ]) expect(isSafeReadOnlyCommand(script(call)), call).toBe(false);
+    expect(isSafeReadOnlyCommand("python3 -c 'import subprocess as s; s.run([\"ls\"])'")).toBe(false);
+    // Here, a mutating argv is checked like the same command typed in the shell.
+    expect(irreversibleReason(command("python3 -c 'import subprocess; subprocess.run([\"ssh\", \"prod\", \"touch\", \"/srv/x\"])'"))).toBe("runs a command on another machine");
+    expect(irreversibleReason(command("python3 -c 'import subprocess; subprocess.run([\"git\", \"push\", \"--force\"])'"))).not.toBeNull();
   });
 });
 

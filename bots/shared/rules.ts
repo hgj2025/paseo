@@ -3,6 +3,7 @@ import { shellCommand } from "./commands";
 import { deletesOnlyTemp, sudoOnlyReads } from "./command-safety";
 import { remoteReason, writtenScriptsLeftOut } from "./remote";
 import { readsOnly } from "./shell-read-only";
+import { hiddenRunReason } from "./shell-runs";
 
 // Permission rules: what a bot may do without asking. Every permission request
 // is reduced to a subject (a shell command, or a named tool with its input) in a
@@ -63,7 +64,7 @@ const IRREVERSIBLE_COMMANDS: readonly [RegExp, string, ((command: string) => boo
   [/\b(gh|glab)\s+(pr|mr)\s+merge\b/, "merges a pull request"],
   [/\b(gh|glab)\s+(release|repo)\s+(create|delete|edit)\b/, "changes a release or repository"],
   [/\b(npm|pnpm|yarn|cargo|twine|gem)\s+publish\b/, "publishes a package"],
-  [/\b(kubectl|helm)\s+(delete|apply|rollout|scale|uninstall|upgrade|install)\b/, "changes a cluster"],
+  [/\b(kubectl|helm|oc)\s+(delete|apply|rollout|scale|uninstall|upgrade|install|create|patch|edit|replace|set|label|annotate|cordon|uncordon|drain|taint|run|expose|autoscale|cp|debug|rollback)\b/, "changes a cluster"],
   [/\bterraform\s+(apply|destroy)\b/, "changes infrastructure"],
   [/\b(drop|truncate)\s+(table|database|schema)\b/i, "drops data"],
   [/\bdelete\s+from\b/i, "deletes data"],
@@ -95,9 +96,12 @@ function patternReason(command: string): string | null {
   return null;
 }
 
-function commandReason(command: string): string | null {
+function commandReason(command: string, depth = 0): string | null {
+  if (depth > 4) return "runs a command nested too deep to read";
+  const written = writtenScriptsLeftOut(command);
   // What runs on another machine is out of sight of the local checks; only a read-only remote command (see readsOnly) gets past.
-  return patternReason(writtenScriptsLeftOut(command)) ?? remoteReason(command);
+  // So is what a harmless-looking program runs for the bot (`git --upload-pack`, `find -exec`, `eval`); see shell-runs.ts.
+  return patternReason(written) ?? remoteReason(command) ?? hiddenRunReason(written, (inner) => (readsOnly(inner) ? null : commandReason(inner, depth + 1)), depth);
 }
 
 const COMMAND_KEYS = /^(command|commands|cmd|script|shell|args|argv|run)$/i;
