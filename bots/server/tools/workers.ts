@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { z } from "zod";
 import { cleanSessionTitle } from "../../shared/workers";
+import { formatBotPermissions, listBotPermissions } from "../bot-permissions";
 import { listWorkers, startWorker, workerSummary, type WorkerReports, type WorkerSummary } from "../workers";
 import type { PaseoApi } from "../paseo";
 import { defineTool, type ToolCaller } from "./mcp";
@@ -77,6 +78,17 @@ export const listWorkersTool = defineTool({
       }
     }
     return lines.length ? lines.join("\n") : "You have no workers or tracked child sessions.";
+  },
+});
+
+export const listBotPermissionsTool = defineTool({
+  name: "list_bot_permissions",
+  description:
+    "List the approval requests waiting for the user in your own sessions: your main chat, channel, routine and background chats, your workers (worktree and in-place), chats you asked of other bots, and sessions you continued. Each gives the session id and title, the tool, what it would do, and the request id. Use this, not Paseo's list_pending_permissions, which only lists sessions created as children of the calling session. Read-only: the user answers the requests in Paseo.",
+  input: z.object({}),
+  available: local,
+  async run(_args, { bot, host }) {
+    return formatBotPermissions(await listBotPermissions(host.requirePaseo(), bot.id, workerReports));
   },
 });
 
