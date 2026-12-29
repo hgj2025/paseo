@@ -31,7 +31,15 @@ import type { PaseoApi } from "./paseo";
 import type { WorkBoard } from "./work-board";
 
 const run = promisify(execFile);
-const REPLY_CHARS = 4_000;
+/** Of a worker's reply, what a report or one check_worker call carries. */
+const REPLY_CHARS = 10_000;
+
+/** A part of a reply, saying how to get the rest, so the worker isn't asked to write it again. */
+export function replyPart(reply: string, workerId: string, offset = 0): string {
+  const end = offset + REPLY_CHARS;
+  if (reply.length <= end) return reply.slice(offset);
+  return `${reply.slice(offset, end)}\n[Characters ${offset}-${end} of ${reply.length}. For the rest call check_worker with worker_id ${workerId} and offset ${end}; don't ask the worker to repeat it.]`;
+}
 const WATCH_RETENTION_MS = 14 * 86_400_000;
 
 export interface StartWorkerInput {
@@ -173,7 +181,7 @@ async function lastReply(paseo: PaseoApi, agentId: string, turnId?: string | nul
 }
 
 /** A worker's state for its own bot only; null for anything else. */
-export async function workerSummary(paseo: PaseoApi, botId: string, workerId: string): Promise<WorkerSummary | null> {
+export async function workerSummary(paseo: PaseoApi, botId: string, workerId: string, offset = 0): Promise<WorkerSummary | null> {
   const snapshot = await paseo.agents.ref(workerId).refresh().catch(() => null);
   const agent = snapshot?.agent;
   if (!agent || agent.labels?.[WORKER_LABEL] !== botId) return null;
@@ -186,7 +194,7 @@ export async function workerSummary(paseo: PaseoApi, botId: string, workerId: st
     branch: workerOrigin(agent.metadata)?.branch ?? null,
     cwd: agent.cwd,
     pullRequest: pullRequestUrl(reply),
-    reply: reply.length > REPLY_CHARS ? `${reply.slice(0, REPLY_CHARS)}\n[shortened]` : reply,
+    reply: replyPart(reply, agent.id, offset),
     updatedAt: agent.updatedAt,
     archived: Boolean(agent.archivedAt),
   };
@@ -488,7 +496,7 @@ export class WorkerReports {
         return null;
       });
       const title = event.agent.title?.trim() || "Untitled worker";
-      const body = reply.length > REPLY_CHARS ? `${reply.slice(0, REPLY_CHARS)}\n[shortened]` : reply;
+      const body = replyPart(reply, event.agent.id);
       const report: Report = {
         id, workerId: event.agent.id, chatId: origin.chatId, botId: origin.botId, createdAt: Date.now(), settled: false,
         text: [
@@ -497,7 +505,7 @@ export class WorkerReports {
           `Your worker "${title}" (${event.agent.id}, branch ${origin.branch} of ${origin.repo}) ${outcome}.`,
           pr ? `Pull request: ${pr}` : "No pull request link in its reply yet.",
           ...(item ? [`Work item: ${item.title} (id ${item.id}, now ${item.status}).${item.goal ? ` Goal: ${item.goal.slice(0, 500).replaceAll("~~~", "~ ~ ~")}` : ""}`] : []),
-          ...(body ? ["~~~worker-reply", body.replaceAll("~~~", "~ ~ ~"), "~~~"] : []),
+          ...(body ? ["~~~worker-reply", body.replaceAll("~~~", "~ ~ ~"), "~~~"] : ["It ended without a written reply. If its work isn't finished, tell it how to go on; otherwise ask it for its conclusion."]),
           "",
           "Decide the next step: if the task isn't finished yet and the next step is clear (e.g. it asked whether to continue or tests failed with an obvious fix), advance it directly with message_worker / continue_session and briefly sync progress to the user here; otherwise check the evidence against the goal, update the work item with update_work, and give the user the outcome, key artifacts (like PR links), or the one decision you need.",
         ].join("\n"),

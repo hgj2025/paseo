@@ -81,11 +81,11 @@ export const listWorkersTool = defineTool({
 
 export const checkWorkerTool = defineTool({
   name: "check_worker",
-  description: "Read one of your workers' current state, its pull request link and its last reply.",
-  input: z.object({ worker_id: z.string().min(1).max(200) }),
+  description: "Read one of your workers' current state, its pull request link and its last reply. A long reply comes in parts: pass the offset named at the end of a part to read on.",
+  input: z.object({ worker_id: z.string().min(1).max(200), offset: z.number().int().min(0).optional() }),
   available: local,
-  async run({ worker_id }, { bot, host }) {
-    const worker = await workerSummary(host.requirePaseo(), bot.id, worker_id);
+  async run({ worker_id, offset }, { bot, host }) {
+    const worker = await workerSummary(host.requirePaseo(), bot.id, worker_id, offset);
     if (!worker) throw new Error("That isn't one of your workers.");
     return describe(worker, true);
   },

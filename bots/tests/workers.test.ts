@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { checkWorkerTool, listWorkersTool, messageWorkerTool, setWorkerReports } from "../server/tools/workers";
-import { listAllManagedSessions, listManagedSessions, startWorker, WorkerReports } from "../server/workers";
+import { listAllManagedSessions, listManagedSessions, startWorker, WorkerReports, replyPart } from "../server/workers";
 import { BOT_LABEL } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
 import { ASKED_BY_LABEL } from "../shared/handoff";
@@ -124,6 +124,13 @@ describe("starting a worker", () => {
 });
 
 describe("worker reports", () => {
+  it("carries a long reply in parts that say how to read on", () => {
+    const reply = "x".repeat(10_000) + "the end";
+    expect(replyPart("short", "w")).toBe("short");
+    expect(replyPart(reply, "w")).toContain("Characters 0-10000 of 10007");
+    expect(replyPart(reply, "w")).toContain("worker_id w and offset 10000");
+    expect(replyPart(reply, "w", 10_000)).toBe("the end");
+  });
   function fixture(name: string) {
     const host = fakeHost([makeBot({ id: "scout", name: "Scout" })]);
     const agents: Record<string, { labels?: Record<string, string>; status?: string; archivedAt?: string | null; pendingPermissions?: unknown[]; metadata?: Record<string, unknown> }> = {

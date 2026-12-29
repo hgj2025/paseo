@@ -17,7 +17,7 @@ import type { BotHost } from "../data";
 import { homeIndicatorInset } from "../keyboard";
 import { CONTENT_MAX_WIDTH, errorText, nativeTokens, placeholderColor, useHover } from "../native";
 import { newMessageId, rememberSent } from "../sent-attachments";
-import { addPending, discardPending } from "./pending-messages";
+import { addPending, discardPending, removePending } from "./pending-messages";
 import { stopAgent } from "../stop-agent";
 import { measureAnchor, useMenu, type MenuEntry } from "../ui/Menu";
 import { decodeUtf8, domNode, focusWithRetries, listenForFileDrop, listenForImagePaste, pickFileHandles, surfaceIsVisible, type FileHandle } from "../web";
@@ -339,11 +339,18 @@ function ChatComposer({ colors, bot, host, agentId, running, renewable = false, 
     if (agentId && agent && renewable && !agent.archivedAt && queue.length === 0 && !typed.startsWith("/") && mainChatIsFull(agent)) {
       // The fresh chat keeps the model this one was on.
       const current: ModelChoice = { provider: agent.provider, model: agent.model ?? null, thinkingOptionId: agent.thinkingOptionId ?? null, modeId: agent.currentModeId ?? null };
-      await onStart({ text: outgoing, messageId, ...wire, choice: choice ?? current, continues: agentId });
+      // Shown here until the fresh chat opens with its own copy.
+      addPending(draftKey, { messageId, text: outgoing, sentAt: Date.now() });
+      try {
+        await onStart({ text: outgoing, messageId, ...wire, choice: choice ?? current, continues: agentId });
+      } finally {
+        removePending(draftKey, [messageId]);
+      }
       if (choice) settleModelChoice(draftKey, choice);
       return;
     }
     if (agentId && host.api && choice && choice.provider !== agent?.provider) {
+      if (!running) addPending(draftKey, { messageId, text: outgoing, sentAt: Date.now() });
       const { deliveryStatus } = await providerSwitch(host.api.agents.ref(agentId)).switchProvider({
         ...choice,
         // The old provider's options don't carry over.
@@ -354,7 +361,11 @@ function ChatComposer({ colors, bot, host, agentId, running, renewable = false, 
         ...(running ? { activeTurnBehavior: "queue" as const } : {}),
         ...(wire.images.length ? { images: wire.images } : {}),
         ...(wire.attachments.length ? { attachments: wire.attachments } : {}),
+      }).catch((error: unknown) => {
+        discardPending(messageId);
+        throw error;
       });
+      if (deliveryStatus === "queued") discardPending(messageId);
       // The new provider has its own commands.
       commandCache.delete(agentId);
       if (mounted.current) setCommandState(null);
