@@ -83,3 +83,29 @@ export function runsElsewhere(botHostId: string | null | undefined, selfHostId: 
 export function runsElsewhereNote(hostLabel: string): string {
   return `运行在 ${hostLabel}，此处不显示子会话`;
 }
+
+/**
+ * Which row of a bot marks what's open. Every bot can unfold to at least its 主对话 row; unfolded,
+ * that row marks the open main chat, folded, the bot line does. An open child session without
+ * a visible row of its own marks its bot.
+ */
+export function botRowSelection(input: {
+  /** The bot's page (main chat or home) is the open screen. */
+  pageOpen: boolean;
+  home: boolean;
+  expanded: boolean;
+  activeAgentId: string | null;
+  sessionIds: readonly string[];
+  visibleSessionIds: readonly string[];
+}): { bot: boolean; main: boolean } {
+  const { pageOpen, home, expanded, activeAgentId, sessionIds, visibleSessionIds } = input;
+  const main = expanded && pageOpen && !home;
+  const hiddenChildOpen = !!activeAgentId && sessionIds.includes(activeAgentId) && (!expanded || !visibleSessionIds.includes(activeAgentId));
+  return { bot: (pageOpen && !main) || hiddenChildOpen, main };
+}
+
+/** A sidebar row's fill: the sidebar's selected surface, else the hover highlight. */
+export function sidebarRowFill(state: { selected: boolean; hovered: boolean }, fills: { selected: string; hover: string }): string | undefined {
+  if (state.selected) return fills.selected;
+  return state.hovered ? fills.hover : undefined;
+}

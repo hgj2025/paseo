@@ -11,7 +11,8 @@ import { Avatar, AvatarTheme } from "./Avatar";
 import { RenameDialog } from "./BotDialogs";
 import { useAllManagedSessions, useChatInvalidation } from "./data";
 import { hostIsOffline, relativeTime } from "../shared/sidebar";
-import { botLatestAt, botNeedsYou, botSummaryLine, runsElsewhere, runsElsewhereNote, sessionTitle, splitChildSessions } from "../shared/sidebar-hub";
+import { botLatestAt, botNeedsYou, botRowSelection, botSummaryLine, runsElsewhere, runsElsewhereNote, sessionTitle, sidebarRowFill, splitChildSessions } from "../shared/sidebar-hub";
+import { nativeTokens } from "./native";
 import { confirmDialog } from "./native";
 import { NewBotFlow } from "./NewBotFlow";
 import { SearchField } from "./panel/controls";
@@ -211,6 +212,9 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
 
   const colors = theme.colors;
   const dark = theme.isDark ?? true;
+  // In light themes the sidebar is surface2 itself, so rows need the sidebar's own selected surface.
+  const tokens = nativeTokens(colors);
+  const fills = { selected: tokens.surfaceSidebarSelected, hover: tokens.interactionHighlight };
   const palette = {
     accent: colors.accent ?? colors.primary ?? colors.foreground,
     warning: colors.warning ?? "#f59e0b",
@@ -341,7 +345,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                     onPress={() => openManagedSession(bot, session)}
                     style={(state) => [
                       styles.attentionRow,
-                      isInteractiveState(state) && { backgroundColor: colors.surface2 },
+                      { backgroundColor: sidebarRowFill({ selected: false, hovered: isInteractiveState(state) }, fills) },
                     ]}
                   >
                     <View style={[styles.dot, { backgroundColor: accentColor, marginTop: 4 }]} />
@@ -396,7 +400,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
               <View style={styles.rowMain}>
                 <SearchField colors={colors} value={query} onChangeText={setQuery} placeholder="查找 Bot…" autoFocus />
               </View>
-              <Pressable accessibilityRole="button" accessibilityLabel="关闭查找" onPress={() => setQuery(null)} style={(state) => [styles.iconBtn, isInteractiveState(state) && { backgroundColor: colors.surface2 }]}>
+              <Pressable accessibilityRole="button" accessibilityLabel="关闭查找" onPress={() => setQuery(null)} style={(state) => [styles.iconBtn, isInteractiveState(state) && { backgroundColor: fills.hover }]}>
                 <Icon name="X" size={14} color={colors.foregroundMuted} />
               </Pressable>
             </View>
@@ -429,30 +433,35 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                     : repoCount === 1
                       ? (bot.repos[0]!.name.trim() || folderLabel(bot.repos[0]!.path))
                       : folderLabel(bot.cwd);
-                const collapsed = sessions.length > 0 && isCollapsed(bot.id);
+                const collapsed = isCollapsed(bot.id);
                 // A folder named after the bot says nothing new.
                 const ownName = repoTag?.toLowerCase() === bot.name.trim().toLowerCase();
                 const scopeTag = [bot.archived ? "已归档" : null, hostTag, ownName ? null : repoTag].filter(Boolean).join(" · ") || null;
                 const pageOpen = openBot?.botId === bot.id;
-                const expanded = sessions.length > 0 && !collapsed;
-                // With the list open, its 主对话 row marks the open chat; folded, the bot line does.
-                const mainRowSelected = expanded && pageOpen && !openBot?.home;
-                // An open child session without a visible row of its own marks its bot instead.
-                const childOpen = !!activeAgentId && sessions.some((s) => s.id === activeAgentId) && (collapsed || !visibleSessions.some((s) => s.id === activeAgentId));
-                const selectedRow = (pageOpen && !mainRowSelected) || childOpen;
+                const expanded = !collapsed;
+                const selection = botRowSelection({
+                  pageOpen,
+                  home: openBot?.home === true,
+                  expanded,
+                  activeAgentId,
+                  sessionIds: sessions.map((s) => s.id),
+                  visibleSessionIds: visibleSessions.map((s) => s.id),
+                });
+                const mainRowSelected = selection.main;
+                const selectedRow = selection.bot;
 
                 return (
                   <View key={bot.id} style={styles.botGroup}>
                     <BotLine
                       selected={selectedRow}
-                      highlight={colors.surface2}
+                      fills={fills}
                       compact={Boolean(layout?.compact)}
                       muted={colors.foregroundMuted}
                       name={bot.name}
                       onMenu={(anchor) => openBotMenu(bot, anchor)}
                       onHome={() => openBotHome(bot)}
                       homeColor={pageOpen && openBot?.home ? colors.foreground : colors.foregroundMuted}
-                      toggle={sessions.length > 0 ? { collapsed, onPress: () => void toggleCollapsed(bot.id) } : null}
+                      toggle={{ collapsed, onPress: () => void toggleCollapsed(bot.id) }}
                       onPress={() => openMainChat(bot)}
                     >
                       <Avatar avatar={bot.avatar} size={20} dark={dark} />
@@ -493,7 +502,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                           onPress={() => openMainChat(bot)}
                           style={(state) => [
                             styles.workerRow,
-                            (mainRowSelected || isInteractiveState(state)) && { backgroundColor: colors.surface2 },
+                            { backgroundColor: sidebarRowFill({ selected: mainRowSelected, hovered: isInteractiveState(state) }, fills) },
                           ]}
                         >
                           <Icon name="MessageSquare" size={12} color={colors.foregroundMuted} />
@@ -503,14 +512,14 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                           {summary?.mainAt ? <Text style={[styles.timeText, { color: colors.foregroundMuted }]}>{relativeTime(summary.mainAt)}</Text> : null}
                         </Pressable>
                         {recentSessions.map((session) => (
-                          <ChildSessionRow key={session.id} session={session} selected={activeAgentId === session.id} colors={colors} palette={palette} onPress={() => openManagedSession(bot, session)} />
+                          <ChildSessionRow key={session.id} session={session} selected={activeAgentId === session.id} colors={colors} fills={fills} palette={palette} onPress={() => openManagedSession(bot, session)} />
                         ))}
                         {olderSessions.length > 0 ? (
                           <Pressable
                             accessibilityRole="button"
                             accessibilityState={{ expanded: showOlder }}
                             onPress={() => setOlderOpen((current) => ({ ...current, [bot.id]: !showOlder }))}
-                            style={(state) => [styles.workerRow, isInteractiveState(state) && { backgroundColor: colors.surface2 }]}
+                            style={(state) => [styles.workerRow, { backgroundColor: sidebarRowFill({ selected: false, hovered: isInteractiveState(state) }, fills) }]}
                           >
                             <Icon name={showOlder ? "ChevronDown" : "ChevronRight"} size={12} color={colors.foregroundMuted} />
                             <Text style={[styles.moreText, { color: colors.foregroundMuted }]}>
@@ -520,7 +529,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                         ) : null}
                         {showOlder
                           ? olderSessions.map((session) => (
-                              <ChildSessionRow key={session.id} session={session} selected={activeAgentId === session.id} colors={colors} palette={palette} onPress={() => openManagedSession(bot, session)} />
+                              <ChildSessionRow key={session.id} session={session} selected={activeAgentId === session.id} colors={colors} fills={fills} palette={palette} onPress={() => openManagedSession(bot, session)} />
                             ))
                           : null}
                       </View>
@@ -579,7 +588,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                   accessibilityRole="button"
                   accessibilityLabel={hostTitle ? `${hostTitle} 的 Bot 列表选项` : "Bot 列表选项"}
                   onPress={openHeaderMenu}
-                  style={(state) => [styles.iconBtn, isInteractiveState(state) && { backgroundColor: colors.surface2 }]}
+                  style={(state) => [styles.iconBtn, isInteractiveState(state) && { backgroundColor: fills.hover }]}
                 >
                   <Icon name="Ellipsis" size={14} color={colors.foregroundMuted} />
                 </Pressable>
@@ -590,7 +599,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                 onPress={openNewBot}
                 style={(state) => [
                   styles.iconBtn,
-                  isInteractiveState(state) && { backgroundColor: colors.surface2 },
+                  isInteractiveState(state) && { backgroundColor: fills.hover },
                 ]}
               >
                 <Icon name="Plus" size={14} color={colors.foregroundMuted} />
@@ -634,10 +643,11 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
 }
 
 /** One child session under its bot: status dot, title, when it last moved, and what it's waiting on. */
-function ChildSessionRow({ session, selected, colors, palette, onPress }: {
+function ChildSessionRow({ session, selected, colors, fills, palette, onPress }: {
   session: ManagedSessionSummary;
   selected: boolean;
   colors: SidebarHubTheme["colors"];
+  fills: { selected: string; hover: string };
   palette: { warning: string; danger: string; success: string; muted: string };
   onPress(): void;
 }) {
@@ -649,7 +659,7 @@ function ChildSessionRow({ session, selected, colors, palette, onPress }: {
       accessibilityRole="button"
       accessibilityState={{ selected }}
       onPress={onPress}
-      style={(state) => [styles.workerRow, (selected || isInteractiveState(state)) && { backgroundColor: colors.surface2 }]}
+      style={(state) => [styles.workerRow, { backgroundColor: sidebarRowFill({ selected, hovered: isInteractiveState(state) }, fills) }]}
     >
       <View style={[styles.dot, { backgroundColor: session.archived ? palette.muted : sessionDotColor(session, palette) }, session.archived && { opacity: 0.5 }]} />
       <View style={styles.rowMain}>
@@ -673,14 +683,14 @@ function ChildSessionRow({ session, selected, colors, palette, onPress }: {
  * One bot: the chevron folds its child sessions, the name opens its main chat, the house its
  * home. The buttons are siblings, not children, so pressing one can't also open the chat.
  */
-function BotLine({ selected, highlight, compact, muted, name, toggle, homeColor, onPress, onMenu, onHome, children }: {
+function BotLine({ selected, fills, compact, muted, name, toggle, homeColor, onPress, onMenu, onHome, children }: {
   selected: boolean;
-  highlight: string;
+  fills: { selected: string; hover: string };
   compact: boolean;
   muted: string;
   name: string;
-  /** Null without child sessions to fold; the space stays so names line up. */
-  toggle: { collapsed: boolean; onPress(): void } | null;
+  /** Folds the bot's 主对话 and child session rows. */
+  toggle: { collapsed: boolean; onPress(): void };
   homeColor: string;
   onPress(): void;
   onMenu(anchor: LayoutRectangle): void;
@@ -695,22 +705,18 @@ function BotLine({ selected, highlight, compact, muted, name, toggle, homeColor,
     <View
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => setHovered(false)}
-      style={[styles.botLine, (selected || hovered) && { backgroundColor: highlight }]}
+      style={[styles.botLine, { backgroundColor: sidebarRowFill({ selected, hovered }, fills) }]}
     >
-      {toggle ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`${toggle.collapsed ? "展开" : "收起"} ${name} 的子会话`}
-          accessibilityState={{ expanded: !toggle.collapsed }}
-          hitSlop={4}
-          onPress={toggle.onPress}
-          style={styles.chevronBtn}
-        >
-          <Icon name={toggle.collapsed ? "ChevronRight" : "ChevronDown"} size={12} color={muted} />
-        </Pressable>
-      ) : (
-        <View style={styles.chevronBtn} />
-      )}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${toggle.collapsed ? "展开" : "收起"} ${name} 的会话`}
+        accessibilityState={{ expanded: !toggle.collapsed }}
+        hitSlop={4}
+        onPress={toggle.onPress}
+        style={styles.chevronBtn}
+      >
+        <Icon name={toggle.collapsed ? "ChevronRight" : "ChevronDown"} size={12} color={muted} />
+      </Pressable>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`打开 ${name} 主对话`}

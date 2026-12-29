@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { automationRows, nextRunLabel } from "../shared/automations";
 import type { Routine } from "../shared/bot";
 import type { BotSummary, ManagedSessionSummary } from "../shared/rpc";
-import { botLatestAt, botNeedsYou, botSummaryLine, RECENT_SESSION_LIMIT, runsElsewhere, runsElsewhereNote, sessionTitle, splitChildSessions } from "../shared/sidebar-hub";
+import { botLatestAt, botNeedsYou, botSummaryLine, RECENT_SESSION_LIMIT, botRowSelection, runsElsewhere, runsElsewhereNote, sessionTitle, sidebarRowFill, splitChildSessions } from "../shared/sidebar-hub";
 import type { WorkItem, WorkStatus } from "../shared/work";
 import { groupWork, workItemTarget } from "../shared/work-groups";
 
@@ -132,5 +132,32 @@ describe("opening a work item", () => {
     expect(workItemTarget({ status: "review", workers: ["w1"] })).toEqual({ kind: "agent", id: "w1" });
     expect(workItemTarget({ status: "waiting_user", workers: ["w1"] })).toEqual({ kind: "main" });
     expect(workItemTarget({ status: "todo", workers: [] })).toEqual({ kind: "main" });
+  });
+});
+
+describe("which bot row marks what's open", () => {
+  const base = { pageOpen: false, home: false, expanded: true, activeAgentId: null, sessionIds: [], visibleSessionIds: [] };
+
+  it("marks the 主对话 row when the bot unfolds, even with no child sessions", () => {
+    expect(botRowSelection({ ...base, pageOpen: true })).toEqual({ bot: false, main: true });
+  });
+
+  it("marks the bot line when it's folded or its home is open", () => {
+    expect(botRowSelection({ ...base, pageOpen: true, expanded: false })).toEqual({ bot: true, main: false });
+    expect(botRowSelection({ ...base, pageOpen: true, home: true })).toEqual({ bot: true, main: false });
+  });
+
+  it("marks the bot line for an open child session with no visible row", () => {
+    expect(botRowSelection({ ...base, activeAgentId: "w1", sessionIds: ["w1"], visibleSessionIds: [] })).toEqual({ bot: true, main: false });
+    expect(botRowSelection({ ...base, activeAgentId: "w1", sessionIds: ["w1"], visibleSessionIds: ["w1"] })).toEqual({ bot: false, main: false });
+    expect(botRowSelection({ ...base, expanded: false, activeAgentId: "w1", sessionIds: ["w1"], visibleSessionIds: ["w1"] })).toEqual({ bot: true, main: false });
+    expect(botRowSelection({ ...base, activeAgentId: "other", sessionIds: ["w1"] })).toEqual({ bot: false, main: false });
+  });
+
+  it("fills a selected row with the sidebar's selected surface, which wins over hover", () => {
+    const fills = { selected: "sel", hover: "hov" };
+    expect(sidebarRowFill({ selected: true, hovered: true }, fills)).toBe("sel");
+    expect(sidebarRowFill({ selected: false, hovered: true }, fills)).toBe("hov");
+    expect(sidebarRowFill({ selected: false, hovered: false }, fills)).toBeUndefined();
   });
 });
