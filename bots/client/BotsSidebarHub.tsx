@@ -6,11 +6,12 @@ import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View, type LayoutRectangle, type PressableStateCallbackType } from "react-native";
 import { DEFAULT_BOT_LIST_UI, type Bot } from "../shared/bot";
 import { domainGroups, removeBot } from "../shared/groups";
-import type { ManagedSessionSummary } from "../shared/rpc";
+import type { BotSummary, ManagedSessionSummary } from "../shared/rpc";
 import { Avatar, AvatarTheme } from "./Avatar";
 import { RenameDialog } from "./BotDialogs";
 import { useAllManagedSessions, useChatInvalidation } from "./data";
-import { hostIsOffline } from "../shared/sidebar";
+import { hostIsOffline, relativeTime } from "../shared/sidebar";
+import { botLatestAt, botNeedsYou, botSummaryLine, sessionTitle, splitChildSessions } from "../shared/sidebar-hub";
 import { confirmDialog } from "./native";
 import { NewBotFlow } from "./NewBotFlow";
 import { SearchField } from "./panel/controls";
@@ -53,8 +54,6 @@ interface AttentionEntry {
   session: ManagedSessionSummary;
 }
 
-const MAX_SESSIONS_PER_BOT = 5;
-
 function isInteractiveState(state: PressableStateCallbackType): boolean {
   return Boolean(state.pressed || (state as { hovered?: boolean }).hovered);
 }
@@ -84,13 +83,7 @@ function kindShortLabel(kind: ManagedSessionSummary["kind"]): string | null {
   return null;
 }
 
-function sessionLatestTimestamp(bot: Bot, sessions: readonly ManagedSessionSummary[]): string {
-  let latest = bot.updatedAt || "";
-  for (const session of sessions) {
-    if (session.updatedAt > latest) latest = session.updatedAt;
-  }
-  return latest;
-}
+const NO_SUMMARIES: Record<string, BotSummary> = {};
 
 /**
  * Embedded Bot-primary cockpit for Paseo's main sidebar.
@@ -155,7 +148,10 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
     [settings, showArchived],
   );
   const managedQuery = useAllManagedSessions(settings.status === "ready" && bots.length > 0);
-  const byBotId = managedQuery.data ?? {};
+  const byBotId = managedQuery.data?.byBotId ?? {};
+  const summaryByBotId = managedQuery.data?.summaryByBotId ?? NO_SUMMARIES;
+  // Folds of older child sessions start closed and aren't saved.
+  const [olderOpen, setOlderOpen] = useState<Record<string, boolean>>({});
 
   const hostLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -174,6 +170,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
     for (const bot of bots) {
       const sessions = byBotId[bot.id] ?? [];
       for (const session of sessions) {
+        if (session.archived) continue;
         if (session.waitingForPermission || session.status === "error") {
           attentionList.push({ bot, session });
         }
@@ -188,19 +185,20 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
       return aPerm - bPerm || b.session.updatedAt.localeCompare(a.session.updatedAt);
     });
 
+    const latestAt = (bot: Bot) => botLatestAt(byBotId[bot.id] ?? [], summaryByBotId[bot.id]) ?? bot.updatedAt ?? "";
     const ordered = [...bots].sort((a, b) => {
       const aSessions = byBotId[a.id] ?? [];
       const bSessions = byBotId[b.id] ?? [];
-      const aAlert = aSessions.some((s) => s.waitingForPermission || s.status === "error") ? 0 : 1;
-      const bAlert = bSessions.some((s) => s.waitingForPermission || s.status === "error") ? 0 : 1;
+      const aAlert = botNeedsYou(aSessions, summaryByBotId[a.id]) > 0 ? 0 : 1;
+      const bAlert = botNeedsYou(bSessions, summaryByBotId[b.id]) > 0 ? 0 : 1;
       if (aAlert !== bAlert) return aAlert - bAlert;
       const aPin = a.pinned ? 0 : 1;
       const bPin = b.pinned ? 0 : 1;
       if (aPin !== bPin) return aPin - bPin;
-      const aRun = aSessions.some((s) => isRunning(s.status)) ? 0 : 1;
-      const bRun = bSessions.some((s) => isRunning(s.status)) ? 0 : 1;
+      const aRun = aSessions.some((s) => !s.archived && isRunning(s.status)) ? 0 : 1;
+      const bRun = bSessions.some((s) => !s.archived && isRunning(s.status)) ? 0 : 1;
       if (aRun !== bRun) return aRun - bRun;
-      return sessionLatestTimestamp(b, bSessions).localeCompare(sessionLatestTimestamp(a, aSessions));
+      return latestAt(b).localeCompare(latestAt(a));
     });
 
     const terms = (query ?? "").trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
@@ -209,7 +207,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
       return terms.every((term) => text.includes(term));
     });
     return { attention: attentionList, groupedBots: domainGroups(matching), totalRunning: running };
-  }, [bots, byBotId, query]);
+  }, [bots, byBotId, summaryByBotId, query]);
 
   const colors = theme.colors;
   const dark = theme.isDark ?? true;
@@ -415,10 +413,13 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
               ) : null}
               {group.bots.map((bot) => {
                 const sessions = byBotId[bot.id] ?? [];
-                const waitingCount = sessions.filter((s) => s.waitingForPermission || s.status === "error").length;
-                const runningCount = sessions.filter((s) => isRunning(s.status)).length;
-                const visibleSessions = sessions.slice(0, MAX_SESSIONS_PER_BOT);
-                const overflowCount = Math.max(0, sessions.length - MAX_SESSIONS_PER_BOT);
+                const summary = summaryByBotId[bot.id];
+                const needsYou = botNeedsYou(sessions, summary);
+                const summaryLine = botSummaryLine(sessions, summary);
+                const latestAt = botLatestAt(sessions, summary);
+                const { visible: recentSessions, older: olderSessions } = splitChildSessions(sessions);
+                const showOlder = olderOpen[bot.id] === true;
+                const visibleSessions = showOlder ? [...recentSessions, ...olderSessions] : recentSessions;
                 const repoCount = bot.repos?.length ?? 0;
                 const hostTag = bot.hostId ? (hostLabels.get(bot.hostId) ?? "远程主机") : null;
                 const repoTag =
@@ -432,9 +433,12 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                 const ownName = repoTag?.toLowerCase() === bot.name.trim().toLowerCase();
                 const scopeTag = [bot.archived ? "已归档" : null, hostTag, ownName ? null : repoTag].filter(Boolean).join(" · ") || null;
                 const pageOpen = openBot?.botId === bot.id;
+                const expanded = sessions.length > 0 && !collapsed;
+                // With the list open, its 主对话 row marks the open chat; folded, the bot line does.
+                const mainRowSelected = expanded && pageOpen && !openBot?.home;
                 // An open child session without a visible row of its own marks its bot instead.
                 const childOpen = !!activeAgentId && sessions.some((s) => s.id === activeAgentId) && (collapsed || !visibleSessions.some((s) => s.id === activeAgentId));
-                const selectedRow = pageOpen || childOpen;
+                const selectedRow = (pageOpen && !mainRowSelected) || childOpen;
 
                 return (
                   <View key={bot.id} style={styles.botGroup}>
@@ -462,76 +466,61 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                               {scopeTag}
                             </Text>
                           ) : null}
+                          <View style={styles.spacer} />
+                          {latestAt ? <Text style={[styles.timeText, { color: colors.foregroundMuted }]}>{relativeTime(latestAt)}</Text> : null}
                         </View>
-                      </View>
-                      <View style={styles.badges}>
-                        {waitingCount > 0 ? (
-                          <View style={[styles.countBadge, { backgroundColor: `${palette.warning}26` }]}>
-                            <Text style={[styles.countBadgeText, { color: palette.warning }]}>!{waitingCount}</Text>
-                          </View>
-                        ) : null}
-                        {runningCount > 0 ? (
-                          <View style={[styles.countBadge, { backgroundColor: `${palette.success}22` }]}>
-                            <View style={[styles.miniDot, { backgroundColor: palette.success }]} />
-                            <Text style={[styles.countBadgeText, { color: palette.success }]}>{runningCount}</Text>
-                          </View>
-                        ) : sessions.length > 0 && waitingCount === 0 ? (
-                          <Text style={[styles.idleCount, { color: colors.foregroundMuted }]}>{sessions.length}</Text>
-                        ) : null}
+                        <View style={styles.botSummaryLine}>
+                          <Text numberOfLines={1} style={[styles.botSummary, { color: colors.foregroundMuted }]}>
+                            {summaryLine ?? "没有进行中的事"}
+                          </Text>
+                          {needsYou > 0 ? (
+                            <View accessibilityLabel={`${needsYou} 件事需要你`} style={[styles.countBadge, { backgroundColor: `${palette.warning}26` }]}>
+                              <Text style={[styles.countBadgeText, { color: palette.warning }]}>{needsYou}</Text>
+                            </View>
+                          ) : null}
+                        </View>
                       </View>
                     </BotLine>
 
-                    {visibleSessions.length > 0 && !collapsed ? (
+                    {expanded ? (
                       <View style={[styles.workerList, { borderLeftColor: colors.border }]}>
-                        {visibleSessions.map((session) => {
-                          const dotColor = sessionDotColor(session, palette);
-                          const selected = activeAgentId === session.id;
-                          const kindTag = kindShortLabel(session.kind);
-                          const detail = session.waitingForPermission
-                            ? session.permissionSummary || "待批准"
-                            : session.subtitle || kindTag;
-                          return (
-                            <Pressable
-                              key={session.id}
-                              accessibilityRole="button"
-                              onPress={() => openManagedSession(bot, session)}
-                              style={(state) => [
-                                styles.workerRow,
-                                selected && { backgroundColor: colors.surface2 },
-                                isInteractiveState(state) && { backgroundColor: colors.surface2 },
-                              ]}
-                            >
-                              <View style={[styles.dot, { backgroundColor: dotColor }]} />
-                              <View style={styles.rowMain}>
-                                <Text
-                                  numberOfLines={1}
-                                  style={[
-                                    styles.workerTitle,
-                                    { color: selected || session.waitingForPermission || isRunning(session.status) ? colors.foreground : colors.foregroundMuted },
-                                  ]}
-                                >
-                                  {session.title}
-                                </Text>
-                                {detail ? (
-                                  <Text numberOfLines={1} style={[styles.workerMeta, { color: session.waitingForPermission ? palette.warning : colors.foregroundMuted }]}>
-                                    {detail}
-                                  </Text>
-                                ) : null}
-                              </View>
-                            </Pressable>
-                          );
-                        })}
-                        {overflowCount > 0 ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`打开 ${bot.name} 主对话`}
+                          accessibilityState={{ selected: mainRowSelected }}
+                          onPress={() => openMainChat(bot)}
+                          style={(state) => [
+                            styles.workerRow,
+                            (mainRowSelected || isInteractiveState(state)) && { backgroundColor: colors.surface2 },
+                          ]}
+                        >
+                          <Icon name="MessageSquare" size={12} color={colors.foregroundMuted} />
+                          <Text numberOfLines={1} style={[styles.workerTitle, styles.rowMain, { color: colors.foreground }]}>
+                            主对话
+                          </Text>
+                          {summary?.mainAt ? <Text style={[styles.timeText, { color: colors.foregroundMuted }]}>{relativeTime(summary.mainAt)}</Text> : null}
+                        </Pressable>
+                        {recentSessions.map((session) => (
+                          <ChildSessionRow key={session.id} session={session} selected={activeAgentId === session.id} colors={colors} palette={palette} onPress={() => openManagedSession(bot, session)} />
+                        ))}
+                        {olderSessions.length > 0 ? (
                           <Pressable
-                            onPress={() => openBotHome(bot)}
-                            style={(state) => [
-                              styles.moreRow,
-                              isInteractiveState(state) && { backgroundColor: colors.surface2 },
-                            ]}
+                            accessibilityRole="button"
+                            accessibilityState={{ expanded: showOlder }}
+                            onPress={() => setOlderOpen((current) => ({ ...current, [bot.id]: !showOlder }))}
+                            style={(state) => [styles.workerRow, isInteractiveState(state) && { backgroundColor: colors.surface2 }]}
                           >
-                            <Text style={[styles.moreText, { color: colors.foregroundMuted }]}>+{overflowCount} 个并行任务…</Text>
+                            <Icon name={showOlder ? "ChevronDown" : "ChevronRight"} size={12} color={colors.foregroundMuted} />
+                            <Text style={[styles.moreText, { color: colors.foregroundMuted }]}>
+                              {showOlder ? "隐藏更早的" : `更早的 ${olderSessions.length} 个`}
+                            </Text>
                           </Pressable>
                         ) : null}
+                        {showOlder
+                          ? olderSessions.map((session) => (
+                              <ChildSessionRow key={session.id} session={session} selected={activeAgentId === session.id} colors={colors} palette={palette} onPress={() => openManagedSession(bot, session)} />
+                            ))
+                          : null}
                       </View>
                     ) : null}
                   </View>
@@ -639,6 +628,42 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
         />
       ) : null}
     </AvatarTheme>
+  );
+}
+
+/** One child session under its bot: status dot, title, when it last moved, and what it's waiting on. */
+function ChildSessionRow({ session, selected, colors, palette, onPress }: {
+  session: ManagedSessionSummary;
+  selected: boolean;
+  colors: SidebarHubTheme["colors"];
+  palette: { warning: string; danger: string; success: string; muted: string };
+  onPress(): void;
+}) {
+  const kindTag = kindShortLabel(session.kind);
+  const detail = session.waitingForPermission ? session.permissionSummary || "待批准" : session.archived ? "已归档" : session.subtitle || kindTag;
+  const active = selected || session.waitingForPermission || (!session.archived && isRunning(session.status));
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      style={(state) => [styles.workerRow, (selected || isInteractiveState(state)) && { backgroundColor: colors.surface2 }]}
+    >
+      <View style={[styles.dot, { backgroundColor: session.archived ? palette.muted : sessionDotColor(session, palette) }, session.archived && { opacity: 0.5 }]} />
+      <View style={styles.rowMain}>
+        <View style={styles.botTitleLine}>
+          <Text numberOfLines={1} style={[styles.workerTitle, styles.rowMain, { color: active ? colors.foreground : colors.foregroundMuted }]}>
+            {sessionTitle(session)}
+          </Text>
+          <Text style={[styles.timeText, { color: colors.foregroundMuted }]}>{relativeTime(session.updatedAt)}</Text>
+        </View>
+        {detail ? (
+          <Text numberOfLines={1} style={[styles.workerMeta, { color: session.waitingForPermission ? palette.warning : colors.foregroundMuted }]}>
+            {detail}
+          </Text>
+        ) : null}
+      </View>
+    </Pressable>
   );
 }
 
@@ -926,11 +951,6 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     opacity: 0.8,
   },
-  badges: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
   countBadge: {
     flexDirection: "row",
     alignItems: "center",
@@ -942,10 +962,6 @@ const styles = StyleSheet.create({
   countBadgeText: {
     fontSize: 11,
     fontWeight: "600",
-  },
-  idleCount: {
-    fontSize: 11,
-    paddingHorizontal: 4,
   },
   workerList: {
     marginLeft: 27,
@@ -973,10 +989,24 @@ const styles = StyleSheet.create({
     fontSize: 11,
     marginTop: 1,
   },
-  moreRow: {
-    paddingHorizontal: 6,
-    paddingVertical: 3,
-    borderRadius: 5,
+  spacer: {
+    flex: 1,
+  },
+  timeText: {
+    fontSize: 11,
+    flexShrink: 0,
+  },
+  botSummaryLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0,
+    marginTop: 2,
+  },
+  botSummary: {
+    fontSize: 11,
+    flex: 1,
+    minWidth: 0,
   },
   moreText: {
     fontSize: 11,
@@ -986,10 +1016,5 @@ const styles = StyleSheet.create({
     height: 6,
     borderRadius: 3,
     flexShrink: 0,
-  },
-  miniDot: {
-    width: 5,
-    height: 5,
-    borderRadius: 2.5,
   },
 });

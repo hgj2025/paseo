@@ -8,8 +8,11 @@ import { remoteBotNote, type Bot, type BotGroup, type HistoryEntry, type Library
 import { displayTitle } from "../shared/chat";
 import { chatBucket, chatKind, relativeTime, SECTION_LABELS, sidebarTitle, type ChatSection } from "../shared/sidebar";
 import { duration } from "../shared/telemetry";
-import { isOpenWork, type WorkItem, type WorkStatus } from "../shared/work";
-import { channelListRpc, draftListRpc, statsTodayRpc, stewardListRpc, stewardRemoveRpc, workersListRpc, workListRpc } from "../shared/rpc";
+import { automationRows } from "../shared/automations";
+import { localTimeZone } from "../shared/routines";
+import { type WorkItem, type WorkStatus } from "../shared/work";
+import { CLOSED_PREVIEW, groupWork } from "../shared/work-groups";
+import { channelListRpc, draftListRpc, routineStatusRpc, statsTodayRpc, stewardListRpc, stewardRemoveRpc, workersListRpc, workListRpc } from "../shared/rpc";
 import { Avatar } from "./Avatar";
 import { KebabButton } from "./BotSidebar";
 import type { BotChat } from "./chat-directory";
@@ -128,6 +131,9 @@ export function BotHome({
   const channels = useQuery({ queryKey: ["paseo-bots", "channels", bot.id], enabled: local, queryFn: () => listChannels({ botId: bot.id }) });
   const drafts = useQuery({ queryKey: ["paseo-bots", "drafts"], enabled: local, queryFn: () => listDrafts({}), refetchInterval: 10_000 });
   const stats = useQuery({ queryKey: ["paseo-bots", "stats-today"], enabled: local, queryFn: () => today({}), refetchInterval: 60_000 });
+  const routineStatus = useRpc(routineStatusRpc);
+  // Same key as the routines tab, so both read one cache.
+  const routineRecords = useQuery({ queryKey: ["paseo-bots", "routines", host.key], enabled: local && bot.routines.length > 0, queryFn: () => routineStatus({}), refetchInterval: 60_000 });
   const listSteward = useRpc(stewardListRpc);
   const removeSteward = useRpc(stewardRemoveRpc);
   const queryClient = useQueryClient();
@@ -155,8 +161,9 @@ export function BotHome({
   const pendingDrafts = (drafts.data?.drafts ?? []).filter((draft) => myChannels.has(draft.channelId) && (draft.state === "pending" || draft.state === "failed"));
   const workerList = workers.data?.workers ?? [];
   const activeWorkers = workerList.filter((worker) => !worker.archived && (worker.status === "running" || worker.status === "initializing" || worker.waitingForPermission));
-  const openWork = (work.data?.items ?? []).filter(isOpenWork);
-  const waitingWork = openWork.filter((item) => item.status === "waiting_user");
+  const workGroups = groupWork(work.data?.items ?? []);
+  const waitingWork = workGroups.needsYou;
+  const boardCount = workGroups.doing.length + workGroups.todo.length + workGroups.stale.length + workGroups.closed.length;
   const needCount = needs.length + waitingWork.length + pendingDrafts.length + workerList.filter((worker) => worker.waitingForPermission).length;
   const followed = handoffs.data ?? [];
 
@@ -176,20 +183,22 @@ export function BotHome({
     if (item.status !== "waiting_user" && worker && onOpenAgent) onOpenAgent(worker);
     else onOpenMainChat?.();
   };
-  const workRow = (item: WorkItem) => (
+  /** Within its group the status is already said, so only mixed groups show a badge. */
+  const workRow = (item: WorkItem, badge = true) => (
     <PressableRow key={item.id} colors={colors} accessibilityLabel={`打开 ${item.title}`} onPress={() => openWorkItem(item)}>
       {() => (
         <>
-          <RowText
-            colors={colors}
-            label={item.title}
-            hint={[item.note || item.goal, item.links.at(-1), relativeTime(item.updatedAt)].filter(Boolean).join(" · ")}
-            hintLines={2}
-          />
-          <StatusBadge colors={colors} label={WORK_BADGES[item.status].label} variant={WORK_BADGES[item.status].variant} />
+          <RowText colors={colors} label={item.title} hint={[item.note || item.goal, item.links.at(-1)].filter(Boolean).join(" · ")} hintLines={2} />
+          {badge ? <StatusBadge colors={colors} label={WORK_BADGES[item.status].label} variant={WORK_BADGES[item.status].variant} /> : null}
+          <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{relativeTime(item.updatedAt)}</Text>
         </>
       )}
     </PressableRow>
+  );
+  const groupLabel = (label: string) => (
+    <Text key={`label-${label}`} style={{ fontSize: ui(12), fontWeight: "600", color: colors.foregroundMuted, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4 }}>
+      {label}
+    </Text>
   );
   const time = (value: string) => new Date(value).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
   const s = stats.data;
@@ -232,7 +241,10 @@ export function BotHome({
     </View>
   );
   const [showAllDone, setShowAllDone] = useState(false);
+  const [showStale, setShowStale] = useState(false);
+  const [showAllClosed, setShowAllClosed] = useState(false);
   const routineIds = new Set(bot.routines.map((routine) => routine.id));
+  const automations = automationRows(bot.routines, (id) => routineRecords.data?.routines[id]?.lastRunAt, routineRecords.data?.timeZone ?? localTimeZone(), new Date());
 
   const tabItems: readonly (readonly [HomeTab, string])[] = [
     ["home", needCount ? `主页 · ${needCount}` : "主页"],
@@ -365,12 +377,12 @@ export function BotHome({
       {local ? null : <CardNote colors={colors} text={remoteBotNote(localHost.label, host.label)} />}
       {chats.isError ? <CardNote colors={colors} text={errorText(chats.error)} /> : null}
 
-      <SettingsSection title={`需要你${needCount ? ` · ${needCount}` : ""}`} info="等你批的权限、出错的对话、等你确认的回复，按时间先后。">
+      <SettingsSection title={`需要你${needCount ? ` · ${needCount}` : ""}`} info="等你批的权限、出错的对话、等你决定或验收的工作、等你确认的回复。">
         <SettingsCard>
           {needs.length === 0 && waitingWork.length === 0 && pendingDrafts.length === 0 && !workerList.some((worker) => worker.waitingForPermission) ? (
             <CardNote colors={colors} text={chats.isLoading ? "加载中…" : "都处理完了"} />
           ) : null}
-          {waitingWork.map(workRow)}
+          {waitingWork.map((item) => workRow(item))}
           {needs.map((chat) => chatRow(chat, needReason(chat), chat.pendingPermissions?.length ? { label: "需要你", variant: "warning" } : { label: "出错", variant: "error" }))}
           {workerList.filter((worker) => worker.waitingForPermission).map((worker) => (
             <PressableRow key={worker.id} colors={colors} accessibilityLabel={`打开工人 ${worker.title}`} onPress={() => onOpenAgent?.(worker.id)}>
@@ -386,11 +398,27 @@ export function BotHome({
       </SettingsSection>
       {local && pendingDrafts.length ? <DraftsSection colors={colors} /> : null}
 
-      {local && (work.isError || openWork.length > waitingWork.length) ? (
-        <SettingsSection title={`工作看板 · ${openWork.length - waitingWork.length}`} info="主对话正在统筹的事。换新的主对话也不会丢。">
+      {local && (work.isError || boardCount > 0) ? (
+        <SettingsSection title="工作看板" info="主对话正在统筹的事。换新的主对话也不会丢。等你决定和待验收的在上面「需要你」里。">
           <SettingsCard>
             {work.isError ? <CardNote colors={colors} text={errorText(work.error)} /> : null}
-            {openWork.filter((item) => item.status !== "waiting_user").map(workRow)}
+            {workGroups.doing.length ? groupLabel(`进行中 · ${workGroups.doing.length}`) : null}
+            {workGroups.doing.map((item) => workRow(item, false))}
+            {workGroups.todo.length ? groupLabel(`已计划 · ${workGroups.todo.length}`) : null}
+            {workGroups.todo.map((item) => workRow(item, false))}
+            {workGroups.stale.length ? (
+              <PressableRow colors={colors} accessibilityLabel={showStale ? "收起长期无活动" : "展开长期无活动"} onPress={() => setShowStale(!showStale)}>
+                {() => <RowText colors={colors} label={`长期无活动 · ${workGroups.stale.length}`} hint={showStale ? null : "三天以上没有更新，点开查看"} />}
+              </PressableRow>
+            ) : null}
+            {showStale ? workGroups.stale.map((item) => workRow(item)) : null}
+            {workGroups.closed.length ? groupLabel(`已关闭 · ${workGroups.closed.length}`) : null}
+            {(showAllClosed ? workGroups.closed : workGroups.closed.slice(0, CLOSED_PREVIEW)).map((item) => workRow(item))}
+            {workGroups.closed.length > CLOSED_PREVIEW ? (
+              <PressableRow colors={colors} accessibilityLabel={showAllClosed ? "收起已关闭" : "显示更多已关闭"} onPress={() => setShowAllClosed(!showAllClosed)}>
+                {() => <RowText colors={colors} label={showAllClosed ? "收起" : `再显示 ${workGroups.closed.length - CLOSED_PREVIEW} 项`} />}
+              </PressableRow>
+            ) : null}
           </SettingsCard>
         </SettingsSection>
       ) : null}
@@ -486,6 +514,22 @@ export function BotHome({
           </SettingsCard>
         </SettingsSection>
       ) : null}
+
+      <SettingsSection title="自动化" info="这个 bot 的自动任务和下次运行时间。在「自动任务」页添加和修改。">
+        <SettingsCard>
+          {automations.length === 0 ? <CardNote colors={colors} text="还没有自动任务" /> : null}
+          {automations.map((row) => (
+            <PressableRow key={row.id} colors={colors} accessibilityLabel={`查看自动任务 ${row.name}`} onPress={() => setTab("routines")}>
+              {() => (
+                <>
+                  <RowText colors={colors} label={row.name} />
+                  <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{row.when}</Text>
+                </>
+              )}
+            </PressableRow>
+          ))}
+        </SettingsCard>
+      </SettingsSection>
     </ScrollView>
   );
 }

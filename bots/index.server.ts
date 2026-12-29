@@ -29,6 +29,7 @@ import { irreversibleReason, permissionSubject, shouldAutoApproveMainChat } from
 import { startChat } from "./server/chats";
 import { StewardEvents, StewardshipStore, stewardBlocker } from "./server/stewardship";
 import { listAllManagedSessions, listManagedSessions, listWorkers, WorkerReports } from "./server/workers";
+import { summarizeBots } from "./server/bot-summary";
 import { ChannelService, ChannelStore } from "./server/channels";
 import { setDraftService } from "./server/tools/drafts";
 import { setTelemetry } from "./server/tools/stats";
@@ -409,7 +410,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(allManagedSessionsRpc, async (_input, context) => {
     attach(context);
     const bots = await host.bots();
-    return { byBotId: await listAllManagedSessions(context.paseo, bots, await stewardships.list(), reports) };
+    const byBotId = await listAllManagedSessions(context.paseo, bots, await stewardships.list(), reports);
+    const summaryByBotId = await summarizeBots(context.paseo, bots, byBotId, board);
+    return { byBotId, summaryByBotId };
   });
   server.handle(unwatchSessionRpc, async ({ botId, agentId }, context) => {
     attach(context);

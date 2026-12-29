@@ -1,0 +1,118 @@
+import { describe, expect, it } from "vitest";
+import { automationRows, nextRunLabel } from "../shared/automations";
+import type { Routine } from "../shared/bot";
+import type { BotSummary, ManagedSessionSummary } from "../shared/rpc";
+import { botLatestAt, botNeedsYou, botSummaryLine, RECENT_SESSION_LIMIT, sessionTitle, splitChildSessions } from "../shared/sidebar-hub";
+import type { WorkItem, WorkStatus } from "../shared/work";
+import { groupWork } from "../shared/work-groups";
+
+const NOW = Date.parse("2026-12-29T12:00:00.000Z");
+const hoursAgo = (hours: number) => new Date(NOW - hours * 3_600_000).toISOString();
+
+function session(id: string, patch: Partial<ManagedSessionSummary> = {}): ManagedSessionSummary {
+  return {
+    id, kind: "worker", title: `session ${id}`, subtitle: null, status: "idle", waitingForPermission: false, permissionSummary: null,
+    targetBotId: null, stewardshipId: null, cwd: "/w", updatedAt: hoursAgo(1), archived: false, ...patch,
+  };
+}
+
+function item(id: string, status: WorkStatus, updatedAt: string): WorkItem {
+  return { id, title: id, goal: "", status, note: "", workers: [], links: [], createdAt: hoursAgo(1000), updatedAt };
+}
+
+describe("child sessions under a bot", () => {
+  it("keeps pressing sessions and a few recent quiet ones, and folds the rest newest first", () => {
+    const quiet = Array.from({ length: RECENT_SESSION_LIMIT + 2 }, (_, index) => session(`q${index}`, { updatedAt: hoursAgo(index + 1) }));
+    const sessions = [
+      session("perm", { waitingForPermission: true, updatedAt: hoursAgo(200) }),
+      session("run", { status: "running", updatedAt: hoursAgo(100) }),
+      ...quiet,
+      session("stale", { updatedAt: hoursAgo(48) }),
+      session("archived-recent", { archived: true, status: "error", updatedAt: hoursAgo(0.5) }),
+      session("archived-old", { archived: true, updatedAt: hoursAgo(72) }),
+    ];
+    const { visible, older } = splitChildSessions(sessions, NOW);
+    expect(visible.map((s) => s.id)).toEqual(["perm", "run", "q0", "q1", "q2", "q3", "q4"]);
+    // Nothing is dropped, and an archived error isn't pressing.
+    expect(older.map((s) => s.id)).toEqual(["archived-recent", "q5", "q6", "stale", "archived-old"]);
+    expect(visible.length + older.length).toBe(sessions.length);
+  });
+
+  it("titles a worker after its work item when it has one", () => {
+    expect(sessionTitle(session("w", { workTitle: "修复登录" }))).toBe("修复登录");
+    expect(sessionTitle(session("w", { workTitle: "  " }))).toBe("session w");
+  });
+});
+
+describe("the bot line", () => {
+  const summary: BotSummary = { text: "等你决定：发布时间", at: hoursAgo(3), mainAt: hoursAgo(3), waitingWork: 1, needsYou: 3 };
+
+  it("uses the host's summary when there is one", () => {
+    const sessions = [session("a", { updatedAt: hoursAgo(1) })];
+    expect(botNeedsYou(sessions, summary)).toBe(3);
+    expect(botSummaryLine(sessions, summary)).toBe("等你决定：发布时间");
+    // A session newer than the summary's time wins.
+    expect(botLatestAt(sessions, summary)).toBe(hoursAgo(1));
+  });
+
+  it("works it out from live sessions on a host without summaries", () => {
+    const sessions = [
+      session("run", { status: "running", workTitle: "Fix login" }),
+      session("err", { status: "error" }),
+      session("old", { archived: true, status: "error" }),
+    ];
+    expect(botNeedsYou(sessions, undefined)).toBe(1);
+    expect(botSummaryLine(sessions, undefined)).toBe("运行中：Fix login");
+    expect(botSummaryLine([...sessions, session("p", { waitingForPermission: true, permissionSummary: "Bash" })], undefined)).toBe("待批准：Bash");
+    expect(botLatestAt([], undefined)).toBeNull();
+  });
+});
+
+describe("work board groups", () => {
+  it("orders needs-you, in progress, planned, stalled and closed, newest first in each", () => {
+    const groups = groupWork([
+      item("todo-new", "todo", hoursAgo(5)),
+      item("doing-old", "doing", hoursAgo(40)),
+      item("doing-new", "doing", hoursAgo(2)),
+      item("stale-doing", "doing", hoursAgo(24 * 4)),
+      item("stale-todo", "todo", hoursAgo(24 * 10)),
+      item("ask-old", "waiting_user", hoursAgo(24 * 20)),
+      item("review", "review", hoursAgo(1)),
+      item("done", "done", hoursAgo(3)),
+      item("dropped", "dropped", hoursAgo(1)),
+    ], NOW);
+    expect(groups.needsYou.map((i) => i.id)).toEqual(["review", "ask-old"]);
+    expect(groups.doing.map((i) => i.id)).toEqual(["doing-new", "doing-old"]);
+    expect(groups.todo.map((i) => i.id)).toEqual(["todo-new"]);
+    expect(groups.stale.map((i) => i.id)).toEqual(["stale-doing", "stale-todo"]);
+    expect(groups.closed.map((i) => i.id)).toEqual(["dropped", "done"]);
+  });
+});
+
+describe("automations", () => {
+  const base = { prompt: "p", resultsChatId: null, createdAt: "2026-12-01T00:00:00.000Z" };
+  const routines: Routine[] = [
+    { ...base, id: "weekly", name: "巡视", enabled: true, schedule: { kind: "daily", time: "08:06", weekdays: [3], timeZone: "UTC" } },
+    { ...base, id: "hourly", name: "", enabled: true, schedule: { kind: "interval", minutes: 60 } },
+    { ...base, id: "paused", name: "整理记忆", enabled: false, schedule: { kind: "interval", minutes: 60 } },
+    { ...base, id: "hook", name: "部署后检查", enabled: true, schedule: { kind: "webhook" } },
+    { ...base, id: "past", name: "一次性", enabled: true, schedule: { kind: "once", at: "2026-12-02T00:00:00.000Z" } },
+  ];
+
+  it("lists each routine with its next run, soonest first", () => {
+    const now = new Date(NOW);
+    const rows = automationRows(routines, (id) => (id === "hourly" ? new Date(NOW - 30 * 60_000).toISOString() : null), "UTC", now);
+    expect(rows.map((row) => row.id)).toEqual(["hourly", "weekly", "paused", "hook", "past"]);
+    expect(rows[0]).toMatchObject({ name: "未命名任务", when: nextRunLabel(new Date(NOW + 30 * 60_000), now) });
+    expect(rows[1]!.next?.toISOString()).toBe("2026-12-30T08:06:00.000Z");
+    expect(rows.slice(2).map((row) => row.when)).toEqual(["已暂停", "收到事件时", "不再运行"]);
+  });
+
+  it("says today, tomorrow, the weekday within a week, then the date", () => {
+    const now = new Date(2026, 11, 29, 12, 0); // Tuesday, local time
+    expect(nextRunLabel(new Date(2026, 11, 29, 18, 5), now)).toBe("今天 18:05");
+    expect(nextRunLabel(new Date(2026, 11, 30, 8, 6), now)).toBe("明天 08:06");
+    expect(nextRunLabel(new Date(2027, 0, 2, 9, 0), now)).toBe("周六 09:00");
+    expect(nextRunLabel(new Date(2027, 0, 5, 9, 0), now)).toBe("1月5日 09:00");
+  });
+});
