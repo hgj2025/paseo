@@ -25,7 +25,7 @@ import { acceptProposal, dismissProposal, getProposal, prepareProposal, register
 import { BOT_TOOLS } from "./server/tools";
 import { saveUpload } from "./server/uploads";
 import { botSettings, EMPTY_LIBRARY } from "./shared/bot";
-import { permissionSubject, shouldAutoApproveMainChat } from "./shared/rules";
+import { irreversibleReason, permissionSubject, shouldAutoApproveMainChat } from "./shared/rules";
 import { startChat } from "./server/chats";
 import { StewardEvents, StewardshipStore, stewardBlocker } from "./server/stewardship";
 import { listAllManagedSessions, listManagedSessions, listWorkers, WorkerReports } from "./server/workers";
@@ -38,6 +38,8 @@ import { setWorkBoard } from "./server/tools/work";
 import { setMainGuard } from "./server/tools/edit";
 import { MAIN_CHAT_LABEL } from "./shared/chat";
 import { MainGuard } from "./server/main-guard";
+import { ApprovalLog, describeRequest, sessionKind, type ApprovalDecision } from "./server/approval-log";
+import { EDIT_REFUSED, LOOKUPS_REFUSED } from "./shared/coordination";
 import { RUNAWAY_REFUSED, TurnMeter } from "./shared/runaway";
 import { readHandover } from "./server/handover";
 import { tidyAll } from "./server/tidy";
@@ -188,6 +190,7 @@ export default function contribute(server: PluginServerContext) {
   const guard = new MainGuard();
   setMainGuard(guard);
   const meter = new TurnMeter();
+  const approvals = new ApprovalLog();
   // Pull requests are often merged after the work was closed.
   const tidyTimer = setInterval(() => { void tidyAll(host, board).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); }, 30 * 60_000);
   tidyTimer.unref();
@@ -442,6 +445,16 @@ export default function contribute(server: PluginServerContext) {
     const chat = subject ? await host.chatOf(agent.id) : null;
     const bot = chat ? await host.bot(chat.botId) : null;
     const worker = chat ? null : workerOrigin(agent.metadata);
+    // Every decision about a bot's session goes to the approval log; writing it never waits.
+    const loggedBotId = chat?.botId ?? worker?.botId ?? null;
+    const note = (decision: ApprovalDecision, by: string, reason: string | null = null) => {
+      if (!loggedBotId) return;
+      try {
+        approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), decision, decided_by: by, reason, ...(request.id ? { requestId: request.id } : {}) });
+      } catch (error) {
+        console.error("paseo-bots: couldn't log a permission decision", error);
+      }
+    };
     if (chat || worker) {
       const pace = meter.note(agent.id, request, chat?.labels[MAIN_CHAT_LABEL] === "true");
       if (pace === "stop") {
@@ -453,18 +466,37 @@ export default function contribute(server: PluginServerContext) {
         const owner = bot ?? (worker ? await host.bot(worker.botId) : null);
         sendDesktopNotice(`${owner?.name ?? "Bot"} 的会话已自动停止`, "它在一轮里调用了异常多的工具，可能是模型失控。请检查后重新提问，或换一个模型。");
       }
-      if (pace !== "ok") return { type: "deny", message: RUNAWAY_REFUSED } as unknown as void;
+      if (pace !== "ok") {
+        note("deny", "runaway", RUNAWAY_REFUSED);
+        return { type: "deny", message: RUNAWAY_REFUSED } as unknown as void;
+      }
     }
     const verdict = subject && chat && bot ? guard.decide(bot, { id: agent.id, provider: agent.provider, cwd: agent.cwd, labels: chat.labels }, request, subject) : null;
-    if (verdict && verdict.type !== "ask") return verdict as unknown as void;
-    if (subject && chat && ((verdict === null && shouldAutoApproveMainChat(chat.labels, subject)) || (await commands.approves(chat.botId, subject)))) {
+    if (verdict && verdict.type !== "ask") {
+      const message = verdict.type === "deny" ? verdict.message : null;
+      note(verdict.type, message === EDIT_REFUSED ? "main-guard:project-edit" : message === LOOKUPS_REFUSED ? "main-guard:lookups" : "main-guard", message);
+      return verdict as unknown as void;
+    }
+    if (subject && chat && verdict === null && shouldAutoApproveMainChat(chat.labels, subject)) {
       // Upstream Paseo evaluates `agent.permission.before` synchronously before registering
       // pendingPermissions, so returning `{ type: "allow" }` approves cleanly without racing.
+      note("allow", "main-chat");
       return { type: "allow" } as unknown as void;
     }
-    if (subject && chat && bot && guard.approvesUnattended(bot, chat, request, subject)) return { type: "allow" } as unknown as void;
+    if (subject && chat && (await commands.approves(chat.botId, subject))) {
+      note("allow", "bot-rule");
+      return { type: "allow" } as unknown as void;
+    }
+    if (subject && chat && bot && guard.approvesUnattended(bot, chat, request, subject)) {
+      note("allow", "unattended");
+      return { type: "allow" } as unknown as void;
+    }
     const origin = subject ? worker : null;
-    if (subject && origin && (await host.bot(origin.botId)) && guard.approvesWorker(origin, agent, request, subject)) return { type: "allow" } as unknown as void;
+    if (subject && origin && (await host.bot(origin.botId)) && guard.approvesWorker(origin, agent, request, subject)) {
+      note("allow", "worker");
+      return { type: "allow" } as unknown as void;
+    }
+    note("ask", verdict?.type === "ask" ? "main-guard" : "no-rule", subject ? irreversibleReason(subject) : "not a tool or command");
     // Defer non-blocking observers so the daemon finishes adding the request to
     // pendingPermissions before stewards/watchdogs inspect it. Use the persistent
     // service client because hook-scoped `context.paseo` closes when the hook returns.
@@ -476,7 +508,10 @@ export default function contribute(server: PluginServerContext) {
     const timer = setTimeout(notifyObservers, 0);
     timer.unref?.();
   });
-  server.addHook("agent.permission.after", async ({ requestId, resolution }) => { guard.answered(requestId, resolution.behavior === "allow"); });
+  server.addHook("agent.permission.after", async ({ requestId, resolution }) => {
+    guard.answered(requestId, resolution.behavior === "allow");
+    approvals.answered(requestId, resolution);
+  });
   server.addHook("agent.turn.after", async (event, context) => {
     guard.turnEnded(event.agent.id);
     meter.turnEnded(event.agent.id);

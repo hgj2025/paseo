@@ -19,6 +19,64 @@ describe("permission subjects", () => {
   });
 });
 
+describe("commands run on another machine", () => {
+  it("are read-only only when the remote command is", () => {
+    for (const text of ["ssh ny 'ls -la /srv'", "ssh -t ny -- cat /srv/app.log", "ssh ny tail -n 5 /srv/a.log | grep err", "ssh -i ~/.ssh/id_ed25519.pub -p 2222 me@ny 'git -C /srv/app log -1'", "ssh a 'ssh b ls'"]) expect(isSafeReadOnlyCommand(text), text).toBe(true);
+    for (const text of ["ssh ny 'docker restart xgate'", "ssh ny", "ssh ny 'ls; rm x'", "ssh ny 'ls `touch x`'", "ssh -o ProxyCommand=sh ny ls", "ssh -N -L 1:a:1 ny", "ssh -Q cipher", "ssh a 'ssh b \"ssh c ls\"'", "ssh ny 'grep deploy /srv/log'"]) expect(isSafeReadOnlyCommand(text), text).toBe(false);
+  });
+  it("need the person unless the remote part only reads", () => {
+    expect(irreversibleReason(command("ssh ny 'docker restart xgate'"))).toBe("runs a command on another machine");
+    expect(irreversibleReason(command("cd /x && ssh ny 'echo hi > /tmp/a'"))).toBe("runs a command on another machine");
+    expect(irreversibleReason(command("scp build.tar ny:/srv/"))).toBe("copies to another machine");
+    expect(irreversibleReason(command("rsync -a ./ ny:/srv/app"))).toBe("copies to or from another machine");
+    expect(irreversibleReason(command("docker -H ssh://ny ps"))).toBe("runs docker on another machine");
+    expect(irreversibleReason(tool("RunShell", { command: "ssh ny restart-app" }))).toBe("runs a command on another machine");
+    expect(irreversibleReason(command("ssh ny 'cat /srv/app.log'"))).toBeNull();
+    expect(irreversibleReason(command("scp ny:/srv/app.log ."))).toBeNull();
+    expect(irreversibleReason(command("git commit -m 'fix ssh config'"))).toBeNull();
+    expect(irreversibleReason(command("rsync -a src/ /tmp/src/"))).toBeNull();
+  });
+  it("can't be allowed by a rule unless they only read", () => {
+    const rules: PermissionRule[] = [{ id: "1", kind: "command", match: "prefix", command: "ssh ny", cwd: "/work" }, { id: "2", kind: "tool", tool: READ_ONLY_BASH_TOOL, cwd: "/work" }];
+    expect(approvedByRules(rules, command("ssh ny 'docker restart xgate'"))).toBe(false);
+    expect(approvedByRules(rules, command("ssh ny 'ls /srv'"))).toBe(true);
+  });
+});
+
+describe("commands that print secrets", () => {
+  it("cover environment dumps, container settings, key searches and proxy logs, here and over ssh", () => {
+    for (const text of [
+      "docker inspect xgate",
+      "docker inspect -f '{{json .Config.Env}}' xgate",
+      "docker container inspect --format='{{.Config}}' xgate",
+      "docker inspect -f '{{json .}}' xgate",
+      "docker compose config",
+      "printenv",
+      "env",
+      "env | grep -i key",
+      "docker exec xgate env",
+      "export -p",
+      "grep MANAGEMENT_KEY /srv/xgate/config.yaml",
+      "grep -E '^[A-Z_]+_KEY=' /srv/app/settings",
+      "awk -F= '/TOKEN/ {print $2}' /srv/vars",
+      "rg -i password /srv/conf",
+      "docker logs --tail 100 caddy",
+      "docker logs -f nginx-proxy 2>&1 | tail",
+      "docker compose logs traefik",
+      "journalctl -u haproxy -n 50",
+      "tail -n 100 /var/log/nginx/access.log",
+      "ssh ny 'docker inspect xgate'",
+      "ssh ny 'docker logs caddy --since 1h'",
+      "ssh ny printenv",
+      "ssh ny \"grep API_KEY /srv/.config\"",
+    ]) expect(irreversibleReason(command(text)), text).toBe("may reveal a key or password");
+  });
+  it("leave ordinary reads alone", () => {
+    for (const text of ["docker inspect -f '{{.State.Status}}' xgate", "docker logs --tail 50 xgate", "env NODE_ENV=test npm test", "grep -rn 'tokenize' src", "ls env", "ssh ny 'docker ps'"]) expect(irreversibleReason(command(text)), text).not.toBe("may reveal a key or password");
+    expect(approvedByRules([{ id: "1", kind: "tool", tool: READ_ONLY_BASH_TOOL, cwd: "/work" }], command("grep MANAGEMENT_KEY config.yaml"))).toBe(false);
+  });
+});
+
 describe("command prefixes", () => {
   it("offers the leading words of a single command", () => {
     expect(commandPrefix("gh pr view 12 --json state")).toBe("gh pr view");
@@ -96,7 +154,7 @@ describe("irreversible operations", () => {
   const reading = 'con = sqlite3.connect(\\"file:/srv/a.db?mode=ro\\", uri=True)\nprint(con.execute(\\"SELECT 1\\").fetchall())';
   it.each([
     "sudo ls -la /srv", "ssh host 'sudo cat /var/log/a.log | tail -5'", "sudo systemctl status app --no-pager", "sudo journalctl -u app -n 50 2>&1", "sudo -n docker logs app 2>/dev/null | grep x", "sudo sed -n '1,20p' /etc/hosts", "sudo find /srv -name '*.db'",
-    script(reading), "ssh host 'sudo python3 -' <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:/a.db?mode=ro\", uri=True)\nPY",
+    script(reading),
     "rm -rf /tmp/work/rootfs\nls /tmp/work", "rm -rf /private/tmp/a /tmp/b", "rm -rf '/var/folders/ab/cd_e/T/x'",
   ])("lets through %s, which only reads or clears temp files", (text) => {
     expect(irreversibleReason(command(text))).toBeNull();
@@ -104,6 +162,7 @@ describe("irreversible operations", () => {
   it.each([
     "sudo systemctl restart app", "sudo rm /srv/a", "sudo cat a | sudo tee /etc/hosts", "sudo cat a > /etc/hosts", "sudo ls; sudo reboot", "sudo -i", "sudo bash -c 'ls'", "sudo $CMD", "sudo find / -delete", "sudo journalctl --vacuum-time=1d", "sudo docker restart app", "sudo sed -i s/a/b/ f", "sudo sed -n '1p;w /etc/x' f", "sudo cat /etc/shadow", "sudo cat /etc/wireguard/wg0.conf", "sudo ls $(touch x)", "sudo python3 run.py", "cat x | sudo python3 -",
     script("import os"), script("from subprocess import run"), script(reading.replace("mode=ro", "mode=rw")), script(reading.replace(", uri=True", "")), script(`${reading}\nsqlite3.connect(\\"/b.db\\")`), script(`${reading}\nc = sqlite3.connect`), script("open(\\\"/etc/x\\\", \\\"w\\\")"), script(`${reading}\ncon.execute(\\"ATTACH 'x' AS y\\")`), script(`${reading}\nglob.os.remove(\\"x\\")`), script("__import__(\\\"os\\\")"),
+    "ssh host 'sudo python3 -' <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:/a.db?mode=ro\", uri=True)\nPY", "ssh host 'sudo cat /var/log/a.log | sh'", "ssh host 'sudo systemctl restart app'",
     "rm -rf /tmp", "rm -rf /tmp/", "rm -rf /tmp/*", "rm -rf /tmp/$X", "rm -rf /tmp/a/../../etc", "rm -rf /tmp/a ~/b", "rm -rf build", "ssh host 'rm -rf /tmp/a'", "sudo rm -rf /tmp/a", "rm -rf /tmp/a && rm -rf /srv", "ls | xargs rm -rf",
   ])("still asks for %s", (text) => {
     expect(irreversibleReason(command(text))).not.toBeNull();

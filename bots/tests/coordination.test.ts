@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { ApprovalLog, describeRequest, sessionKind } from "../server/approval-log";
 import { readHandover } from "../server/handover";
 import { MainGuard } from "../server/main-guard";
 import { isMerged, tidyWork } from "../server/tidy";
@@ -83,7 +84,7 @@ describe("a project bot's main chat", () => {
   it("in a mode that runs freely still leaves what can't be taken back to the person", () => {
     const { decide } = setup({ modeId: "full-access" }, "antigravity");
     const labels = { [MAIN_CHAT_LABEL]: "true" };
-    for (const [command, approved] of [["git status", true], ["git push origin topic", true], ["git push origin main", false], ["rm -rf /tmp", false], ["ssh host 'sudo reboot'", false]] as const) {
+    for (const [command, approved] of [["git status", true], ["git push origin topic", true], ["git push origin main", false], ["rm -rf /tmp", false], ["ssh host 'sudo reboot'", false], ["ssh ny 'docker restart xgate'", false], ["ssh ny 'tail /srv/app.log'", true], ["docker logs caddy", false], ["docker inspect app", false]] as const) {
       expect(decide(shell(command)), command).toBe(null);
       expect(shouldAutoApproveMainChat(labels, permissionSubject(shell(command), repo)!), command).toBe(approved);
     }
@@ -109,6 +110,35 @@ describe("a worker's requests", () => {
   it("are answered for the person when they can be taken back and stay in its worktree", () => {
     for (const request of [edit("/wt/a.ts"), edit("a.ts"), shell("git add . && git commit -m x"), shell("npm test > out.txt"), shell("git push origin topic")]) expect(may("/wt", request), JSON.stringify(request)).toBe(true);
     for (const request of [edit("/repo/a.ts"), edit("/wt/../repo/a.ts"), { kind: "tool", name: "Edit" }, shell("echo x > /repo/a.ts"), shell("git push --force origin topic"), shell("git push origin main"), shell("gh pr merge 3")]) expect(may("/wt", request), JSON.stringify(request)).toBe(false);
+  });
+  it("on another machine are answered only when the remote command reads", () => {
+    for (const cwd of ["/repo", "/wt"]) {
+      for (const command of ["ssh ny 'docker ps'", "ssh ny 'ls /srv | head'", "ssh -t ny -- tail -n 50 /srv/app.log", "ssh -p 22 deploy@ny cat /srv/app.log | grep error", "ssh a 'ssh b uptime'"]) expect(may(cwd, shell(command)), command).toBe(command !== "ssh ny 'docker ps'" && command !== "ssh a 'ssh b uptime'");
+      for (const command of [
+        "ssh ny 'docker restart xgate'",
+        "ssh ny python3 -c 'import sqlite3; sqlite3.connect(\"x.db\").execute(\"UPDATE t SET a=1\")'",
+        "ssh ny 'ls; systemctl restart caddy'",
+        "ssh ny 'ls $(touch x)'",
+        "ssh ny",
+        "ssh ny bash < fix.sh",
+        "ssh ny bash <<'EOF'\nrm x\nEOF",
+        "echo 'rm x' | ssh ny sh",
+        "ssh -o ProxyCommand='touch /x' ny ls",
+        "ssh -F ./cfg ny ls",
+        "ssh -L 80:localhost:80 ny",
+        "timeout 5 ssh ny 'touch x'",
+        "bash -c 'ssh ny touch x'",
+        "scp a.txt ny:/srv/a.txt",
+        "rsync -a dist/ ny:/srv/www/",
+        "rsync -a ny:/srv/www/ /wt/www/",
+        "DOCKER_HOST=ssh://ny docker restart app",
+      ]) expect(may(cwd, shell(command)), command).toBe(false);
+    }
+  });
+  it("count a copy from another machine as a local write", () => {
+    expect(writtenPaths("scp ny:/srv/app.log ./logs/", "/wt", "/me")).toEqual(["/wt/logs"]);
+    expect(may("/wt", shell("scp ny:/srv/app.log /wt/logs/"))).toBe(true);
+    expect(may("/wt", shell("scp ny:/srv/app.log /repo/logs/"))).toBe(false);
   });
   it("in the project's own folder never cover a change to it", () => {
     expect(may("/repo", shell("npm test"))).toBe(true);
@@ -279,6 +309,8 @@ describe("a chat nobody is watching", () => {
   });
   it("runs only reading commands, and only in a routine", () => {
     expect(may(routine, shell("ls -la /repo | head"))).toBe(true);
+    expect(may(routine, shell("ssh ny 'tail -n 20 /srv/app.log'"))).toBe(true);
+    for (const command of ["ssh ny 'docker restart xgate'", "ssh ny", "ssh ny 'printenv'", "ssh ny 'grep MANAGEMENT_KEY /srv/.config'"]) expect(may(routine, shell(command)), command).toBe(false);
     for (const command of ["python3 /tmp/a.py", "cat ~/.ssh/id_rsa", "echo x > /tmp/a", "git push origin topic"]) expect(may(routine, shell(command)), command).toBe(false);
     expect(may(asked, shell("ls"))).toBe(false);
   });
@@ -286,5 +318,39 @@ describe("a chat nobody is watching", () => {
     const others: Record<string, string>[] = [{}, { "paseo-bots.channel": "c" }, { ...routine, "paseo-bots.channel": "c" }];
     for (const labels of others) expect(may(labels, edit("/tmp/a"))).toBe(false);
     expect(may(routine, { kind: "tool", name: "mcp__paseo__respond_to_permission" })).toBe(false);
+  });
+});
+
+describe("the approval log", () => {
+  const now = () => new Date(2026, 11, 29, 10, 0, 0);
+  const lines = (dir: string) => readFileSync(join(dir, "2026-12-29.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  it("writes one line per decision, and the person's answer to what was left to them", async () => {
+    const dir = join(base, "approvals");
+    const log = new ApprovalLog({ dir: () => dir, now });
+    const subject = permissionSubject(shell(`curl -H 'Authorization: Bearer ${"a".repeat(30)}' https://x ${"y".repeat(400)}`), repo)!;
+    log.record({ botId: "bot-1", agentId: "w1", session: sessionKind(null), ...describeRequest({ name: "Bash" }, subject), decision: "allow", decided_by: "worker", reason: null });
+    log.record({ botId: "bot-1", agentId: "c1", session: sessionKind({ [MAIN_CHAT_LABEL]: "true" }), tool: "Bash", summary: "ssh ny 'docker restart xgate'", decision: "ask", decided_by: "no-rule", reason: "runs a command on another machine", requestId: "r1" });
+    log.answered("r1", { behavior: "allow" });
+    log.answered("unknown", { behavior: "deny" });
+    await log.flushed();
+    const [auto, asked, answer, ...rest] = lines(dir);
+    expect(rest).toEqual([]);
+    expect(auto).toMatchObject({ time: now().toISOString(), botId: "bot-1", agentId: "w1", session: "worker", tool: "Bash", decision: "allow", decided_by: "worker" });
+    expect(auto!.summary).toContain("Bearer [redacted]");
+    expect((auto!.summary as string).length).toBeLessThanOrEqual(300);
+    expect(asked).toMatchObject({ session: "main", decision: "ask", reason: "runs a command on another machine" });
+    expect(answer).toMatchObject({ agentId: "c1", summary: "ssh ny 'docker restart xgate'", decision: "allow", decided_by: "person", requestId: "r1" });
+  });
+  it("never fails the request when it can't write", async () => {
+    const file = join(base, "not-a-folder");
+    writeFileSync(file, "x");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = new ApprovalLog({ dir: () => join(file, "approvals"), now });
+    expect(() => log.record({ botId: "b", agentId: "a", session: "chat", tool: "Edit", summary: "/x", decision: "deny", decided_by: "main-guard", reason: null })).not.toThrow();
+    await log.flushed();
+    expect(error).toHaveBeenCalled();
+    const broken = new ApprovalLog({ dir: () => { throw new Error("no data folder"); }, now });
+    expect(() => broken.record({ botId: "b", agentId: "a", session: "chat", tool: "Edit", summary: "/x", decision: "deny", decided_by: "main-guard", reason: null })).not.toThrow();
+    error.mockRestore();
   });
 });

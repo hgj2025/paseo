@@ -1,6 +1,8 @@
 import { MAIN_CHAT_LABEL } from "./chat";
 import { shellCommand } from "./commands";
 import { deletesOnlyTemp, sudoOnlyReads } from "./command-safety";
+import { remoteReason, sshRemoteCommand } from "./remote";
+import { commandHandsOverSecret } from "./secret-commands";
 
 // Permission rules: what a bot may do without asking. Every permission request
 // is reduced to a subject (a shell command, or a named tool with its input) in a
@@ -90,7 +92,8 @@ const PATH_KEYS = /(path|file|pattern|glob|uri)s?$/i;
 function touchesSecret(subject: PermissionSubject): boolean {
   const texts = subject.kind === "command" ? [subject.command]
     : subject.input && typeof subject.input === "object" ? Object.entries(subject.input).flatMap(([key, value]) => (typeof value === "string" && PATH_KEYS.test(key) ? [value] : [])) : [];
-  return texts.some((text) => SECRETS.some((pattern) => pattern.test(text)));
+  const commands = subject.kind === "command" ? [subject.command] : commandStrings(subject.input);
+  return texts.some((text) => SECRETS.some((pattern) => pattern.test(text))) || commands.some((text) => commandHandsOverSecret(text));
 }
 
 const IRREVERSIBLE_TOOL_NAMES = /(kill|delete|remove|destroy|drop|deploy|rollback|release|publish|merge|send_?message|send_?mail|post|transfer|pay|archive)/i;
@@ -110,9 +113,14 @@ export function irreversibleReason(subject: PermissionSubject): string | null {
   return null;
 }
 
-function commandReason(command: string): string | null {
+function patternReason(command: string): string | null {
   for (const [pattern, reason, harmless] of IRREVERSIBLE_COMMANDS) if (pattern.test(command) && !harmless?.(command)) return reason;
   return null;
+}
+
+function commandReason(command: string): string | null {
+  // What runs on another machine is out of sight of the local checks; only a read-only remote command (see isSafeTokens) gets past.
+  return patternReason(command) ?? remoteReason(command);
 }
 
 const COMMAND_KEYS = /^(command|commands|cmd|script|shell|args|argv|run)$/i;
@@ -278,10 +286,33 @@ function tokenizeSegment(segment: string): string[] | null {
   return tokens.length ? tokens : null;
 }
 
-function isSafeTokens(tokens: string[], allowXargs: boolean): boolean {
+/**
+ * Whether a command run over ssh only reads. Besides what reads here, reading as
+ * root counts: sudo parts sudoOnlyReads clears, next to parts that read on their
+ * own, or one read-only SQLite script. A script fed on stdin isn't in the command, so it doesn't.
+ */
+function remoteOnlyReads(remote: string, depth: number): boolean {
+  if (patternReason(remote)) return false;
+  if (isSafeReadOnlyCommand(remote, depth + 1)) return true;
+  if (!/(^|[|;&])\s*sudo\s/.test(remote)) return false;
+  // sudoOnlyReads (through patternReason) vetted the whole script after `python3 -c`.
+  if (/^\s*sudo\s+((-[nEH]+|-u\s+[\w-]+|--)\s+)*python3(\.\d+)?\s+(-[IBEsSu]+\s+)*-c\s/.test(remote)) return true;
+  const segments = splitSafeSegments(remote);
+  return segments !== null && segments.every((segment) => /^sudo\s/.test(segment) || isSafeReadOnlyCommand(segment, depth + 1));
+}
+
+/** How many ssh hops deep a read-only check follows (`ssh a 'ssh b ls'`). */
+const MAX_REMOTE_DEPTH = 2;
+
+function isSafeTokens(tokens: string[], allowXargs: boolean, depth: number): boolean {
   const program = tokens[0];
   if (!program || /^[A-Za-z_][A-Za-z0-9_]*=/.test(program)) return false;
   const args = tokens.slice(1);
+  if (program === "ssh") {
+    // Read-only only when the command it runs over there is, by the same rules.
+    const remote = depth < MAX_REMOTE_DEPTH ? sshRemoteCommand(args) : null;
+    return remote !== null && remoteOnlyReads(remote, depth);
+  }
   if (PURE_READ_ONLY_CMDS.has(program)) {
     if (program === "sort" && args.some((a) => a === "-o" || a.startsWith("-o") || a === "--output" || a.startsWith("--output="))) return false;
     return true;
@@ -345,18 +376,18 @@ function isSafeTokens(tokens: string[], allowXargs: boolean): boolean {
       break;
     }
     const target = args.slice(i);
-    return target.length > 0 && isSafeTokens(target, false);
+    return target.length > 0 && target[0] !== "ssh" && isSafeTokens(target, false, depth);
   }
   return false;
 }
 
 /** True when a shell command consists strictly of verified read-only utilities/pipelines with no file writes or subshells. */
-export function isSafeReadOnlyCommand(command: string): boolean {
+export function isSafeReadOnlyCommand(command: string, depth = 0): boolean {
   const segments = splitSafeSegments(command);
   if (!segments) return false;
   for (const segment of segments) {
     const tokens = tokenizeSegment(segment);
-    if (!tokens || !isSafeTokens(tokens, true)) return false;
+    if (!tokens || !isSafeTokens(tokens, true, depth)) return false;
   }
   return true;
 }

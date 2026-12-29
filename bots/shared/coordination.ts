@@ -1,5 +1,6 @@
 import { botToolName, supportsToolGrants } from "./bot-tools";
 import type { Bot } from "./bot";
+import { localCopyDestination } from "./remote";
 import { irreversibleReason, withinFolder, type PermissionSubject } from "./rules";
 
 // What keeps a project bot's main chat small: it hands changes and long
@@ -112,6 +113,8 @@ export function writtenPaths(command: string, cwd: string, home: string): string
     // A move also takes the original away.
     else if (program === "mv") plain.forEach(add);
     else if (program === "cp" || program === "ln") { if (plain.length > 1) add(plain.at(-1)!); }
+    // A copy to another machine is caught as remote (see remoteReason); one from there lands here.
+    else if (localCopyDestination(program, plain) !== null) add(localCopyDestination(program, plain)!);
     else if ((program === "sed" || program === "perl") && args.some((arg) => /^(-[a-zA-Z]*i|--in-place)/.test(arg))) add(plain.at(-1) ?? ".");
     else if (program === "git") {
       const at = args[0] === "-C" ? 2 : 0;
@@ -162,6 +165,7 @@ export function projectEdit(
  * Whether a worker may do this without the person: anything that can be taken
  * back and that writes, as far as can be seen, only in its own worktree.
  * `folder` is null for a worker in the project's own folder, which only looks.
+ * Commands run on another machine count as irreversible unless they only read.
  */
 export function workerMayRun(request: EditRequest, subject: PermissionSubject, folder: string | null, project: { scratch: readonly string[]; home: string }): boolean {
   if (irreversibleReason(subject)) return false;
