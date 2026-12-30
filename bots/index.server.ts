@@ -25,7 +25,7 @@ import { acceptProposal, dismissProposal, getProposal, prepareProposal, register
 import { BOT_TOOLS } from "./server/tools";
 import { saveUpload } from "./server/uploads";
 import { botSettings, EMPTY_LIBRARY } from "./shared/bot";
-import { irreversibleReason, permissionSubject, shouldAutoApproveMainChat } from "./shared/rules";
+import { approvalReason, type Effect, permissionSubject, shouldAutoApproveMainChat } from "./shared/rules";
 import { startChat } from "./server/chats";
 import { StewardEvents, StewardshipStore, stewardBlocker } from "./server/stewardship";
 import { listAllManagedSessions, listManagedSessions, listWorkers, WorkerReports } from "./server/workers";
@@ -39,7 +39,8 @@ import { setMainGuard } from "./server/tools/edit";
 import { MAIN_CHAT_LABEL } from "./shared/chat";
 import { MainGuard } from "./server/main-guard";
 import { ApprovalLog, describeRequest, scriptsField, sessionKind, type ApprovalDecision } from "./server/approval-log";
-import { readLocalScript } from "./server/script-files";
+import { fileProbe, readLocalScript } from "./server/script-files";
+import { setPathProbe } from "./shared/effects";
 import { setScriptReader } from "./shared/shell-read-only";
 import { EDIT_REFUSED, LOOKUPS_REFUSED } from "./shared/coordination";
 import { RUNAWAY_REFUSED, TurnMeter } from "./shared/runaway";
@@ -195,6 +196,7 @@ export default function contribute(server: PluginServerContext) {
   const approvals = new ApprovalLog();
   // Scripts redirected into a shell (`ssh host 'bash -s' < /abs/audit.sh`) are read and judged by what's in them.
   setScriptReader(readLocalScript);
+  setPathProbe(fileProbe);
   // Pull requests are often merged after the work was closed.
   const tidyTimer = setInterval(() => { void tidyAll(host, board).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); }, 30 * 60_000);
   tidyTimer.unref();
@@ -451,10 +453,10 @@ export default function contribute(server: PluginServerContext) {
     const worker = chat ? null : workerOrigin(agent.metadata);
     // Every decision about a bot's session goes to the approval log; writing it never waits.
     const loggedBotId = chat?.botId ?? worker?.botId ?? null;
-    const note = (decision: ApprovalDecision, by: string, reason: string | null = null) => {
+    const note = (decision: ApprovalDecision, by: string, reason: string | null = null, category?: Effect["kind"]) => {
       if (!loggedBotId) return;
       try {
-        approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), ...scriptsField(subject), decision, decided_by: by, reason, ...(request.id ? { requestId: request.id } : {}) });
+        approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), ...scriptsField(subject), decision, decided_by: by, reason, ...(category ? { category } : {}), ...(request.id ? { requestId: request.id } : {}) });
       } catch (error) {
         console.error("paseo-bots: couldn't log a permission decision", error);
       }
@@ -481,7 +483,8 @@ export default function contribute(server: PluginServerContext) {
       note(verdict.type, message === EDIT_REFUSED ? "main-guard:project-edit" : message === LOOKUPS_REFUSED ? "main-guard:lookups" : "main-guard", message);
       return verdict as unknown as void;
     }
-    if (subject && chat && verdict === null && shouldAutoApproveMainChat(chat.labels, subject)) {
+    const mainWorkspace = chat && bot ? guard.mainWorkspace(bot, agent.cwd) : undefined;
+    if (subject && chat && verdict === null && shouldAutoApproveMainChat(chat.labels, subject, mainWorkspace)) {
       // Upstream Paseo evaluates `agent.permission.before` synchronously before registering
       // pendingPermissions, so returning `{ type: "allow" }` approves cleanly without racing.
       note("allow", "main-chat");
@@ -500,7 +503,9 @@ export default function contribute(server: PluginServerContext) {
       note("allow", "worker");
       return { type: "allow" } as unknown as void;
     }
-    note("ask", verdict?.type === "ask" ? "main-guard" : "no-rule", subject ? irreversibleReason(subject) : "not a tool or command");
+    // What needed the person, judged the way the session's approval was: a worker against its worktree, a chat against the bot's workspace.
+    const why = !subject ? null : origin && (await host.bot(origin.botId)) ? guard.workerReason(origin, agent, request, subject) : approvalReason(subject, mainWorkspace);
+    note("ask", verdict?.type === "ask" ? "main-guard" : "no-rule", subject ? (why?.reason ?? null) : "not a tool or command", why?.kind);
     // Defer non-blocking observers so the daemon finishes adding the request to
     // pendingPermissions before stewards/watchdogs inspect it. Use the persistent
     // service client because hook-scoped `context.paseo` closes when the hook returns.

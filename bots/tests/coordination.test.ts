@@ -118,6 +118,10 @@ describe("a worker's requests", () => {
     for (const request of [edit("/wt/a.ts"), edit("a.ts"), shell("git add . && git commit -m x"), shell("npm test > out.txt"), shell("git push origin topic")]) expect(may("/wt", request), JSON.stringify(request)).toBe(true);
     for (const request of [edit("/repo/a.ts"), edit("/wt/../repo/a.ts"), { kind: "tool", name: "Edit" }, shell("echo x > /repo/a.ts"), shell("git push --force origin topic"), shell("git push origin main"), shell("gh pr merge 3")]) expect(may("/wt", request), JSON.stringify(request)).toBe(false);
   });
+  it("may delete, overwrite and rewrite git history in the worktree, and nowhere else", () => {
+    for (const command of ["rm -rf node_modules dist", "rm -rf /wt/build", "git reset --hard HEAD~2", "git clean -fdx", "git checkout -- .", "cp -f /repo/a.ts a.ts", "find . -name '*.orig' -delete", "rm -rf /tmp/wt-scratch"]) expect(may("/wt", shell(command)), command).toBe(true);
+    for (const command of ["rm -rf /repo/dist", "rm -rf /wt", "rm -rf ../repo", "git -C /repo reset --hard", "cp a.ts /repo/a.ts", "docker volume rm data", "psql -c 'DELETE FROM t'"]) expect(may("/wt", shell(command)), command).toBe(false);
+  });
   it("on another machine are answered only when the remote command reads", () => {
     for (const cwd of ["/repo", "/wt"]) {
       for (const command of ["ssh ny 'docker ps'", "ssh ny 'ls /srv | head'", "ssh -t ny -- tail -n 50 /srv/app.log", "ssh -p 22 deploy@ny cat /srv/app.log | grep error", "ssh a 'ssh b uptime'", "ssh ny 'sudo python3 -' <<'PY'\nimport json\nprint(1)\nPY", "ssh ny 'grep KEY /opt/x/.env'"]) expect(may(cwd, shell(command)), command).toBe(true);
@@ -137,7 +141,7 @@ describe("a worker's requests", () => {
         "bash -c 'ssh ny touch x'",
         "scp a.txt ny:/srv/a.txt",
         "rsync -a dist/ ny:/srv/www/",
-        "rsync -a ny:/srv/www/ /wt/www/",
+        "rsync -a ny:/srv/www/ /repo/www/",
         "DOCKER_HOST=ssh://ny docker restart app",
       ]) expect(may(cwd, shell(command)), command).toBe(false);
     }
@@ -350,16 +354,16 @@ describe("an agent's or bot's own memory", () => {
   const bot = `${home}/.paseo/plugin-data/paseo-bots/shared/Bots/bot-1`;
   const run = (text: string, cwd = "/w") => workerMayRun({ name: "Bash" }, { kind: "command", command: text, cwd }, "/w", { scratch: ["/tmp"], home });
   it("names the memory folders and nothing beside them", () => {
-    for (const path of [`${agent}/MEMORY.md`, `${agent}/notes/a.md`, `${bot}/MEMORY.md`, `${bot}/memory/a.md`]) expect(isMemoryPath(path, home), path).toBe(true);
-    for (const path of [agent, `${home}/.paseo/claude-oracle/projects/x/settings.json`, `${bot}/SOUL.md`, `${bot}/memory`, `${home}/.paseo/config.json`, "/etc/MEMORY.md"]) expect(isMemoryPath(path, home), path).toBe(false);
+    for (const path of [`${agent}/MEMORY.md`, `${agent}/notes/a.md`, `${bot}/MEMORY.md`, `${bot}/memory/a.md`, `${bot}/memory-2026-12.md`]) expect(isMemoryPath(path, home), path).toBe(true);
+    for (const path of [agent, `${home}/.paseo/claude-oracle/projects/x/settings.json`, `${bot}/SOUL.md`, `${bot}/memory`, `${bot}/memory-.md`, `${bot}/sub/memory-a.md`, `${bot}/memory-a.txt`, `${home}/.paseo/config.json`, "/etc/MEMORY.md"]) expect(isMemoryPath(path, home), path).toBe(false);
   });
   it("lets a worker edit its memory in place, and asks for anything else", () => {
     for (const text of [
-      `cd ${agent} && perl -pi -e 's/^- \\[old\\]\\(a\\.md\\).*$/- [new](a.md) — ~\\/x/' MEMORY.md`, `sed -i '' 's/a/b/' ${agent}/MEMORY.md`, `printf 'x' > ${agent}/note.md`, `echo hi >> ${bot}/MEMORY.md`, `ls | tee ${bot}/memory/n.md`,
+      `cd ${agent} && perl -pi -e 's/^- \\[old\\]\\(a\\.md\\).*$/- [new](a.md) — ~\\/x/' MEMORY.md`, `sed -i '' 's/a/b/' ${agent}/MEMORY.md`, `printf 'x' > ${agent}/note.md`, `echo hi >> ${bot}/MEMORY.md`, `ls | tee ${bot}/memory/n.md`, `echo hi >> ${bot}/memory-2026-12.md`,
     ]) expect(run(text), text).toBe(true);
     for (const text of [
       `rm ${agent}/MEMORY.md`, `mv /tmp/x ${agent}/MEMORY.md`, `cp /tmp/x ${bot}/memory/a.md`, `perl -pi -e 'system("id")' ${agent}/MEMORY.md`, `perl -pi -e 's/a/b/e' ${agent}/MEMORY.md`, `perl -pi fix.pl ${agent}/MEMORY.md`,
-      `sed -i '1e id' ${agent}/MEMORY.md`, `sed -i 's/a/b/w /etc/x' ${agent}/MEMORY.md`, `perl -pi -e 's/a/b/' /etc/hosts ${agent}/MEMORY.md`, `echo x > ${bot}/SOUL.md`, `echo x > ${agent}/../../other/x`,
+      `sed -i '1e id' ${agent}/MEMORY.md`, `sed -i 's/a/b/w /etc/x' ${agent}/MEMORY.md`, `perl -pi -e 's/a/b/' /etc/hosts ${agent}/MEMORY.md`, `echo x > ${bot}/SOUL.md`, `echo x > ${agent}/../../other/x`, `rm ${bot}/memory-2026-12.md`,
     ]) expect(run(text), text).toBe(false);
   });
 });
@@ -372,6 +376,8 @@ describe("local scripts read for a check", () => {
     const ok = write("ok.sh", "uptime\n");
     expect(readLocalScript(ok)).toBe("uptime\n");
     expect(scriptsField({ kind: "command", command: `ssh ny 'bash -s' < ${ok}`, cwd: "/w" })).toEqual({ scripts: [{ path: ok, sha256: createHash("sha256").update("uptime\n").digest("hex"), bytes: 7 }] });
+    expect(scriptsField({ kind: "command", command: "bash ok.sh", cwd: dir })).toEqual(scriptsField({ kind: "command", command: `sh ${ok}`, cwd: "/w" }));
+    expect(scriptsField({ kind: "command", command: "bash ok.sh", cwd: dir }).scripts?.[0]?.path).toBe(ok);
     expect(scriptsField({ kind: "command", command: "ssh ny 'bash -s' < /elsewhere.sh", cwd: "/w" })).toEqual({});
     expect(readLocalScript(write("loose.sh", "uptime\n", 0o666))).toBeNull();
     expect(readLocalScript(write("binary.sh", Buffer.from([0x75, 0x00, 0x70])))).toBeNull();

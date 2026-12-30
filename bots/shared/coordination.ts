@@ -1,7 +1,9 @@
 import { botToolName, supportsToolGrants } from "./bot-tools";
 import type { Bot } from "./bot";
+import { ASK_OUTSIDE_WRITES } from "./approval-policy";
+import { writesInside, type Workspace } from "./effects";
 import { localCopyDestination } from "./remote";
-import { irreversibleReason, withinFolder, type PermissionSubject } from "./rules";
+import { approvalReason, type Effect, withinFolder, type PermissionSubject } from "./rules";
 import { sedEffects, sedScripts } from "./shell-read-only";
 
 // What keeps a project bot's main chat small: it hands changes and long
@@ -188,14 +190,15 @@ function targetWrites(request: EditRequest, subject: PermissionSubject, home: st
 /**
  * Where agents and bots keep their own memory: an agent's
  * ~/.paseo/claude-oracle/projects/<project>/memory/, and a bot's
- * ~/.paseo/plugin-data/paseo-bots/shared/Bots/<bot>/MEMORY.md and memory/.
+ * ~/.paseo/plugin-data/paseo-bots/shared/Bots/<bot>/MEMORY.md, memory/ and
+ * the memory-*.md notes beside them.
  */
 export function isMemoryPath(path: string, home: string): boolean {
   const under = (root: string) => (path.startsWith(root) ? path.slice(root.length).split("/") : null);
   const agent = under(`${home}/.paseo/claude-oracle/projects/`);
   if (agent) return agent.length >= 3 && Boolean(agent[0]) && agent[1] === "memory" && agent.slice(2).every(Boolean);
   const bot = under(`${home}/.paseo/plugin-data/paseo-bots/shared/Bots/`);
-  if (bot) return Boolean(bot[0]) && ((bot.length === 2 && bot[1] === "MEMORY.md") || (bot.length >= 3 && bot[1] === "memory" && bot.slice(2).every(Boolean)));
+  if (bot) return Boolean(bot[0]) && ((bot.length === 2 && (bot[1] === "MEMORY.md" || /^memory-[^/]+\.md$/.test(bot[1]!))) || (bot.length >= 3 && bot[1] === "memory" && bot.slice(2).every(Boolean)));
   return false;
 }
 
@@ -221,17 +224,31 @@ export function projectEdit(
 }
 
 /**
- * Whether a worker may do this without the person: anything that can be taken
- * back and that writes, as far as can be seen, only in its own worktree.
- * `folder` is null for a worker in the project's own folder, which only looks.
- * Commands run on another machine count as irreversible unless they only read.
+ * A worker's workspace: its worktree and the temp folders. `folder` is null for
+ * a worker in the project's own folder, which only looks. Its own memory notes
+ * may be edited in place too; deleting, moving or copying over them still asks.
  */
+export function workerWorkspace(folder: string | null, project: { scratch: readonly string[]; home: string }): Workspace {
+  return { roots: [...(folder ? [folder] : []), ...project.scratch], home: project.home, editable: (path) => isMemoryPath(path, project.home) };
+}
+
+/**
+ * Why a worker's request needs the person (see approvalReason), or null when
+ * it may go ahead: anything in its workspace, here or in an editing tool.
+ */
+export function workerReason(request: EditRequest, subject: PermissionSubject, folder: string | null, project: { scratch: readonly string[]; home: string }): Effect | null {
+  const workspace = workerWorkspace(folder, project);
+  const reason = approvalReason(subject, workspace);
+  if (reason || subject.kind === "command") return reason;
+  const path = editedPath(request);
+  if (path === "") return { kind: "unclear", reason: "edits a file it doesn't name" };
+  if (path === null) return null;
+  const target = resolvePath(subject.cwd, path, project.home);
+  return writesInside(target, workspace) || !ASK_OUTSIDE_WRITES ? null : { kind: "write", reason: `edits ${target}, outside the workspace` };
+}
+
 export function workerMayRun(request: EditRequest, subject: PermissionSubject, folder: string | null, project: { scratch: readonly string[]; home: string }): boolean {
-  if (irreversibleReason(subject)) return false;
-  if (subject.kind !== "command" && editedPath(request) === "") return false;
-  const roots = [...(folder ? [folder] : []), ...project.scratch];
-  // Its own memory notes may be edited in place too; deleting, moving or copying over them still asks.
-  return targetWrites(request, subject, project.home).every((write) => roots.some((root) => withinFolder(root, write.path)) || (write.kind === "edit" && isMemoryPath(write.path, project.home)));
+  return workerReason(request, subject, folder, project) === null;
 }
 
 /** Whether a refused command's reason reaches the model; elsewhere a refusal reads as the person saying no. */
