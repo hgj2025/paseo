@@ -434,6 +434,26 @@ describe("what needs the person", () => {
       "for h in a b; do ssh $h 'rm -rf /srv/x'; done", "rm -rf $(mktemp -d /srv/XXXX)", "sleep 1 & rm -rf /srv/x", "f=/srv/a; rm -rf /tmp/${f#/}",
     ]) expect(ask(text), text).toBe("delete");
   });
+  it("lets a made-up number name a place below the temp folders, and nowhere else", () => {
+    for (const text of [
+      "rm -rf /tmp/integ-smoke-$$", "rm -rf /tmp/integ-smoke-$$ && mkdir -p /tmp/integ-smoke && rm -rf /tmp/integ-smoke", "d=$(mktemp -d); rm -rf $d", "rm -rf /tmp/x-$RANDOM",
+      "ssh x 'rm -rf /tmp/a-$$'", "rm -rf /tmp/a-${$} /tmp/b-$PPID-$BASHPID /var/folders/ab/cd/T/c-$SRANDOM", "d=/tmp/run-$$; mkdir -p $d; rm -rf $d",
+      "rm -rf /tmp/r-$$-$(date +%s)", "d=$(mktemp -d /tmp/fooXXXXXX); rm -rf $d", "cd /tmp && rm -rf x-$$", "find /tmp/f-$$ -delete", "echo x > /tmp/o-$$.txt",
+    ]) expect(ask(text), text).toBeNull();
+    for (const text of [
+      "rm -rf /tmp/$X", "rm -rf /tmp/$1", "rm -rf /tmp/../etc-$$", "rm -rf $HOME/$$", "rm -rf /srv/$$", "h=a:1; rm -rf /tmp/${h%%:*}$X", "rm -rf /w/$$", "rm -rf /tmp/${RANDOM%%1}",
+      "rm -rf /tmp", "rm -rf /tmp/*-$$", "RANDOM=../etc; rm -rf /tmp/$RANDOM", "d=/tmp/x-$$; d=$X; rm -rf $d", "d=/tmp/x-$$; for d in $X; do rm -rf $d; done",
+      "rm -rf $(mktemp -d /srv/fooXXXX)", "ssh x 'rm -rf /srv/a-$$'", "ssh x 'rm -rf /tmp/../srv-$$'",
+    ]) expect(ask(text), text).toBe("delete");
+    // A made-up number only names paths: anywhere else the word stays unknown.
+    expect(ask("git push origin main-$$")).toBe(ask("git push origin main-$X"));
+    approvalPolicy.remoteTmpIsScratch = false;
+    try {
+      expect(ask("ssh x 'rm -rf /tmp/a-$$'")).toBe("delete");
+    } finally {
+      approvalPolicy.remoteTmpIsScratch = REMOTE_TMP_IS_SCRATCH;
+    }
+  });
   const writes = [
       "curl -sS -X PUT https://api.example.com/v0/management/config -H 'Content-Type: application/json' -d @config.json",
       "ssh ny 'bash -s' <<'EOF'\nset -euo pipefail\nPORT=18081\ncurl -sS -X PUT \"http://127.0.0.1:$PORT/v0/management/config\" --data-binary @/opt/x/config.json\nEOF",

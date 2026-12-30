@@ -82,6 +82,18 @@ const EXEC_VARIABLE = /^(GIT_\w*(PAGER|EDITOR|ASKPASS|EXTERNAL_DIFF|PROXY_COMMAN
 const PLAIN_PROGRAM = /^(cat|true|false|:|less( -[A-Za-z]+)*|more|vi|vim|nvim|nano|code( --wait)?)?$/;
 const GIT_EXEC_KEYS = /^(core\.(pager|editor|fsmonitor|hookspath|sshcommand|askpass|gitproxy)|alias\.|diff\.external|sequence\.editor|gpg\.\w*program|credential\.helper|uploadpack\.|receivepack\.|.*\.(textconv|command|cmd|clean|smudge|process|driver|helper|program|tool)$)/i;
 /** Paths a program word may start with when they come from the environment. */
+/**
+ * Shell variables whose value is a number the shell makes up: a process id or a
+ * random number. Never a slash, a dot or a space, so in a name below the temp
+ * folders they can't reach anywhere else.
+ */
+const NUMBER_VARIABLE = /^(PPID|BASHPID|RANDOM|SRANDOM)$/;
+/** Stands in for one of those numbers until a path is placed; never in a real command. */
+const TEMP_MARK = "\u0001";
+/** A path below the temp folders here (or, on another machine, /tmp and /var/tmp) that a made-up number may name. */
+const TEMP_FOLDER = /^(\/private)?(\/tmp|\/var\/tmp|\/var\/folders\/[\w+-]+\/[\w+-]+\/T)(\/[^/]+)+\/?$/;
+const REMOTE_TEMP_FOLDER = /^\/(tmp|var\/tmp)(\/[^/]+)+\/?$/;
+
 const KNOWN_PATH = /^\$\{?(HOME|PWD|TMPDIR|VIRTUAL_ENV|PASEO_HOME)\}?\/[^$]*$/;
 
 /** A word as a program gets it: the values it can stand for, or null when they can't be known. */
@@ -89,6 +101,12 @@ interface Arg {
   value: string;
   texts: string[] | null;
   glob: boolean;
+  /**
+   * When `texts` can't be known only because of `$$`, `$RANDOM` and the like: the
+   * values with TEMP_MARK in their place. Read only by locate, and only for a place
+   * below the temp folders; everything else sees the word as unknown.
+   */
+  temp?: string[] | null;
 }
 
 type Stdin = { kind: "none" } | { kind: "pipe" } | { kind: "text"; text: string | null; expands: boolean } | { kind: "file"; arg: Arg };
@@ -104,12 +122,14 @@ interface Ctx {
   files: Map<string, string>;
   /** Every plain value the script gave a variable; null when it was set some other way. */
   vars: Map<string, string[] | null>;
+  /** Variables set to a value with a made-up number in it (`d=/tmp/x-$$`): Arg.temp's values. */
+  temps: Map<string, string[]>;
   out: Effect[];
 }
 
 /** What a shell command changes outside the workspace, run in `cwd`. */
 export function commandEffects(command: string, ws: Workspace, cwd: string | null): Effect[] {
-  const ctx: Ctx = { ws, remote: null, cwds: cwd ? [cwd] : null, depth: 0, files: new Map(), vars: new Map(), out: [] };
+  const ctx: Ctx = { ws, remote: null, cwds: cwd ? [cwd] : null, depth: 0, files: new Map(), vars: new Map(), temps: new Map(), out: [] };
   walk(command, ctx);
   return ctx.out;
 }
@@ -117,7 +137,7 @@ export function commandEffects(command: string, ws: Workspace, cwd: string | nul
 /** Whether an absolute path, as written, may be written to inside the workspace (symlinks followed). */
 /** What writing a file does, as an editing tool would: "overwrite" replaces it (Write), "edit" changes it in place. */
 export function fileEdit(path: string, how: "overwrite" | "edit", ws: Workspace): Effect[] {
-  const ctx: Ctx = { ws, remote: null, cwds: ["/"], depth: 0, files: new Map(), vars: new Map(), out: [] };
+  const ctx: Ctx = { ws, remote: null, cwds: ["/"], depth: 0, files: new Map(), vars: new Map(), temps: new Map(), out: [] };
   change(ctx, how, literal(path), how === "overwrite" ? "writes over" : "edits");
   return ctx.out;
 }
@@ -143,7 +163,7 @@ function walk(text: string, ctx: Ctx): void {
 
 /** Commands on another machine or in a container: whatever they change is outside the workspace. */
 function walkRemote(text: string, ctx: Ctx, where: string): void {
-  const remote = child(ctx, { remote: where, cwds: null, files: new Map(), vars: new Map(), out: [] });
+  const remote = child(ctx, { remote: where, cwds: null, files: new Map(), vars: new Map(), temps: new Map(), out: [] });
   walk(text, remote);
   ctx.out.push(...remote.out);
   if (!remote.out.length && !readsOnly(text, 1, null, null, false)) add(ctx, "write", `changes something on ${where}`);
@@ -169,27 +189,36 @@ function argOf(word: Word, ctx: Ctx): Arg {
     value = `${ctx.ws.home}${value.slice(1)}`;
   }
   const texts = expandVariables(value, ctx);
-  return { value: word.value, texts, glob: /[*?[]|\{[^}]*(,|\.\.)[^}]*\}/.test(value) };
+  const temp = texts ? undefined : expandVariables(value, ctx, true);
+  return { value: word.value, texts, glob: /[*?[]|\{[^}]*(,|\.\.)[^}]*\}/.test(value), ...(temp ? { temp } : {}) };
 }
 
 /** A word with `$(…)` in it, known when each one prints a name this can work out. */
 function substituted(word: Word, ctx: Ctx): Arg {
+  const known = substitutedTexts(word, ctx, false);
+  const temp = known ? undefined : substitutedTexts(word, ctx, true);
+  const glob = /[*?[]|\{[^}]*(,|\.\.)[^}]*\}/.test(word.value.split("$(…)").join(""));
+  if (!known) return { ...unknown(word.value), ...(temp ? { temp, glob } : {}) };
+  return { value: word.value, texts: known, glob };
+}
+
+function substitutedTexts(word: Word, ctx: Ctx, numbers: boolean): string[] | null {
   const parts = word.value.split("$(…)");
-  if (parts.length !== word.subs.length + 1 || /^~/.test(word.value)) return unknown(word.value);
+  if (parts.length !== word.subs.length + 1 || /^~/.test(word.value)) return null;
   let results = [""];
   for (let i = 0; i < parts.length; i++) {
-    const texts = expandVariables(parts[i]!, ctx);
-    if (!texts) return unknown(word.value);
+    const texts = expandVariables(parts[i]!, ctx, numbers);
+    if (!texts) return null;
     results = [...new Set(results.flatMap((result) => texts.map((text) => result + text)))];
     if (i < word.subs.length) {
       const out = printed(word.subs[i]!, ctx);
       // Unquoted, what it prints is split at spaces and globbed.
-      if (!out || out.some((text) => /[*?[\]]/.test(text) || (word.splits && /\s/.test(text)))) return unknown(word.value);
+      if (!out || out.some((text) => /[*?[\]]/.test(text) || (word.splits && /\s/.test(text)))) return null;
       results = [...new Set(results.flatMap((result) => out.map((text) => result + text)))];
     }
-    if (results.length > 16) return unknown(word.value);
+    if (results.length > 16) return null;
   }
-  return { value: word.value, texts: results, glob: /[*?[]|\{[^}]*(,|\.\.)[^}]*\}/.test(parts.join("")) };
+  return results;
 }
 
 /** What `$(basename x)`, `$(dirname x)` or `$(date +%Y%m%d)` prints; `date` gives zeros in place of its fields, which can't add a slash or a space. */
@@ -199,8 +228,16 @@ function printed(commands: readonly Command[], ctx: Ctx): string[] | null {
   const [head, ...words] = command.words;
   if (!head || !exact(head)) return null;
   const args = words.map((word) => argOf(word, ctx));
-  // A new folder or file in the temp folders, named at random: `$(mktemp -d)`.
-  if (head.value === "mktemp" && args.every((arg) => /^-[dqu]+$/.test(arg.value) || (!arg.value.startsWith("-") && /^[\w.-]*X{3,}[\w.-]*$/.test(arg.value)))) return ["/tmp/tmp.0000000000"];
+  // A new folder or file named at random: `$(mktemp -d)` in the temp folders; with a
+  // template, where the template says (a bare name is in the current folder).
+  if (head.value === "mktemp") {
+    const templates = args.filter((arg) => !/^-[dqu]+$/.test(arg.value));
+    if (!templates.length) return ["/tmp/tmp.0000000000"];
+    const template = templates.length === 1 && exact(words[args.indexOf(templates[0]!)]!) ? templates[0]!.value : null;
+    if (!template || !/^(\/?[\w.@%+=:,-]+\/)*[\w.@%+=:,-]*XXX[\w.-]*$/.test(template) || template.split("/").includes("..")) return null;
+    const at = template.lastIndexOf("/") + 1;
+    return [template.slice(0, at) + template.slice(at).replace(/X/g, "0")];
+  }
   if (args.some((arg) => !arg.texts || arg.glob || arg.value.startsWith("-"))) return null;
   if (head.value === "date") {
     const format = args.length === 1 && args[0]!.texts!.length === 1 ? args[0]!.texts![0]! : null;
@@ -231,17 +268,30 @@ function unique(values: string[]): string[] {
   return [...new Set(values)];
 }
 
-/** Every value `$NAME` and `${NAME}` in a word can stand for; null when one of them can't be known. */
-function expandVariables(value: string, ctx: Ctx): string[] | null {
+/**
+ * Every value `$NAME` and `${NAME}` in a word can stand for; null when one of them can't be known.
+ * With `numbers`, `$$`, `$RANDOM` and the like (and variables set from them) stand in as TEMP_MARK.
+ */
+function expandVariables(value: string, ctx: Ctx, numbers = false): string[] | null {
   let results = [""];
   let rest = value;
   for (;;) {
     const at = rest.indexOf("$");
     if (at < 0) return results.map((result) => result + rest);
     const head = rest.slice(0, at);
+    const pid = numbers ? /^\$(\$|\{\$\})/.exec(rest.slice(at)) : null;
+    if (pid) {
+      results = results.map((result) => result + head + TEMP_MARK);
+      rest = rest.slice(at + pid[0].length);
+      continue;
+    }
     const match = /^\$(?:\{([A-Za-z_]\w*)(?:(%%|%|##|#)([^{}$`/]*))?\}|([A-Za-z_]\w*))/.exec(rest.slice(at));
     if (!match) return null;
-    const found = variable((match[1] ?? match[4])!, ctx);
+    const name = (match[1] ?? match[4])!;
+    const set = ctx.vars.get(name);
+    // A number the shell makes up, or a variable set to a value with one in it; trimmed, it could be anything.
+    const made = !numbers || set || match[2] ? undefined : ctx.temps.get(name) ?? (set === undefined && NUMBER_VARIABLE.test(name) ? [TEMP_MARK] : undefined);
+    const found = made ?? variable(name, ctx);
     if (!found) return null;
     // `${h%%:*}`, `${f#./}`: the value with a pattern taken off one end.
     const values = match[2] ? found.map((value) => trimmed(value, match[2]!, match[3]!)) : found;
@@ -349,7 +399,7 @@ function expandGlob(path: string, mode: "entry" | "follow"): string[] | null {
 
 /** Where a word points: every place it can, or null when that can't be known. */
 function locate(arg: Arg, ctx: Ctx, mode: "entry" | "follow"): string[] | null {
-  if (!arg.texts) return null;
+  if (!arg.texts) return arg.temp && !arg.glob ? locateTemp(arg.temp, ctx) : null;
   const out: string[] = [];
   for (const text of arg.texts) {
     if (!text) return null;
@@ -367,6 +417,37 @@ function locate(arg: Arg, ctx: Ctx, mode: "entry" | "follow"): string[] | null {
     }
   }
   return out;
+}
+
+/**
+ * Where a word with a made-up number in it points: only somewhere below the temp
+ * folders, spelled out without `..`, the number in a name below them. Anywhere
+ * else it can't be known. The workspace rules then judge the place as usual.
+ */
+function locateTemp(texts: readonly string[], ctx: Ctx): string[] | null {
+  const out: string[] = [];
+  for (const text of texts) {
+    const starts = text.startsWith("/") ? ["/"] : ctx.cwds;
+    if (!starts || /[{}]/.test(text)) return null;
+    for (const start of starts) {
+      const absolute = text.startsWith("/") ? text : `${start}/${text}`;
+      const segments = absolute.split("/").filter((segment) => segment && segment !== ".");
+      if (segments.includes("..")) return null;
+      const path = `/${segments.join("/")}`;
+      if (!(ctx.remote ? REMOTE_TEMP_FOLDER : TEMP_FOLDER).test(path.replaceAll(TEMP_MARK, "0"))) return null;
+      if (ctx.remote) { out.push(path.replaceAll(TEMP_MARK, "0")); continue; }
+      // The folders above the first made-up name as the file system has them; that name and below can't exist yet.
+      const first = segments.findIndex((segment) => segment.includes(TEMP_MARK));
+      const above = physical(`/${segments.slice(0, first).join("/")}`, true);
+      out.push(`${above === "/" ? "" : above}/${segments.slice(first).join("/")}`.replaceAll(TEMP_MARK, "0"));
+    }
+  }
+  return out;
+}
+
+/** The same path words with something added to each, known values and made-up-number values alike. */
+function mapPaths(arg: Arg, to: (text: string) => string): Arg {
+  return { ...arg, texts: arg.texts?.map(to) ?? null, ...(arg.temp ? { temp: arg.temp.map(to) } : {}) };
 }
 
 function withinFolder(parent: string, path: string): boolean {
@@ -428,7 +509,11 @@ function simple(command: Command, ctx: Ctx): void {
     if (!name) continue;
     if (EXEC_VARIABLE.test(name) && (/^(LD_|DYLD_)/.test(name) ? Boolean(value) : !(exact(assign) && PLAIN_PROGRAM.test(value!)))) add(ctx, "unclear", CHOSEN);
     if (command.words.length) continue;
-    const known = exact(assign) && operator === "=" ? [value!] : (argOf(assign, ctx).texts?.map((text) => text.slice(text.indexOf("=") + 1)) ?? null);
+    const arg = exact(assign) && operator === "=" ? null : argOf(assign, ctx);
+    const known = arg ? (arg.texts?.map((text) => text.slice(text.indexOf("=") + 1)) ?? null) : [value!];
+    ctx.temps.delete(name);
+    // `d=/tmp/run-$$`: kept for paths only, and only when it's set the same way every time.
+    if (!known && operator === "=" && command.unconditional && arg?.temp && !arg.glob) ctx.temps.set(name, arg.temp.map((text) => text.slice(text.indexOf("=") + 1)));
     if (!known || operator === "+=") ctx.vars.set(name, null);
     else if (command.unconditional) ctx.vars.set(name, known);
     else {
@@ -454,6 +539,7 @@ function simple(command: Command, ctx: Ctx): void {
   if (exact(head) && head.value === "for") {
     const name = rest[0]?.value ?? "";
     const items = rest[1]?.value === "in" ? rest.slice(2) : [];
+    ctx.temps.delete(name);
     if (/^[A-Za-z_]\w*$/.test(name)) ctx.vars.set(name, items.length && items.every((item) => item.texts && !item.glob) ? [...new Set(items.flatMap((item) => item.texts!))] : null);
     return;
   }
@@ -1063,7 +1149,7 @@ function copy(program: string, args: readonly Arg[], ctx: Ctx): void {
   for (const source of sources) {
     if (move) change(ctx, "move", source);
     const name = source.texts?.length === 1 && !source.glob ? base(source.texts[0]!.replace(/\/+$/, "")) : null;
-    const target = !into ? destination : name ? { ...destination, texts: destination.texts?.map((text) => `${text.replace(/\/+$/, "")}/${name}`) ?? null } : null;
+    const target = !into ? destination : name ? mapPaths(destination, (text) => `${text.replace(/\/+$/, "")}/${name}`) : null;
     if (target) change(ctx, replaces ? "replace" : "edit", target, program === "ln" ? "links over" : undefined);
     else if (!destinationInside(destination, ctx)) add(ctx, replaces ? "delete" : "write", `${move ? "moves" : "copies"} files it can't name into ${destination.value}`);
   }
@@ -1122,7 +1208,7 @@ function find(args: readonly Arg[], ctx: Ctx): void {
   const starts = args.slice(0, firstTest < 0 ? args.length : firstTest).filter((arg) => !/^-[HLP]$/.test(arg.value));
   const roots = starts.length ? starts : [literal(".")];
   // A start that's a whole root counts as inside: find never removes the folder it starts from.
-  const under = (arg: Arg): Arg => ({ ...arg, texts: arg.texts?.map((text) => `${text.replace(/\/+$/, "")}/x`) ?? null });
+  const under = (arg: Arg): Arg => mapPaths(arg, (text) => `${text.replace(/\/+$/, "")}/x`);
   if (values.includes("-delete")) for (const start of roots) change(ctx, "remove", under(start), "deletes what it finds in");
   for (let i = 0; i < values.length; i++) {
     if (/^-(fprint|fprint0|fprintf|fls)$/.test(values[i]!)) change(ctx, "overwrite", args[i + 1] ?? unknown());
@@ -1306,7 +1392,7 @@ function git(args: readonly Arg[], ctx: Ctx): void {
 
   // The repository the command works on: -C folders taken in turn from here.
   let repo: Arg = literal(".");
-  for (const dir of dirs) repo = dir.texts && repo.texts ? { ...dir, texts: dir.texts.flatMap((text) => repo.texts!.map((at) => (text.startsWith("/") ? text : `${at}/${text}`))) } : unknown();
+  for (const dir of dirs) repo = dir.texts && repo.texts ? { value: dir.value, glob: dir.glob, texts: dir.texts.flatMap((text) => repo.texts!.map((at) => (text.startsWith("/") ? text : `${at}/${text}`))) } : unknown();
 
   switch (sub) {
     case "push": return push(rest, ctx);
@@ -1364,7 +1450,7 @@ function git(args: readonly Arg[], ctx: Ctx): void {
   }
   // Everything else changes the repository: free inside the workspace, outside a write, or a delete when it throws away work.
   const discards = GIT_DISCARDS.test(sub) && (sub !== "reset" || has(rest, /^--(hard|merge|keep)$/)) && (sub !== "checkout" || has(rest, /^(-f|--force|--)$/) || rest.length > 1) && (sub !== "switch" || has(rest, /^(-f|--force|--discard-changes)$/)) && (sub !== "stash" || /^(drop|clear)$/.test(restValues[0] ?? ""));
-  change(ctx, discards ? "remove" : "edit", { ...repo, texts: repo.texts?.map((text) => (discards ? `${text}/x` : text)) ?? null }, discards ? "throws away changes in" : `changes the repository (git ${sub}) in`);
+  change(ctx, discards ? "remove" : "edit", mapPaths(repo, (text) => (discards ? `${text}/x` : text)), discards ? "throws away changes in" : `changes the repository (git ${sub}) in`);
 }
 
 function push(args: readonly Arg[], ctx: Ctx): void {

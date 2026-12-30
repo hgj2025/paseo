@@ -18,7 +18,7 @@ Memory notes are `MEMORY.md` and `memory/` in a bot's folder, any `memory-*.md` 
 
 Inside the workspace nothing is asked: `rm -rf`, overwrites, `git reset --hard`, `git clean`. A workspace root itself can be written to but not deleted.
 
-A path counts as inside only when it provably lands there. Symlinks are resolved, `..` is followed, globs are expanded against the disk, and a variable or `$(…)` this can't work out counts as outside. `for f in a b` loops, plain assignments, `${v%%pat}`-style trims, `sys.argv`, and `$(basename …)`, `$(dirname …)`, `$(date +…)` and `$(mktemp -d)` are worked out. An assignment inside an `if` or a loop body leaves the variable unknown. The bot's shell may be in another folder than the agent's, so a relative path is read from the agent's folder.
+A path counts as inside only when it provably lands there. Symlinks are resolved, `..` is followed, globs are expanded against the disk, and a variable or `$(…)` this can't work out counts as outside. `for f in a b` loops, plain assignments, `${v%%pat}`-style trims, `sys.argv`, and `$(basename …)`, `$(dirname …)`, `$(date +…)` and `$(mktemp -d)` are worked out; `$(mktemp)` with a template lands where the template says. `$$`, `${$}`, `$PPID`, `$BASHPID`, `$RANDOM` and `$SRANDOM` (and variables set from them) are a number the shell makes up, so they are worked out only in a name below the temp folders (here, or `/tmp` and `/var/tmp` on another machine, written without `..`): `rm -rf /tmp/run-$$` is inside, `rm -rf /w/$$` and `rm -rf /tmp/$X` are not. An assignment inside an `if` or a loop body leaves the variable unknown. The bot's shell may be in another folder than the agent's, so a relative path is read from the agent's folder.
 
 ## What still asks
 
