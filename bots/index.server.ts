@@ -51,7 +51,7 @@ import { WorkBoard } from "./server/work-board";
 import { TurnTelemetry } from "./server/telemetry";
 import { restoreBotModes } from "./server/mode-guard";
 import { PermissionWatchdog } from "./server/permission-watchdog";
-import { approvesRoutine } from "./server/routine-approvals";
+import { approvesRoutine, routineReason } from "./server/routine-approvals";
 import { summarize } from "./shared/telemetry";
 import { workerOrigin } from "./shared/workers";
 import {
@@ -513,8 +513,10 @@ export default function contribute(server: PluginServerContext) {
       note("allow", "worker");
       return { type: "allow" } as unknown as void;
     }
-    // What needed the person, judged the way the session's approval was: a worker against its worktree, a chat against the bot's workspace.
-    const why = !subject ? null : origin && (await host.bot(origin.botId)) ? guard.workerReason(origin, agent, request, subject) : approvalReason(subject, mainWorkspace);
+    // What needed the person, judged the way the session's approval was: a worker against its worktree, a routine run against its workspace, a chat against the bot's workspace.
+    // A routine run against its own workspace, as approvesRoutine judged it.
+    const routine = subject && chat && bot ? routineReason(bot, { cwd: agent.cwd, labels: chat.labels }, request, subject) : undefined;
+    const why = !subject ? null : origin && (await host.bot(origin.botId)) ? guard.workerReason(origin, agent, request, subject) : routine !== undefined ? routine : approvalReason(subject, mainWorkspace);
     note("ask", verdict?.type === "ask" ? "main-guard" : "no-rule", subject ? (why?.reason ?? null) : "not a tool or command", why?.kind);
     // Defer non-blocking observers so the daemon finishes adding the request to
     // pendingPermissions before stewards/watchdogs inspect it. Use the persistent

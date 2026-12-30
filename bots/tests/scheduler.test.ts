@@ -595,6 +595,20 @@ describe("routine run approvals", () => {
     }
   });
 
+  it("follows the approval switches: outside writes go through, outside deletes ask and say why", async () => {
+    const { approvalPolicy } = await import("../shared/approval-policy");
+    const { routineReason } = await import("../server/routine-approvals");
+    const { permissionSubject } = await import("../shared/rules");
+    expect(approvalPolicy.askOutsideWrites).toBe(false);
+    const put = shell("curl -X PUT https://prod.example.com/config");
+    expect(await may(put)).toBe(true);
+    const remove = shell("rm /other/repo/a.ts");
+    expect(await may(remove)).toBe(false);
+    const labels = { "paseo-bots.routine": "r" };
+    expect(routineReason(bot, { cwd: own, labels }, remove, permissionSubject(remove, own)!, paths)?.kind).toBe("delete");
+    expect(routineReason(bot, { cwd: own, labels: {} }, remove, permissionSubject(remove, own)!, paths)).toBeUndefined();
+  });
+
   it("leaves approvals, webhook runs, channels and other chats to the person", async () => {
     expect(await may(tool("mcp__paseo__respond_to_permission"))).toBe(false);
     expect(await may(tool("mcp__paseo__set_agent_mode"))).toBe(false);
