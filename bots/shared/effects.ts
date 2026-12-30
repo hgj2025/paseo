@@ -471,7 +471,8 @@ function locate(arg: Arg, ctx: Ctx, mode: "entry" | "follow"): string[] | null {
   if (!arg.texts) return arg.temp && !arg.glob ? locateTemp(arg.temp, ctx) : null;
   const out: string[] = [];
   for (const text of arg.texts) {
-    if (!text) return null;
+    // `~/x` left as it is: a folder named `~` here or the home folder, so it can't be known.
+    if (!text || /^~(\/|$)/.test(text)) return null;
     const starts = text.startsWith("/") ? ["/"] : ctx.cwds;
     if (!starts) return null;
     for (const start of starts) {
@@ -497,7 +498,7 @@ function locateTemp(texts: readonly string[], ctx: Ctx): string[] | null {
   const out: string[] = [];
   for (const text of texts) {
     const starts = text.startsWith("/") ? ["/"] : ctx.cwds;
-    if (!starts || /[{}]/.test(text)) return null;
+    if (!starts || /[{}]/.test(text) || /^~(\/|$)/.test(text)) return null;
     for (const start of starts) {
       const absolute = text.startsWith("/") ? text : `${start}/${text}`;
       const segments = absolute.split("/").filter((segment) => segment && segment !== ".");
@@ -605,7 +606,9 @@ function simple(command: Command, ctx: Ctx): void {
     if (EXEC_VARIABLE.test(name) && (/^(LD_|DYLD_)/.test(name) ? Boolean(value) : !(exact(assign) && PLAIN_PROGRAM.test(value!)))) add(ctx, "unclear", CHOSEN);
     if (command.words.length) continue;
     const arg = exact(assign) && operator === "=" ? null : argOf(assign, ctx);
-    const known = arg ? (arg.texts?.map((text) => text.slice(text.indexOf("=") + 1)) ?? null) : [value!];
+    let known = arg ? (arg.texts?.map((text) => text.slice(text.indexOf("=") + 1)) ?? null) : [value!];
+    // `D=~/x`: bash expands the `~` after `=` unless it's quoted, which the word doesn't say; quoted or not, it's the home folder or unknown.
+    if (/^~(\/|$)/.test(value ?? "")) known = !assign.quoted && ctx.ws.home && !ctx.remote ? (known?.map((text) => (/^~(\/|$)/.test(text) ? ctx.ws.home + text.slice(1) : text)) ?? null) : null;
     const plain = known && operator === "=" ? known : null;
     ctx.temps.delete(name);
     // In an if/case: what this arm leaves the variable as, unless it's set some other way in the block.

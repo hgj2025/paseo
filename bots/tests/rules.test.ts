@@ -487,6 +487,11 @@ describe("what needs the person", () => {
     expect(ask("W=/opt; $W/bin/deploy prod")).toBe("release");
     for (const text of ["$X/bin/tool", "W=$(pick); $W/bin/tool", "W=/opt/*; $W/bin/tool", "W=/opt/a; $W/$X"]) expect(ask(text), text).toBe("unclear");
   });
+  it("expands ~ in an assignment the way bash does, and never reads ~/x as a folder here", () => {
+    for (const text of ["D=~/x; rm -rf $D", "D=\"~/x\"; rm -rf $D", "L=~/p; cd /tmp && TS=1 && rsync -a --delete bots/ $L/", "D=~; rm -rf $D/x", "cd /w && D=~/x && rm -rf $D", "ssh h 'D=~/x; rm -rf $D'"]) expect(ask(text), text).toBe("delete");
+    for (const text of ["D=~/x; ls $D", "D=~/.ssh; cat $D/config"]) expect(ask(text), text).toBeNull();
+    expect(ask("D=~/.ssh; echo k >> $D/authorized_keys")).toBe("credential");
+  });
   it("lets ssh open, check and close a shared connection, and nothing more", () => {
     for (const text of [
       "ssh -o BatchMode=yes -o ControlMaster=yes -o ControlPath=/tmp/s.sock -o ControlPersist=2h -o ServerAliveInterval=15 -fN ke-2 && ssh -o ControlPath=/tmp/s.sock -O check ke-2",
