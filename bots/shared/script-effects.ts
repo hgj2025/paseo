@@ -19,6 +19,8 @@ export interface ScriptHost {
   change(how: "remove" | "overwrite" | "replace" | "edit" | "move", path: string | null): Effect[];
   /** Whether a database file is the workspace's own. */
   database(path: string): boolean;
+  /** Every value each of sys.argv's words can have (null for one that can't be known), when the command line is known. */
+  argv?: (string[] | null)[];
 }
 
 const MAX_SCRIPT = 256 * 1024;
@@ -261,6 +263,12 @@ function evaluate(scope: Scope, start: number, end: number, depth = 0): string[]
     let results = [""];
     for (const options of values) { results = results.flatMap((result) => options.map((option) => result + option)); if (results.length > 16) return null; }
     return results;
+  }
+  // `sys.argv[1]`, `process.argv[2]`: a word of the command line that ran the script.
+  const argv = /^(?:sys\.argv|process\.argv)\s*\[\s*(\d+)\s*\]$/.exec(text);
+  if (argv) {
+    const index = Number(argv[1]) - (text.startsWith("process") ? 1 : 0);
+    return index >= 0 ? (scope.host.argv?.[index] ?? null) : null;
   }
   if (/^[A-Za-z_$][\w$]*$/.test(text)) {
     if (text === "__file__" || text === "__dirname") return null;

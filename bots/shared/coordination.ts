@@ -1,7 +1,7 @@
 import { botToolName, supportsToolGrants } from "./bot-tools";
 import type { Bot } from "./bot";
-import { ASK_OUTSIDE_WRITES } from "./approval-policy";
-import { writesInside, type Workspace } from "./effects";
+import { approvalPolicy } from "./approval-policy";
+import { type Effect as PathEffect, fileEdit, type Workspace } from "./effects";
 import { localCopyDestination } from "./remote";
 import { approvalReason, type Effect, withinFolder, type PermissionSubject } from "./rules";
 import { sedEffects, sedScripts } from "./shell-read-only";
@@ -228,26 +228,52 @@ export function projectEdit(
  * a worker in the project's own folder, which only looks. Its own memory notes
  * may be edited in place too; deleting, moving or copying over them still asks.
  */
-export function workerWorkspace(folder: string | null, project: { scratch: readonly string[]; home: string }): Workspace {
-  return { roots: [...(folder ? [folder] : []), ...project.scratch], home: project.home, editable: (path) => isMemoryPath(path, project.home) };
+export function workerWorkspace(folder: string | null, project: WorkerProject): Workspace {
+  const guarded = project.repo && project.repo !== folder ? [project.repo] : [];
+  return { roots: [...(folder ? [folder] : []), ...project.scratch], home: project.home, editable: (path) => isMemoryPath(path, project.home), guarded };
+}
+
+/** Where a worker's project is: the temp folders, the home folder, and the checkout it branched from. */
+export interface WorkerProject {
+  scratch: readonly string[];
+  home: string;
+  repo?: string;
+}
+
+const SEVERITY: readonly PathEffect["kind"][] = ["delete", "release", "unclear", "write"];
+
+/**
+ * What an editing tool's request does outside the workspace: a Write replaces its
+ * file, so over one that's there (or can't be looked at) it's a delete; an edit is a write.
+ */
+export function toolEditEffect(request: EditRequest, subject: PermissionSubject, workspace: Workspace, home: string): Effect | null {
+  if (subject.kind === "command") return null;
+  const path = editedPath(request);
+  if (path === null) return null;
+  if (path === "") return { kind: "unclear", reason: "edits a file it doesn't name" };
+  const detail = request.detail as { type?: unknown } | null | undefined;
+  const replaces = detail?.type === "write" || /^(Write|write_file|create_file)$/.test(request.name ?? "");
+  const effects = fileEdit(resolvePath(subject.cwd, path, home), replaces ? "overwrite" : "edit", workspace);
+  for (const kind of SEVERITY) {
+    const found = effects.find((effect) => effect.kind === kind);
+    if (found) return found;
+  }
+  return null;
 }
 
 /**
  * Why a worker's request needs the person (see approvalReason), or null when
  * it may go ahead: anything in its workspace, here or in an editing tool.
  */
-export function workerReason(request: EditRequest, subject: PermissionSubject, folder: string | null, project: { scratch: readonly string[]; home: string }): Effect | null {
+export function workerReason(request: EditRequest, subject: PermissionSubject, folder: string | null, project: WorkerProject): Effect | null {
   const workspace = workerWorkspace(folder, project);
   const reason = approvalReason(subject, workspace);
   if (reason || subject.kind === "command") return reason;
-  const path = editedPath(request);
-  if (path === "") return { kind: "unclear", reason: "edits a file it doesn't name" };
-  if (path === null) return null;
-  const target = resolvePath(subject.cwd, path, project.home);
-  return writesInside(target, workspace) || !ASK_OUTSIDE_WRITES ? null : { kind: "write", reason: `edits ${target}, outside the workspace` };
+  const effect = toolEditEffect(request, subject, workspace, project.home);
+  return effect && (effect.kind !== "write" || approvalPolicy.askOutsideWrites) ? effect : null;
 }
 
-export function workerMayRun(request: EditRequest, subject: PermissionSubject, folder: string | null, project: { scratch: readonly string[]; home: string }): boolean {
+export function workerMayRun(request: EditRequest, subject: PermissionSubject, folder: string | null, project: WorkerProject): boolean {
   return workerReason(request, subject, folder, project) === null;
 }
 

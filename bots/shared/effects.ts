@@ -1,3 +1,4 @@
+import { approvalPolicy } from "./approval-policy";
 import { isTempItem } from "./command-safety";
 import { scriptEffects, sqlKind } from "./script-effects";
 import {
@@ -43,6 +44,8 @@ export interface Workspace {
   /** Files outside the roots that may be edited, though not deleted or copied over: memory notes. */
   editable?: (path: string) => boolean;
   home?: string | null;
+  /** Folders outside the roots that this chat leaves alone even when other writes outside go through: a worker's project checkout. */
+  guarded?: readonly string[];
 }
 
 /** The file system, for the server: the client and the tests go by the words alone. */
@@ -63,6 +66,7 @@ export function setPathProbe(next: PathProbe | null): void {
 
 const MAX_DEPTH = 5;
 const MAX_MATCHES = 2_000;
+const REMOTE_TEMP_ITEM = /^\/(tmp|var\/tmp)(\/[\w.@%+=:,-]+)+\/?$/;
 const DEV = /^\/dev\/(null|stdout|stderr|stdin|tty|zero|random|urandom|fd\/\d+)$/;
 /** Words that name a release: `make deploy`, `./release.sh`, `fly deploy`. */
 const RELEASE_WORD = /^(deploy|release|publish|rollback|roll-back|promote|ship)([-_:.]|$)/i;
@@ -111,6 +115,13 @@ export function commandEffects(command: string, ws: Workspace, cwd: string | nul
 }
 
 /** Whether an absolute path, as written, may be written to inside the workspace (symlinks followed). */
+/** What writing a file does, as an editing tool would: "overwrite" replaces it (Write), "edit" changes it in place. */
+export function fileEdit(path: string, how: "overwrite" | "edit", ws: Workspace): Effect[] {
+  const ctx: Ctx = { ws, remote: null, cwds: ["/"], depth: 0, files: new Map(), vars: new Map(), out: [] };
+  change(ctx, how, literal(path), how === "overwrite" ? "writes over" : "edits");
+  return ctx.out;
+}
+
 export function writesInside(path: string, ws: Workspace): boolean {
   return inside(physical(path, true), { ws, remote: null }, "write");
 }
@@ -188,6 +199,8 @@ function printed(commands: readonly Command[], ctx: Ctx): string[] | null {
   const [head, ...words] = command.words;
   if (!head || !exact(head)) return null;
   const args = words.map((word) => argOf(word, ctx));
+  // A new folder or file in the temp folders, named at random: `$(mktemp -d)`.
+  if (head.value === "mktemp" && args.every((arg) => /^-[dqu]+$/.test(arg.value) || (!arg.value.startsWith("-") && /^[\w.-]*X{3,}[\w.-]*$/.test(arg.value)))) return ["/tmp/tmp.0000000000"];
   if (args.some((arg) => !arg.texts || arg.glob || arg.value.startsWith("-"))) return null;
   if (head.value === "date") {
     const format = args.length === 1 && args[0]!.texts!.length === 1 ? args[0]!.texts![0]! : null;
@@ -226,14 +239,28 @@ function expandVariables(value: string, ctx: Ctx): string[] | null {
     const at = rest.indexOf("$");
     if (at < 0) return results.map((result) => result + rest);
     const head = rest.slice(0, at);
-    const match = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(rest.slice(at));
+    const match = /^\$(?:\{([A-Za-z_]\w*)(?:(%%|%|##|#)([^{}$`/]*))?\}|([A-Za-z_]\w*))/.exec(rest.slice(at));
     if (!match) return null;
-    const values = variable((match[1] ?? match[2])!, ctx);
-    if (!values) return null;
+    const found = variable((match[1] ?? match[4])!, ctx);
+    if (!found) return null;
+    // `${h%%:*}`, `${f#./}`: the value with a pattern taken off one end.
+    const values = match[2] ? found.map((value) => trimmed(value, match[2]!, match[3]!)) : found;
     results = results.flatMap((result) => values.map((item) => result + head + item));
     if (results.length > 16) return null;
     rest = rest.slice(at + match[0].length);
   }
+}
+
+/** `${v%pat}`, `${v%%pat}`, `${v#pat}`, `${v##pat}` with a glob of `*` and `?`: the shortest or longest match taken off one end. */
+function trimmed(value: string, operator: string, pattern: string): string {
+  const matches = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+  const cuts = [...Array(value.length + 1).keys()];
+  if (operator === "%" || operator === "%%") {
+    const at = (operator === "%" ? cuts.reverse() : cuts).find((i) => matches.test(value.slice(i)));
+    return at === undefined ? value : value.slice(0, at);
+  }
+  const at = (operator === "#" ? cuts : cuts.reverse()).find((i) => matches.test(value.slice(0, i)));
+  return at === undefined ? value : value.slice(at);
 }
 
 function variable(name: string, ctx: Ctx): string[] | null {
@@ -349,8 +376,9 @@ function withinFolder(parent: string, path: string): boolean {
 
 /** Whether a resolved path is in the workspace. A root itself can be written, not deleted. */
 function inside(path: string, ctx: Pick<Ctx, "ws" | "remote">, how: "remove" | "write" | "replace"): boolean {
+  // Over there, a named item under /tmp or /var/tmp; the path is already normalized, so `/tmp/../etc` is /etc.
+  if (ctx.remote) return approvalPolicy.remoteTmpIsScratch && REMOTE_TEMP_ITEM.test(path);
   if (isTempItem(path)) return true;
-  if (ctx.remote) return false;
   for (const root of ctx.ws.roots) {
     const real = physical(root, true);
     if (withinFolder(real, path) && (path !== real || how !== "remove")) return true;
@@ -376,14 +404,16 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = ""): void {
   for (const path of paths) {
     if (DEV.test(path)) continue;
     if (inside(path, ctx, how === "remove" ? "remove" : how === "replace" || how === "move" ? "replace" : "write")) continue;
+    // A write that would go through still asks in a checkout this chat leaves alone.
+    const write = (reason: string) => (!ctx.remote && ctx.ws.guarded?.some((folder) => withinFolder(physical(folder, true), path)) ? add(ctx, "unclear", `${reason}, in the project's own checkout, which workers leave to their worktrees`) : add(ctx, "write", reason));
     if (how === "remove") add(ctx, "delete", `${label} ${path}`);
     else if (how === "overwrite" || how === "replace") {
       // Over there nothing can be looked at; a file changed on another machine is a write.
       const kind = ctx.remote ? "write" : (probe?.kind(path) ?? null);
-      if (kind === "missing" || kind === "write") add(ctx, "write", `writes ${path}`);
-      else if (kind === "dir") add(ctx, "write", `writes into ${path}`);
+      if (kind === "missing" || kind === "write") write(`writes ${path}`);
+      else if (kind === "dir") write(`writes into ${path}`);
       else add(ctx, "delete", `${label} ${path}`);
-    } else add(ctx, "write", `${label} ${path}`);
+    } else write(`${label} ${path}`);
   }
 }
 
@@ -813,8 +843,9 @@ function rememberScript(target: Arg, script: string | null | undefined, ctx: Ctx
   if (paths?.length === 1) ctx.files.set(paths[0]!, script);
 }
 
-function scriptInto(ctx: Ctx, language: "python" | "javascript" | "perl" | "ruby" | "php" | "lua", script: string, cwd = ctx.cwds): void {
+function scriptInto(ctx: Ctx, language: "python" | "javascript" | "perl" | "ruby" | "php" | "lua", script: string, cwd = ctx.cwds, argv?: readonly Arg[]): void {
   for (const effect of scriptEffects(language, script, {
+    ...(argv ? { argv: argv.map((arg) => (arg.glob ? null : arg.texts)) } : {}),
     remote: ctx.remote !== null,
     cwds: cwd,
     home: ctx.ws.home ?? null,
@@ -882,6 +913,8 @@ function python(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
   while (i < values.length && (values[i] === "-X" || values[i] === "-W")) i += 2;
   const mode = values[i];
   let script: string | null | undefined;
+  // sys.argv: the script's name ("-c" or "-"), then the words after it.
+  const argv = mode === "-c" ? [literal("-c"), ...args.slice(i + 2)] : args.slice(i);
   if (mode === "-c") script = args[i + 1]?.texts?.length === 1 ? args[i + 1]!.texts![0]! : null;
   else if (mode === "-m") return;
   else if (mode === "-" || mode === undefined) script = stdinScript(stdin, ctx);
@@ -893,7 +926,7 @@ function python(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
   }
   if (script === undefined) return;
   if (script === null) return add(ctx, "unclear", "runs a Python script it can't read");
-  scriptInto(ctx, "python", script);
+  scriptInto(ctx, "python", script, ctx.cwds, argv);
 }
 
 function javascript(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
@@ -1047,6 +1080,18 @@ function destinationInside(arg: Arg, ctx: Ctx): boolean {
   return Boolean(paths?.every((path) => inside(path, ctx, "replace")));
 }
 
+/** Keys, tokens and credential stores: sending one to another machine gives it away, which can't be taken back. */
+const SECRET_FILE = /(^|\/)\.ssh(\/(?!.*\.pub$|known_hosts|config$).*)?\/?$|(^|\/)\.(aws|gnupg|kube|docker|azure|config\/gcloud|config\/gh)(\/|$)|(^|\/)\.env(\.(?!example$|sample$|template$)[\w.-]+)?$|\.(pem|key|p12|pfx|keystore|jks)$|(^|\/)(credentials|secrets?)(\.\w+)?$|(^|\/)\.(netrc|git-credentials|npmrc|pypirc|pgpass)$|(^|\/)\.paseo(\/|$)/;
+
+/** Whether what's sent to another machine may be a secret: one named as such, or a source this can't pin down. */
+function sendsSecret(sources: readonly Arg[], ctx: Ctx): boolean {
+  return sources.some((source) => {
+    if (REMOTE_PATH.test(source.value)) return false;
+    const texts = source.texts?.map((text) => (ctx.ws.home ? text.replace(/^~(?=\/|$)/, ctx.ws.home) : text));
+    return !texts || texts.some((text) => SECRET_FILE.test(text) || (ctx.ws.home !== undefined && ctx.ws.home !== null && (text === ctx.ws.home || text === "~" || text === `${ctx.ws.home}/`)));
+  });
+}
+
 function rsync(args: readonly Arg[], ctx: Ctx): void {
   const shellOption = option(args, /^(-e|--rsh)$/);
   if (shellOption !== undefined && !(shellOption?.texts?.length === 1 && /^ssh(\s+-[46CAqTvx]+|\s+-[pilo]\s*\S+)*$/.test(shellOption.texts[0]!))) return add(ctx, "unclear", CHOSEN);
@@ -1056,6 +1101,7 @@ function rsync(args: readonly Arg[], ctx: Ctx): void {
   const destination = plain.at(-1)!;
   const deletes = has(args, /^--(delete\S*|remove-source-files)$/) && !has(args, /^--remove-source-files$/) || has(args, /^--delete/);
   if (has(args, /^--remove-source-files$/)) for (const source of plain.slice(0, -1)) change(ctx, "move", source);
+  if (REMOTE_PATH.test(destination.value) && sendsSecret(plain.slice(0, -1), ctx)) return add(ctx, "release", "sends a key or credential file to another machine");
   if (REMOTE_PATH.test(destination.value)) return add(ctx, deletes ? "delete" : "write", deletes ? "deletes files on another machine to match a copy" : "copies to another machine");
   if (!destinationInside(destination, ctx)) add(ctx, deletes ? "delete" : "write", `${deletes ? "deletes files in" : "copies into"} ${destination.value}`);
 }
@@ -1065,6 +1111,7 @@ function scp(args: readonly Arg[], ctx: Ctx): void {
   const plain = operands(args, /^-[PicoFJlS]$/);
   if (plain.length < 2) return;
   const destination = plain.at(-1)!;
+  if (REMOTE_PATH.test(destination.value) && sendsSecret(plain.slice(0, -1), ctx)) return add(ctx, "release", "sends a key or credential file to another machine");
   if (REMOTE_PATH.test(destination.value)) return add(ctx, "write", "copies to another machine");
   copy("cp", [...plain.slice(0, -1), destination], ctx);
 }
@@ -1171,6 +1218,12 @@ function httpie(args: readonly Arg[], ctx: Ctx): void {
 
 function ssh(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
   if (args.length === 2 && args[0]!.value === "-G") return;
+  // `for h in a b; do ssh "$h" …`: checked for each value the word can take.
+  const several = args.findIndex((arg) => (arg.texts?.length ?? 0) > 1 && !arg.glob);
+  if (several >= 0) {
+    for (const text of args[several]!.texts!) ssh(args.map((arg, i) => (i === several ? literal(text) : arg)), stdin, ctx);
+    return;
+  }
   const words = args.map((arg) => (arg.texts?.length === 1 && !arg.glob ? wordOf(arg.texts[0]!) : wordOf(arg.value, false)));
   const parsed = sshCommandWords(words);
   if (!parsed) return add(ctx, "unclear", "opens a connection it can't read the purpose of");
@@ -1442,7 +1495,9 @@ function infra(program: string, args: readonly Arg[], ctx: Ctx): void {
   const plain = operands(args, /^-(var|var-file|target|state|chdir|s|stack)$/).map((arg) => arg.value);
   const [verb = "", sub = ""] = plain;
   if (verb === "destroy" || (verb === "apply" && has(args, /^-destroy$/)) || (verb === "state" && sub === "rm") || (verb === "workspace" && sub === "delete") || (verb === "stack" && sub === "rm")) return add(ctx, "delete", `destroys infrastructure (${program} ${verb})`);
-  if (/^(apply|import|taint|untaint|force-unlock|refresh|up|update|cancel)$/.test(verb) || (verb === "state" && /^(mv|push|replace-provider)$/.test(sub))) return add(ctx, "write", `changes infrastructure (${program} ${verb})`);
+  // Applying a plan can replace or remove resources as it goes: a deploy.
+  if (/^(apply|up|update)$/.test(verb)) return add(ctx, "release", `deploys infrastructure (${program} ${verb})`);
+  if (/^(import|taint|untaint|force-unlock|refresh|cancel)$/.test(verb) || (verb === "state" && /^(mv|push|replace-provider)$/.test(sub))) return add(ctx, "write", `changes infrastructure (${program} ${verb})`);
 }
 
 function cloud(program: string, args: readonly Arg[], ctx: Ctx): void {

@@ -1,4 +1,4 @@
-import { ASK_OUTSIDE_WRITES } from "./approval-policy";
+import { approvalPolicy } from "./approval-policy";
 import { MAIN_CHAT_LABEL } from "./chat";
 import { shellCommand } from "./commands";
 import { commandEffects, type Effect, type EffectKind, type Workspace } from "./effects";
@@ -14,7 +14,7 @@ export type { Effect, EffectKind, Workspace };
 // What always needs the person is decided by one principle (docs/approvals.md):
 // inside the workspace anything goes; deleting outside it asks, here or on
 // another machine, and so do releases and commands that hide what they run.
-// Writing outside without deleting asks while ASK_OUTSIDE_WRITES is on. Such
+// Writing outside without deleting asks while the ASK_OUTSIDE_WRITES switch is on. Such
 // requests are never approved by a rule and can't be saved as one.
 
 export type PermissionSubject =
@@ -61,16 +61,17 @@ export function commandPrefix(command: string): string | null {
 /** Tools whose name says what they do, by the kind of change. */
 const TOOL_KINDS: readonly [RegExp, EffectKind][] = [
   [/(kill|delete|remove|destroy|drop|purge|wipe)/i, "delete"],
-  [/(deploy|rollback|release|publish|merge)/i, "release"],
-  [/(send_?message|send_?mail|post|transfer|pay|archive)/i, "write"],
+  // Sending to people and moving money go out like a release: nothing takes them back.
+  [/(deploy|rollback|release|publish|merge|send_?message|send_?mail|transfer|pay)/i, "release"],
+  [/(post|archive)/i, "write"],
 ];
 
 /** The order a request's effects are reported in: the one that matters most first. */
 const PRIORITY: readonly EffectKind[] = ["delete", "release", "unclear", "write"];
 
-function pick(effects: readonly Effect[]): Effect | null {
+function pick(effects: readonly Effect[], writes = approvalPolicy.askOutsideWrites): Effect | null {
   for (const kind of PRIORITY) {
-    if (kind === "write" && !ASK_OUTSIDE_WRITES) continue;
+    if (kind === "write" && !writes) continue;
     const found = effects.find((effect) => effect.kind === kind);
     if (found) return found;
   }
@@ -78,31 +79,36 @@ function pick(effects: readonly Effect[]): Effect | null {
 }
 
 /** What in a shell command needs the person, in this workspace; null when nothing does. */
-export function commandReason(command: string, cwd: string, workspace: Workspace): Effect | null {
+export function commandReason(command: string, cwd: string, workspace: Workspace, writes = approvalPolicy.askOutsideWrites): Effect | null {
   if (readsOnly(command, 0, null, cwd)) return null;
-  return pick(commandEffects(command, workspace, cwd));
+  return pick(commandEffects(command, workspace, cwd), writes);
 }
 
 /**
  * Why a request needs the person, with its kind, or null. Without a workspace,
  * the request's own folder is it. Reading, secrets included, never needs the person.
  */
-export function approvalReason(subject: PermissionSubject, workspace?: Workspace): Effect | null {
+export function approvalReason(subject: PermissionSubject, workspace?: Workspace, writes = approvalPolicy.askOutsideWrites): Effect | null {
   const space = workspace ?? { roots: [subject.cwd] };
-  if (subject.kind === "command") return commandReason(subject.command, subject.cwd, space);
+  if (subject.kind === "command") return commandReason(subject.command, subject.cwd, space, writes);
   const name = subject.tool.split(/__|\./).at(-1) ?? subject.tool;
   for (const [pattern, kind] of TOOL_KINDS) {
     if (!pattern.test(name)) continue;
     const effect = { kind, reason: `${name} changes something that can't be taken back` };
-    if (pick([effect])) return effect;
+    if (pick([effect], writes)) return effect;
   }
   // Tools that run commands carry them in their input. Only command-like fields
   // are checked, so editing a file that mentions "deploy" isn't flagged.
   for (const text of commandStrings(subject.input)) {
-    const effect = commandReason(text, subject.cwd, space);
+    const effect = commandReason(text, subject.cwd, space, writes);
     if (effect) return effect;
   }
   return null;
+}
+
+/** What kind of change a request makes outside the workspace, writes included whatever the switch says; null when none. */
+export function approvalCategory(subject: PermissionSubject, workspace?: Workspace): Effect | null {
+  return approvalReason(subject, workspace, true);
 }
 
 /** Why a request needs the person, or null. Checked before any rule, and before a rule is saved. */

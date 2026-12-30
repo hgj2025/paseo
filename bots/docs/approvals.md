@@ -1,6 +1,6 @@
 # Approvals
 
-Bots answers a bot's permission requests for you when the request can only change the bot's own workspace. It asks you before anything that deletes outside the workspace, before releases, and, while the switch below is on, before other writes outside the workspace.
+Bots answers a bot's permission requests for you unless they delete outside the bot's workspace, release something, or can't be read. Other writes outside the workspace go through unless you turn on the switch below.
 
 ## The workspace
 
@@ -10,11 +10,15 @@ Bots answers a bot's permission requests for you when the request can only chang
 | Main chat      | The chat's folder, the bot's working folder, its repositories and the temp folders                                          | Plugin data, the worktrees folder, memory notes                 |
 | Routine or bot-started chat | The folder it runs in                                                                                          | —                                                               |
 
+Channel chats, where people message the bot from outside, are left to you whatever they do.
+
+A worker never changes its project's own checkout: a write there that would otherwise go through asks as `unclear`.
+
 Memory notes are `MEMORY.md` and `memory/` in a bot's folder, any `memory-*.md` directly in it, and an agent's `projects/<project>/memory/` folder.
 
 Inside the workspace nothing is asked: `rm -rf`, overwrites, `git reset --hard`, `git clean`. A workspace root itself can be written to but not deleted.
 
-A path counts as inside only when it provably lands there. Symlinks are resolved, `..` is followed, globs are expanded against the disk, and a variable or `$(…)` this can't work out counts as outside. `for f in a b` loops, plain assignments, and `$(basename …)`, `$(dirname …)` and `$(date +…)` are worked out. The bot's shell may be in another folder than the agent's, so a relative path is read from the agent's folder.
+A path counts as inside only when it provably lands there. Symlinks are resolved, `..` is followed, globs are expanded against the disk, and a variable or `$(…)` this can't work out counts as outside. `for f in a b` loops, plain assignments, `${v%%pat}`-style trims, `sys.argv`, and `$(basename …)`, `$(dirname …)`, `$(date +…)` and `$(mktemp -d)` are worked out. An assignment inside an `if` or a loop body leaves the variable unknown. The bot's shell may be in another folder than the agent's, so a relative path is read from the agent's folder.
 
 ## What still asks
 
@@ -22,16 +26,23 @@ Every request that asks is logged with a `category`.
 
 | Category | What                                                                                                                                                                                                  | Asks          |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| `delete` | Deleting or overwriting outside the workspace: `rm`, `find -delete`, `rsync --delete`, `mv`/`cp` over an existing file, SQL `DELETE`/`DROP`/`TRUNCATE`, HTTP `DELETE`, `docker rm/rmi/volume rm/prune`, `kubectl delete`, `redis-cli DEL/FLUSHALL`, the same on another machine | Always        |
-| `release` | Pushing to `main`/`master`/release branches, force or deleting pushes, creating or pushing tags, `npm publish`, merging a pull request, deploys                                                                     | Always        |
-| `write`  | Other writes outside the workspace: `curl -X PUT/POST`, a config file changed on another machine, SQL `UPDATE`/`INSERT`, a new file outside, `systemctl restart`                                       | The switch    |
+| `delete` | Deleting or overwriting outside the workspace: `rm`, `find -delete`, `rsync --delete`, `mv`/`cp`/`>`/a `Write` tool over an existing file or one it can't look at, SQL `DELETE`/`DROP`/`TRUNCATE`, HTTP `DELETE`, `docker rm/rmi/volume rm/prune`, `kubectl delete`, `redis-cli DEL/FLUSHALL`, the same on another machine | Always        |
+| `release` | Pushing to `main`/`master`/release branches, force or deleting pushes, creating or pushing tags, `npm publish`, merging a pull request, deploys and `terraform apply`, sending a message or mail, sending a key or credential file to another machine                                                                     | Always        |
+| `write`  | Other writes outside the workspace: `curl -X PUT/POST`, a config file changed on another machine, SQL `UPDATE`/`INSERT`, a new file or an in-place edit outside, `systemctl restart`, `networksetup -set…` | Only with the switch on |
 | `unclear` | A command this can't read: a program named by a variable, code built at run time, a script it can't open                                                                                            | Always        |
 
-On another machine every path is outside except its temp folders, and a command that does more than read is a `write` unless it deletes.
+On another machine every path is outside except named items under `/tmp` and `/var/tmp`, and a command that does more than read is a `write` unless it deletes. `/tmp/../etc` is `/etc`, and `/tmp/$X` with `$X` unknown is outside.
 
-## The switch
+## The switches
 
-`ASK_OUTSIDE_WRITES` in `shared/approval-policy.ts` decides the `write` category. `true`, the default, asks; `false` answers them for you. It covers shell commands and file tools alike. Change it there and reload the plugin.
+Both are in `shared/approval-policy.ts`. Change one there, install, and reload the plugin.
+
+| Switch                  | Default | What it decides                                                                                 |
+| ----------------------- | ------- | ----------------------------------------------------------------------------------------------- |
+| `ASK_OUTSIDE_WRITES`    | `false` | `true` asks before every `write` above, shell commands and file tools alike                       |
+| `REMOTE_TMP_IS_SCRATCH` | `true`  | `false` asks before deleting under `/tmp` and `/var/tmp` on another machine                       |
+
+The approval log keeps a request's `category` either way.
 
 ## Scripts
 

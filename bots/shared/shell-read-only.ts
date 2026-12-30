@@ -1,3 +1,4 @@
+import { approvalPolicy } from "./approval-policy";
 import { isTempItem, showsWith } from "./command-safety";
 
 // Whether a shell command only reads. It parses the command the way bash
@@ -139,7 +140,8 @@ class Parser {
       }
       if (ch === "&") {
         if (this.peek(1) === "&") { this.pos += 2; finish(false, true); continue; }
-        if (this.peek(1) !== ">") throw new Unsafe();
+        // `a & b`: a runs in the background; both still run, so both are checked.
+        if (this.peek(1) !== ">") { this.pos++; finish(false, true); continue; }
       }
       if (ch === "|") {
         if (this.peek(1) === "|") { this.pos += 2; finish(false, true); continue; }
@@ -482,6 +484,15 @@ export function writesTo(path: string): boolean {
   return path === "/dev/null" || path === "/dev/stdout" || path === "/dev/stderr" || path === "-" || isTempItem(path);
 }
 
+const DEVICES = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "-"]);
+const REMOTE_TEMP_ITEM = /^\/(tmp|var\/tmp)(\/[\w.@%+=:,-]+)+\/?$/;
+
+/** A named scratch item where the script runs: the temp folders here, or /tmp and /var/tmp over there while REMOTE_TMP_IS_SCRATCH is on. */
+function scratchItem(path: string, context: Context): boolean {
+  if (context.local) return isTempItem(path);
+  return approvalPolicy.remoteTmpIsScratch && REMOTE_TEMP_ITEM.test(path) && !path.split("/").includes("..");
+}
+
 const SUBPROCESS_CALL = /\bsubprocess\s*\.\s*(run|Popen|check_output|check_call|call)\s*\(/g;
 const SUBPROCESS_KEYWORD = /^(stdout|stderr|stdin)\s*=\s*(subprocess\s*\.\s*(PIPE|STDOUT|DEVNULL)|None)$|^(text|universal_newlines|check|capture_output)\s*=\s*(True|False)$|^timeout\s*=\s*[\d.]+$|^(encoding|errors)\s*=\s*(['"])[\w-]+\6$|^bufsize\s*=\s*-?\d+$/;
 const PYTHON_ARGV = /^\[\s*((['"])[^'"\\\n]*\2\s*,\s*)*(['"])[^'"\\\n]*\3\s*,?\s*\]$/;
@@ -820,7 +831,7 @@ function checkCommand(command: Command, context: Context): void {
     else if (redirect.op === "<" && context.local && exact(redirect.target!) && joinPath(context.cwd, redirect.target!.value)) stdin = { text: null, expands: false, path: joinPath(context.cwd, redirect.target!.value)! };
     else if (redirect.op === "<" || redirect.op === "<&") stdin = { text: null, expands: false };
     else if (redirect.op === ">&" && /^(\d+|-)$/.test(redirect.target!.value)) continue;
-    else if (redirect.op === "<>" || !redirect.target!.literal || !writesTo(redirect.target!.value)) throw new Unsafe();
+    else if (redirect.op === "<>" || !redirect.target!.literal || !(DEVICES.has(redirect.target!.value) || scratchItem(redirect.target!.value, context))) throw new Unsafe();
   }
   for (const assign of command.assigns) {
     const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(assign.value)![0];
@@ -1053,7 +1064,7 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
       if ((sub === "plugin" || sub === "project" || sub === "script" || sub === "host") && (sub2 === "ls" || sub2 === "logs")) return;
       throw new Unsafe();
     }
-    case "rm": case "mkdir": case "touch": case "tee": case "cp": case "mv": return checkScratch(program, args);
+    case "rm": case "mkdir": case "touch": case "tee": case "cp": case "mv": return checkScratch(program, args, context);
     case "bash": case "sh": case "zsh": case "dash": case "ksh": return checkShell(args, stdin, context);
     case "ssh": return checkSsh(args, stdin, context);
     case "orb": return checkOrb(args, stdin, context);
@@ -1428,11 +1439,11 @@ function checkOrb(args: readonly Word[], stdin: Stdin | null, context: Context):
 }
 
 /** Scratch work: creating, copying into and removing named items in the temp folders. */
-function checkScratch(program: string, args: readonly Word[]): void {
+function checkScratch(program: string, args: readonly Word[], context: Context): void {
   if (!args.every(exact)) throw new Unsafe();
   const plain = args.map((arg) => arg.value).filter((value) => !value.startsWith("-"));
   if (!plain.length) throw new Unsafe();
   const written = program === "cp" ? plain.slice(-1) : plain;
   if ((program === "cp" || program === "mv") && plain.length < 2) throw new Unsafe();
-  if (!written.every(isTempItem)) throw new Unsafe();
+  if (!written.every((path) => scratchItem(path, context))) throw new Unsafe();
 }

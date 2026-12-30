@@ -4,8 +4,8 @@ import { dirname, join } from "node:path";
 import type { Bot } from "../shared/bot";
 import { CHANNEL_LABEL } from "../shared/channels";
 import { MAIN_CHAT_LABEL, ROUTINE_LABEL } from "../shared/chat";
-import { ASK_OUTSIDE_WRITES } from "../shared/approval-policy";
-import { coordinates, EDIT_REFUSED, editedFile, editsOutside, explainsRefusals, isDirectEditRequest, isMemoryPath, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, workerReason } from "../shared/coordination";
+import { approvalPolicy } from "../shared/approval-policy";
+import { coordinates, EDIT_REFUSED, editedFile, editsOutside, explainsRefusals, isDirectEditRequest, isMemoryPath, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, toolEditEffect, workerReason } from "../shared/coordination";
 import { drivesSignedInBrowser, personOnly } from "../shared/person-only";
 import { ASKED_BY_LABEL } from "../shared/handoff";
 import { type Effect, irreversibleReason, isSafeReadOnlyCommand, withinFolder, type PermissionSubject, type Workspace } from "../shared/rules";
@@ -76,7 +76,7 @@ export class MainGuard {
 
   /** Why a worker's request needs the person, judged against its worktree; for approving and for the log. */
   workerReason(origin: WorkerOrigin, worker: { cwd: string }, request: GuardRequest, subject: PermissionSubject): Effect | null {
-    return workerReason(request, subject, worker.cwd === origin.repo ? null : worker.cwd, { scratch: SCRATCH, home: this.paths.home() });
+    return workerReason(request, subject, worker.cwd === origin.repo ? null : worker.cwd, { scratch: SCRATCH, home: this.paths.home(), repo: origin.repo });
   }
 
   /**
@@ -120,8 +120,10 @@ export class MainGuard {
       const target = projectEdit(request, subject, { roots, own: [data, ...SCRATCH], home });
       if (target && inRepository(target)) return { type: "deny", message: EDIT_REFUSED };
     }
-    // Writing outside the bot's folders is the person's while ASK_OUTSIDE_WRITES is on; deleting there asks either way (shouldAutoApproveMainChat).
-    const outside = ASK_OUTSIDE_WRITES && editsOutside(request, subject, [chat.cwd, data, ...SCRATCH, ...roots], home);
+    // Writing outside the bot's folders is the person's while ASK_OUTSIDE_WRITES is on; a Write over a file
+    // outside, like a command deleting there (shouldAutoApproveMainChat), asks either way.
+    const edit = toolEditEffect(request, subject, this.mainWorkspace(bot, chat.cwd), home);
+    const outside = (edit !== null && edit.kind !== "write") || (approvalPolicy.askOutsideWrites && editsOutside(request, subject, [chat.cwd, data, ...SCRATCH, ...roots], home));
     if (outside || this.needsPerson(chat.id, request, subject)) return { type: "ask" };
     if (project && !this.editing.has(chat.id) && subject.kind === "command" && explainsRefusals(chat.provider)) {
       const count = (this.lookups.get(chat.id) ?? 0) + 1;

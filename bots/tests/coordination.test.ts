@@ -13,6 +13,7 @@ import { WorkBoard } from "../server/work-board";
 import { BOT_LABEL, promptSections } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
 import { handoverText, isMemoryPath, LOOKUPS_PER_TURN, MAIN_CHAT_MAX_TOKENS, mainChatIsFull, workerMayRun, writtenPaths } from "../shared/coordination";
+import { approvalPolicy, ASK_OUTSIDE_WRITES } from "../shared/approval-policy";
 import { askingModeId } from "../shared/model-choice";
 import { controlsPaseo, MAIN_TURN_MAX_REQUESTS, mainChatOptions, TURN_MAX_TOOLS, TurnMeter } from "../shared/runaway";
 import { permissionSubject, shouldAutoApproveMainChat } from "../shared/rules";
@@ -32,6 +33,12 @@ afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 const shell = (command: string) => ({ kind: "tool", name: "Bash", detail: { type: "shell", command } });
 const edit = (filePath: string) => ({ kind: "tool", name: "Edit", detail: { type: "edit", filePath } });
+const replace = (filePath: string) => ({ kind: "tool", name: "Write", detail: { type: "write", filePath } });
+/** Runs a check with other writes outside the workspace asking, as when the person turns ASK_OUTSIDE_WRITES on. */
+const writesAsked = (check: () => void) => {
+  approvalPolicy.askOutsideWrites = true;
+  try { check(); } finally { approvalPolicy.askOutsideWrites = ASK_OUTSIDE_WRITES; }
+};
 
 function setup(patch: Parameters<typeof makeBot>[0] = {}, provider = "claude", main = true) {
   const guard = new MainGuard({ data: () => join(base, "home/plugin-data/paseo-bots"), home: () => join(base, "me") });
@@ -91,7 +98,7 @@ describe("a project bot's main chat", () => {
   it("in a mode that runs freely still leaves what can't be taken back to the person", () => {
     const { decide } = setup({ modeId: "full-access" }, "antigravity");
     const labels = { [MAIN_CHAT_LABEL]: "true" };
-    for (const [command, approved] of [["git status", true], ["git push origin topic", true], ["git push origin main", false], ["rm -rf /tmp", false], ["ssh host 'sudo reboot'", false], ["ssh ny 'docker restart xgate'", false], ["ssh ny 'tail /srv/app.log'", true], ["docker logs caddy", true], ["docker inspect app", true], ["ssh ny 'docker restart xgate' && curl -X PUT http://x", false]] as const) {
+    for (const [command, approved] of [["git status", true], ["git push origin topic", true], ["git push origin main", false], ["rm -rf /tmp", false], ["ssh host 'sudo reboot'", true], ["ssh ny 'docker restart xgate'", true], ["ssh ny 'tail /srv/app.log'", true], ["docker logs caddy", true], ["docker inspect app", true], ["ssh ny 'docker restart xgate' && curl -X PUT http://x", true], ["ssh ny 'docker volume rm data'", false], ["ssh ny 'docker restart xgate' && ssh ny 'rm -rf /srv/app'", false]] as const) {
       expect(decide(shell(command)), command).toBe(null);
       expect(shouldAutoApproveMainChat(labels, permissionSubject(shell(command), repo)!), command).toBe(approved);
     }
@@ -122,7 +129,11 @@ describe("a worker's requests", () => {
     for (const command of ["rm -rf node_modules dist", "rm -rf /wt/build", "git reset --hard HEAD~2", "git clean -fdx", "git checkout -- .", "cp -f /repo/a.ts a.ts", "find . -name '*.orig' -delete", "rm -rf /tmp/wt-scratch"]) expect(may("/wt", shell(command)), command).toBe(true);
     for (const command of ["rm -rf /repo/dist", "rm -rf /wt", "rm -rf ../repo", "git -C /repo reset --hard", "cp a.ts /repo/a.ts", "docker volume rm data", "psql -c 'DELETE FROM t'"]) expect(may("/wt", shell(command)), command).toBe(false);
   });
-  it("on another machine are answered only when the remote command reads", () => {
+  it("on another machine let writes through by default, and deletes never", () => {
+    for (const command of ["ssh ny 'docker restart xgate'", "scp a.txt ny:/srv/a.txt", "ssh ny 'rm -rf /tmp/build'"]) expect(may("/wt", shell(command)), command).toBe(true);
+    for (const command of ["ssh ny 'rm -rf /srv/app'", "ssh ny bash <<'EOF'\nrm x\nEOF", "rsync -a --delete dist/ ny:/srv/www/"]) expect(may("/wt", shell(command)), command).toBe(false);
+  });
+  it("on another machine are answered only when the remote command reads, with outside writes asking", () => writesAsked(() => {
     for (const cwd of ["/repo", "/wt"]) {
       for (const command of ["ssh ny 'docker ps'", "ssh ny 'ls /srv | head'", "ssh -t ny -- tail -n 50 /srv/app.log", "ssh -p 22 deploy@ny cat /srv/app.log | grep error", "ssh a 'ssh b uptime'", "ssh ny 'sudo python3 -' <<'PY'\nimport json\nprint(1)\nPY", "ssh ny 'grep KEY /opt/x/.env'"]) expect(may(cwd, shell(command)), command).toBe(true);
       for (const command of [
@@ -145,7 +156,7 @@ describe("a worker's requests", () => {
         "DOCKER_HOST=ssh://ny docker restart app",
       ]) expect(may(cwd, shell(command)), command).toBe(false);
     }
-  });
+  }));
   it("keep scratch files in the temp folders and run scripts from there without asking", () => {
     const write = (path: string) => ({ kind: "tool", name: "Write", detail: { type: "write", filePath: path } });
     for (const cwd of ["/repo", "/wt"]) {
@@ -295,7 +306,16 @@ describe("what only the person answers", () => {
   it("covers files outside the project, the bot's folders and scratch space", () => {
     for (const patch of [{}, { cwd: null }, { modeId: "full-access" }]) {
       const { decide } = setup(patch);
-      for (const request of [edit("/me/.zshrc"), edit("../other/a.ts"), shell("echo x >> ~/.zshrc"), shell("cp a.txt /etc/hosts"), shell("rm ~/notes.md"), shell("mv ~/a /tmp/a")]) expect(decide(request), JSON.stringify(request)).toBe("ask");
+      for (const request of [replace("/me/.zshrc"), shell("cp a.txt /etc/hosts"), shell("rm ~/notes.md")]) expect(decide(request) ?? (shouldAutoApproveMainChat({ [MAIN_CHAT_LABEL]: "true" }, permissionSubject(request, repo)!) ? null : "ask"), JSON.stringify(request)).toBe("ask");
+      // Editing in place outside is a write, which asks only with the switch on.
+      for (const request of [edit("/me/.zshrc"), edit("../other/a.ts")]) {
+        expect(decide(request), JSON.stringify(request)).toBe(null);
+        writesAsked(() => expect(decide(request), JSON.stringify(request)).toBe("ask"));
+      }
+      writesAsked(() => {
+        expect(decide(shell("echo x >> ~/.zshrc"))).toBe("ask");
+        expect(decide(shell("mv ~/a /tmp/a"))).toBe("ask");
+      });
       for (const request of [shell("cp a.ts /tmp/a.ts"), edit("/private/tmp/a"), edit(join(base, "me/.claude/projects/-p/memory/MEMORY.md"))]) expect(decide(request), JSON.stringify(request)).toBe(null);
     }
   });
@@ -363,7 +383,7 @@ describe("an agent's or bot's own memory", () => {
     ]) expect(run(text), text).toBe(true);
     for (const text of [
       `rm ${agent}/MEMORY.md`, `mv /tmp/x ${agent}/MEMORY.md`, `cp /tmp/x ${bot}/memory/a.md`, `perl -pi -e 'system("id")' ${agent}/MEMORY.md`, `perl -pi -e 's/a/b/e' ${agent}/MEMORY.md`, `perl -pi fix.pl ${agent}/MEMORY.md`,
-      `sed -i '1e id' ${agent}/MEMORY.md`, `sed -i 's/a/b/w /etc/x' ${agent}/MEMORY.md`, `perl -pi -e 's/a/b/' /etc/hosts ${agent}/MEMORY.md`, `echo x > ${bot}/SOUL.md`, `echo x > ${agent}/../../other/x`, `rm ${bot}/memory-2026-12.md`,
+      `sed -i '1e id' ${agent}/MEMORY.md`, `sed -i 's/a/b/w /etc/x' ${agent}/MEMORY.md`, `perl -pi -e 's/a/b/' ${agent}/../../x/settings.json ${agent}/MEMORY.md && rm ${agent}/../../x/old.json`, `echo x > ${bot}/SOUL.md`, `echo x > ${agent}/../../other/x`, `rm ${bot}/memory-2026-12.md`,
     ]) expect(run(text), text).toBe(false);
   });
 });

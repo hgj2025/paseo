@@ -83,7 +83,7 @@ The **work board** on the bot's home lists what's open, with items waiting on yo
 
 - A repository's **base branch** is where its workers start. Set it when the branch you work on isn't the repository's default.
 - Workers run with the bot's own approval mode and thinking level. A bot that skips approvals has workers that skip them too.
-- Bots answers a request for you when it only changes the bot's workspace. Deleting outside it, releases and, by default, other writes outside it still ask; see [Approvals](docs/approvals.md).
+- Bots answers a bot's requests for you except deleting outside its workspace, releases, and commands it can't read; see [Approvals](docs/approvals.md).
 - After you change a bot's provider, its main chat keeps the old one until you start a new main chat.
 
 Coordinating, memory and routines need the bot stored on the host it runs on. To run a bot on another machine, install Bots there, switch to that host in Bots, and create it there.
