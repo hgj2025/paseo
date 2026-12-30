@@ -299,6 +299,93 @@ describe("worker reports", () => {
     await f.reports.stop();
   });
 
+  it("queues follow-ups for a busy worker on disk and sends them in order, one per finished turn", async () => {
+    const f = fixture("queue");
+    const caller = { bot: makeBot({ id: "scout" }), agentId: "chat", host: f.host, relay: null as never };
+    setWorkerReports(f.reports);
+    try {
+      f.agents.worker!.status = "running";
+      expect(await messageWorkerTool.run({ worker_id: "worker", message: "First: add a test." }, caller)).toContain("Queued for worker worker");
+      expect(await messageWorkerTool.run({ worker_id: "worker", message: "Second: update the docs." }, caller)).toContain("(2 in line)");
+      expect(f.send).not.toHaveBeenCalled();
+      // The line survives a plugin reload.
+      const reloaded = new WorkerReports(f.host, join(temporary, "queue"));
+      expect((await reloaded.queued("worker")).map((entry) => entry.message)).toEqual(["First: add a test.", "Second: update the docs."]);
+      await reloaded.stop();
+      // Still busy: a retry sends nothing.
+      await f.reports.retry();
+      expect(f.send).not.toHaveBeenCalled();
+
+      // The turn ends: the report says a follow-up is on its way, and the first one goes.
+      f.agents.worker!.status = "idle";
+      f.agents.chat!.status = "idle";
+      await f.reports.finished(f.event, f.paseo);
+      const toWorker = () => f.send.mock.calls.filter(([id]) => id === "worker");
+      expect(toWorker().map(([, text]) => text)).toEqual(["First: add a test."]);
+      expect(toWorker()[0]![2]).toEqual({ messageId: expect.stringMatching(/^bots-queued-[a-f0-9]{32}$/) });
+      const report = f.send.mock.calls.find(([id]) => id === "chat")![1];
+      expect(report).toContain("You queued 2 follow-ups for it; the next one is being sent now");
+
+      // It's working on the first; the second waits for that turn to end.
+      f.agents.worker!.status = "running";
+      await f.reports.retry();
+      expect(toWorker()).toHaveLength(1);
+      f.agents.worker!.status = "idle";
+      await f.reports.finished({ ...f.event, turnId: "t2" }, f.paseo);
+      expect(toWorker().map(([, text]) => text)).toEqual(["First: add a test.", "Second: update the docs."]);
+      expect(await f.reports.queued("worker")).toEqual([]);
+
+      // An idle worker with nothing waiting gets the follow-up straight away.
+      expect(await messageWorkerTool.run({ worker_id: "worker", message: "Thanks." }, caller)).toBe("Sent to worker worker. Its result will come to this chat.");
+    } finally {
+      setWorkerReports(null);
+      await f.reports.stop();
+    }
+  });
+
+  it("tells the chat what was queued when the worker is archived, closed or stopped before taking it", async () => {
+    for (const [name, change, why] of [
+      ["queue-archived", (f: ReturnType<typeof fixture>) => { f.agents.worker!.archivedAt = "2026-12-29T01:00:00Z"; }, "was archived"],
+      ["queue-closed", (f: ReturnType<typeof fixture>) => { f.agents.worker!.status = "closed"; }, "was closed"],
+      ["queue-gone", (f: ReturnType<typeof fixture>) => { delete f.agents.worker; }, "is gone"],
+    ] as const) {
+      const f = fixture(name);
+      f.agents.chat!.status = "idle";
+      await f.reports.enqueue("worker", { botId: "scout", chatId: "chat", message: "Also fix the logout button." });
+      change(f);
+      await f.reports.retry();
+      expect(f.send).toHaveBeenCalledOnce();
+      const [target, text] = f.send.mock.calls[0]!;
+      expect(target).toBe("chat");
+      expect(text).toContain(`${why} before it could take the follow-up you queued for it, so it wasn't sent`);
+      expect(text).toContain("Also fix the logout button.");
+      expect(await f.reports.queued("worker")).toEqual([]);
+      // Told once.
+      await f.reports.retry();
+      expect(f.send).toHaveBeenCalledOnce();
+      await f.reports.stop();
+    }
+
+    // Someone stopped the worker: the follow-up doesn't start it again.
+    const stopped = fixture("queue-stopped");
+    stopped.agents.chat!.status = "idle";
+    await stopped.reports.enqueue("worker", { botId: "scout", chatId: "chat", message: "One more thing." });
+    await stopped.reports.finished({ ...stopped.event, outcome: { kind: "canceled", reason: "user" } }, stopped.paseo);
+    expect(stopped.send.mock.calls.map(([id]) => id)).toEqual(["chat"]);
+    expect(stopped.send.mock.calls[0]![1]).toContain("was stopped before it could take the follow-up");
+    await stopped.reports.stop();
+  });
+
+  it("keeps a read-only worker that has follow-ups waiting", async () => {
+    const f = fixture("queue-in-place");
+    f.agents.chat!.status = "idle";
+    await f.reports.enqueue("worker", { botId: "scout", chatId: "chat", message: "Check the other branch too." });
+    await f.reports.finished(inPlace(f), f.paseo);
+    expect(f.archive).not.toHaveBeenCalled();
+    expect(f.send.mock.calls.map(([id]) => id).sort()).toEqual(["chat", "worker"]);
+    await f.reports.stop();
+  });
+
   it("reports to the bot's active 主对话 instead of an archived originating chat", async () => {
     const host = fakeHost([makeBot({ id: "scout", name: "Scout" })]);
     const agents: Record<string, { labels?: Record<string, string>; status?: string; archivedAt?: string | null; pendingPermissions?: unknown[]; metadata?: Record<string, unknown>; updatedAt?: string }> = {

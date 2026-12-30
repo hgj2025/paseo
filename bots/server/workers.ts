@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -409,6 +409,20 @@ const ReportSchema = z.object({
 });
 type Report = z.infer<typeof ReportSchema>;
 
+/** A follow-up sent while its worker was busy: kept on disk and sent when its turn ends. */
+const QueuedSchema = z.object({
+  id: z.string().regex(/^[a-f0-9]{32}$/),
+  botId: z.string(),
+  chatId: z.string(),
+  message: z.string().max(20_000),
+  at: z.number(),
+});
+type Queued = z.infer<typeof QueuedSchema>;
+const QueueSchema = z.record(z.string(), z.array(QueuedSchema));
+
+/** Follow-ups a bot can line up for one worker. */
+const QUEUE_LIMIT = 10;
+
 interface TurnEvent {
   agent: { id: string; title?: string | null; metadata?: Record<string, unknown> | null };
   turnId: string | null;
@@ -499,14 +513,116 @@ export class WorkerReports {
     });
   }
 
+  // ------------------------------------------------------------ queued follow-ups
+
+  private queuePath(): string { return join(this.directory, "queued.json"); }
+
+  private async queue(): Promise<Record<string, Queued[]>> {
+    const text = await readRegularText(this.queuePath(), 2 * 1024 * 1024).catch(() => null);
+    return text ? QueueSchema.parse(JSON.parse(text)) : {};
+  }
+
+  /** Follow-ups waiting for this worker, oldest first. */
+  async queued(workerId: string): Promise<Queued[]> {
+    return (await this.queue())[workerId] ?? [];
+  }
+
+  /** Lines a follow-up up behind the worker's current turn; returns its place in the line, from 1. */
+  async enqueue(workerId: string, entry: { botId: string; chatId: string; message: string }): Promise<number> {
+    await this.ensure();
+    return this.exclusive("queue", async () => {
+      const all = await this.queue();
+      const line = all[workerId] ?? [];
+      if (line.length >= QUEUE_LIMIT) throw new Error(`That worker already has ${QUEUE_LIMIT} follow-ups waiting. Wait for its next report, or start a new worker.`);
+      line.push({ id: randomBytes(16).toString("hex"), ...entry, at: Date.now() });
+      all[workerId] = line;
+      await atomicWrite(this.queuePath(), JSON.stringify(all));
+      return line.length;
+    });
+  }
+
+  /**
+   * Sends each idle worker the oldest follow-up waiting for it, one per turn so they arrive in order.
+   * A worker that was archived, closed or stopped meanwhile gets nothing: the chat that queued them is told,
+   * with their text, so nothing is dropped unseen.
+   */
+  async flushQueue(paseo: PaseoApi, only?: string, stopped?: string): Promise<void> {
+    if (this.stopped) return;
+    const notices: Report[] = [];
+    await this.exclusive("queue", async () => {
+      const all = await this.queue();
+      let changed = false;
+      for (const workerId of only ? [only] : Object.keys(all)) {
+        const line = all[workerId];
+        if (!line?.length) continue;
+        const agent = (await paseo.agents.ref(workerId).refresh().catch(() => null))?.agent;
+        const gone = !agent ? "is gone" : agent.archivedAt ? "was archived" : agent.status === "closed" ? "was closed" : stopped;
+        if (gone) {
+          // The notice is on disk before the line goes, so a failed write leaves the follow-ups queued.
+          const notice = this.undelivered(workerId, agent?.title, gone, line);
+          if (!(await this.read(notice.id))) await atomicWrite(this.path(notice.id), JSON.stringify(ReportSchema.parse(notice)));
+          notices.push(notice);
+          delete all[workerId];
+          changed = true;
+          continue;
+        }
+        if (!agent || agent.status === "running" || agent.status === "initializing") continue;
+        const next = line[0]!;
+        try {
+          await paseo.agents.ref(workerId).send(next.message, { messageId: `bots-queued-${next.id}` });
+        } catch (error) {
+          // The message id makes a resend harmless; anything else waits for the next try.
+          if (!(error instanceof Error && error.message.includes("agent_request_outcome_unknown"))) {
+            console.error(`paseo-bots: couldn't send a queued follow-up to ${workerId}`, error);
+            continue;
+          }
+        }
+        line.shift();
+        if (line.length) all[workerId] = line;
+        else delete all[workerId];
+        changed = true;
+        if (workerOrigin(agent.metadata)) await this.board?.resumed(next.botId, workerId).catch((error: unknown) => console.error("paseo-bots: couldn't update the work board", error));
+      }
+      if (changed) await atomicWrite(this.queuePath(), JSON.stringify(all));
+    });
+    for (const notice of notices) {
+      await this.exclusive(notice.id, async () => {
+        const saved = await this.read(notice.id);
+        if (saved) await this.deliver(saved, paseo);
+      }).catch((error: unknown) => console.error("paseo-bots: couldn't tell a chat about follow-ups that weren't sent", error));
+    }
+  }
+
+  /** A report to the queuing chat about follow-ups its worker can no longer take. */
+  private undelivered(workerId: string, title: string | null | undefined, why: string, line: readonly Queued[]): Report {
+    const first = line[0]!;
+    const id = createHash("sha256").update(JSON.stringify(["queued", workerId, line.map((entry) => entry.id)])).digest("hex");
+    const messages = line.map((entry, index) => [`${index + 1}.`, "~~~queued-message", entry.message.replaceAll("~~~", "~ ~ ~").slice(0, 18_000 / line.length), "~~~"].join("\n"));
+    return {
+      id, workerId, chatId: first.chatId, botId: first.botId, createdAt: Date.now(), settled: false,
+      text: [
+        "[Worker update from Paseo, not from your user.]",
+        "",
+        `Your worker "${title?.trim() || workerId}" (${workerId}) ${why} before it could take ${line.length === 1 ? "the follow-up" : `the ${line.length} follow-ups`} you queued for it, so ${line.length === 1 ? "it wasn't" : "they weren't"} sent:`,
+        ...messages,
+        "",
+        "Decide what to do with them: start a new worker with the context it needs, or tell the user.",
+      ].join("\n").slice(0, 20_000),
+    };
+  }
+
   async finished(event: TurnEvent, paseo: PaseoApi): Promise<void> {
-    if (this.stopped || event.outcome.kind === "canceled") return;
+    if (this.stopped) return;
+    // Someone stopped the worker: what was queued goes back to the chat instead of starting it again.
+    if (event.outcome.kind === "canceled") { await this.flushQueue(paseo, event.agent.id, "was stopped"); return; }
     const workerMeta = workerOrigin(event.agent.metadata);
     const origin = workerMeta ?? (await this.watchOf(event.agent.id));
-    if (!origin) return;
+    if (!origin) { await this.flushQueue(paseo, event.agent.id); return; }
+    const waiting = (await this.queued(event.agent.id).catch(() => [])).length;
     // A read-only worker is done once it reported a finished turn; a failed one stays so its error can be read.
     // Without the turn's id there's no telling later whether it was still the last one, so the worker stays.
-    const archiveWorker = isInPlaceWorker(workerMeta) && event.outcome.kind === "completed" && event.turnId !== null;
+    // One with follow-ups waiting isn't done.
+    const archiveWorker = isInPlaceWorker(workerMeta) && event.outcome.kind === "completed" && event.turnId !== null && waiting === 0;
     const reply = redactSecrets(await lastReply(paseo, event.agent.id, event.turnId));
     const identity = event.turnId ?? `at:${Date.now()}`;
     const id = createHash("sha256").update(JSON.stringify([event.agent.id, identity])).digest("hex");
@@ -533,6 +649,7 @@ export class WorkerReports {
           pr ? `Pull request: ${pr}` : "No pull request link in its reply yet.",
           ...(item ? [`Work item: ${item.title} (id ${item.id}, now ${item.status}).${item.goal ? ` Goal: ${item.goal.slice(0, 500).replaceAll("~~~", "~ ~ ~")}` : ""}`] : []),
           ...(body ? ["~~~worker-reply", body.replaceAll("~~~", "~ ~ ~"), "~~~"] : ["It ended without a written reply. If its work isn't finished, tell it how to go on; otherwise ask it for its conclusion."]),
+          ...(waiting ? ["", `You queued ${waiting === 1 ? "a follow-up" : `${waiting} follow-ups`} for it; the next one is being sent now, so don't send it again. Its result comes in its next report.`] : []),
           "",
           "Decide the next step: if the task isn't finished yet and the next step is clear (e.g. it asked whether to continue or tests failed with an obvious fix), advance it directly with message_worker / continue_session and briefly sync progress to the user here; otherwise check the evidence against the goal, update the work item with update_work, and give the user the outcome, key artifacts (like PR links), or the one decision you need.",
         ].join("\n"),
@@ -540,6 +657,7 @@ export class WorkerReports {
       await atomicWrite(this.path(id), JSON.stringify(ReportSchema.parse(report)));
       await this.deliver(report, paseo);
     });
+    await this.flushQueue(paseo, event.agent.id);
   }
 
   private async activeMainChatId(paseo: PaseoApi, botId: string): Promise<string | null> {
@@ -598,6 +716,7 @@ export class WorkerReports {
     // Only this bot's own workers, and not one that was sent more to do since this turn ended.
     if (!agent || agent.archivedAt || agent.labels?.[WORKER_LABEL] !== report.botId || !isInPlaceWorker(workerOrigin(agent.metadata))) return;
     if (agent.status === "running" || agent.status === "initializing" || agent.pendingPermissions?.length) return;
+    if ((await this.queued(report.workerId).catch(() => [])).length) return;
     // A report that lands late can be about an older turn: if someone followed up since, the worker is theirs to keep.
     if (!report.turnId) return;
     const tail = await worker.timeline.refetch({ direction: "tail", projection: "projected", limit: 1, wholeTurns: true }).catch(() => null);
@@ -610,6 +729,7 @@ export class WorkerReports {
     const paseo = this.host.paseo;
     if (this.stopped || !paseo) return;
     await this.ensure();
+    await this.flushQueue(paseo).catch((error: unknown) => console.error("paseo-bots: couldn't send queued follow-ups", error));
     for (const name of (await readdir(this.directory)).filter((entry) => /^[a-f0-9]{64}\.json$/.test(entry))) {
       const id = name.slice(0, -5);
       await this.exclusive(id, async () => {

@@ -18,8 +18,12 @@ export const TurnStatsSchema = z.object({
   inputTokens: z.number().nullable(),
   cachedInputTokens: z.number().nullable(),
   outputTokens: z.number().nullable(),
-  /** This turn's cost: the provider reports a running session total, so it's the change since the last turn. */
-  costUsd: z.number().nullable(),
+  /**
+   * This turn's cost: the provider reports a running session total, so it's the change since the last turn.
+   * "unknown" when it can't be worked out, with the reason in costUnknownReason. Older rows have null.
+   */
+  costUsd: z.union([z.number(), z.literal("unknown")]).nullable(),
+  costUnknownReason: z.string().optional(),
   /** The session's running total as reported, to work out the next turn's cost. */
   costTotalUsd: z.number().nullable().optional(),
   contextUsedTokens: z.number().nullable(),
@@ -29,8 +33,15 @@ export const TurnStatsSchema = z.object({
   tools: z.record(z.string(), z.number()),
   failures: z.array(z.object({ tool: z.string(), error: z.string() })),
   error: z.string().nullable(),
+  /** A background session: a routine run, a channel chat, a steward's desk. */
+  background: z.boolean().optional(),
 });
 export type TurnStats = z.infer<typeof TurnStatsSchema>;
+
+/** A turn's cost in dollars, or 0 when it isn't known. */
+export function knownCost(stats: Pick<TurnStats, "costUsd">): number {
+  return typeof stats.costUsd === "number" ? stats.costUsd : 0;
+}
 
 interface TimelineItem { type: string; name?: string; status?: string; error?: unknown }
 
@@ -77,7 +88,7 @@ export function statsLine(stats: TurnStats): string {
     const cached = stats.cachedInputTokens ? `（缓存 ${compact(stats.cachedInputTokens)}）` : "";
     parts.push(`tokens 输入 ${compact(stats.inputTokens ?? 0)}${cached} 输出 ${compact(stats.outputTokens ?? 0)}`);
   }
-  if (stats.costUsd) parts.push(`$${stats.costUsd.toFixed(2)}`);
+  if (knownCost(stats)) parts.push(`$${knownCost(stats).toFixed(2)}`);
   if (stats.contextUsedTokens && stats.contextMaxTokens) parts.push(`上下文 ${Math.round((stats.contextUsedTokens / stats.contextMaxTokens) * 100)}%`);
   if (stats.toolCalls) {
     const failed: Record<string, number> = {};
@@ -105,7 +116,7 @@ export function aggregate(rows: readonly TurnStats[], query: StatsQuery): string
     entry.slowest = Math.max(entry.slowest, row.durationMs ?? 0);
     entry.input += row.inputTokens ?? 0;
     entry.output += row.outputTokens ?? 0;
-    entry.cost += row.costUsd ?? 0;
+    entry.cost += knownCost(row);
     entry.tools += row.toolCalls;
     entry.failures += row.failures.length;
     sessions.set(row.agentId, entry);
@@ -116,9 +127,10 @@ export function aggregate(rows: readonly TurnStats[], query: StatsQuery): string
       failing.set(key, seen);
     }
   }
+  const unknownCost = picked.filter((row) => row.costUsd === "unknown").length;
   const total = [...sessions.values()].reduce((sum, entry) => ({ ms: sum.ms + entry.ms, input: sum.input + entry.input, output: sum.output + entry.output, cost: sum.cost + entry.cost, turns: sum.turns + entry.turns, failures: sum.failures + entry.failures, tools: sum.tools + entry.tools }), { ms: 0, input: 0, output: 0, cost: 0, turns: 0, failures: 0, tools: 0 });
   const lines = [
-    `Total: ${sessions.size} sessions, ${total.turns} turns, ${duration(total.ms)} running, tokens in ${compact(total.input)} out ${compact(total.output)}${total.cost ? `, $${total.cost.toFixed(2)}` : ""}, ${total.tools} tool calls, ${total.failures} failed.`,
+    `Total: ${sessions.size} sessions, ${total.turns} turns, ${duration(total.ms)} running, tokens in ${compact(total.input)} out ${compact(total.output)}${total.cost ? `, $${total.cost.toFixed(2)}` : ""}${unknownCost ? ` (cost unknown for ${unknownCost} turns)` : ""}, ${total.tools} tool calls, ${total.failures} failed.`,
     "",
     "Sessions (most time first):",
   ];
@@ -158,7 +170,7 @@ export function summarize(rows: readonly TurnStats[], sinceMs: number): DaySumma
     summary.runningMs += row.durationMs ?? 0;
     summary.inputTokens += row.inputTokens ?? 0;
     summary.outputTokens += row.outputTokens ?? 0;
-    summary.costUsd += row.costUsd ?? 0;
+    summary.costUsd += knownCost(row);
     summary.toolCalls += row.toolCalls;
     summary.toolFailures += row.failures.length;
     const session = perSession.get(row.agentId) ?? { title: row.title, ms: 0 };

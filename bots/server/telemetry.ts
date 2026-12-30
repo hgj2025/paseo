@@ -25,23 +25,28 @@ function day(at: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+/** How long after a session was made its first turn can start and still be known as its first. */
+const FIRST_TURN_WINDOW_MS = 10 * 60_000;
+/** How far back the ledger is read for a session's previous turn. */
+const LOOKBACK_MS = 2 * 86_400_000;
+
+interface PreviousTurn { endedAt: number; costTotalUsd: number | null }
+
 export class TurnTelemetry {
   private readonly started = new Map<string, { turnId: string | null; at: number }>();
-  /** Each session's last reported running cost total. */
-  private readonly costTotals = new Map<string, number>();
+  /** Each session's last recorded turn: when it ended and its running cost total. */
+  private readonly previous = new Map<string, PreviousTurn | null>();
   private pruned = "";
 
   constructor(private readonly directory = join(pluginDataPath(), "telemetry"), private readonly now = () => Date.now()) {}
 
   onStart(event: { agent: HookAgent; turnId: string | null }): void {
-    if (event.agent.background) return;
     if (this.started.size > 2_000) this.started.clear();
     this.started.set(event.agent.id, { turnId: event.turnId, at: this.now() });
   }
 
-  /** Measures a finished turn and records it; null for background agents or when the turn can't be read. */
+  /** Measures a finished turn and records it, background sessions included; null when the turn can't be read. */
   async onEnd(event: TurnEnd, paseo: PaseoApi): Promise<TurnStats | null> {
-    if (event.agent.background) return null;
     const endedAt = this.now();
     const start = this.started.get(event.agent.id);
     this.started.delete(event.agent.id);
@@ -49,16 +54,18 @@ export class TurnTelemetry {
       paseo.agents.ref(event.agent.id).refresh().catch(() => null),
       paseo.agents.ref(event.agent.id).timeline.refetch({ direction: "tail", projection: "projected", limit: 1, wholeTurns: true }).catch(() => null),
     ]);
-    const agent = snapshot?.agent;
+    const agent = snapshot?.agent as (NonNullable<typeof snapshot>["agent"] & { createdAt?: string; lastUserMessageAt?: string | null }) | undefined;
     const items = (page?.entries ?? []).filter((entry) => !event.turnId || entry.turnId === event.turnId).map((entry) => entry.item as { type: string; name?: string; status?: string; error?: unknown });
     const usage = agent?.lastUsage;
-    const startedAt = start && (start.turnId === event.turnId || !event.turnId) ? start.at : null;
+    const provider = agent?.provider ?? event.agent.provider ?? "";
+    const previous = await this.previousTurn(event.agent.id);
+    const startedAt = this.startOf(start, agent?.lastUserMessageAt, previous, endedAt);
     const stats: TurnStats = {
       agentId: event.agent.id,
       turnId: event.turnId,
       title: redactSecrets(agent?.title?.trim() || event.agent.title?.trim() || "Untitled session").slice(0, 200),
       cwd: event.agent.cwd,
-      provider: agent?.provider ?? event.agent.provider ?? "",
+      provider,
       isBot: Boolean(agent?.labels?.[BOT_LABEL]),
       outcome: event.outcome.kind,
       startedAt,
@@ -67,30 +74,43 @@ export class TurnTelemetry {
       inputTokens: usage?.inputTokens ?? null,
       cachedInputTokens: usage?.cachedInputTokens ?? null,
       outputTokens: usage?.outputTokens ?? null,
-      ...(await this.turnCost(event.agent.id, usage?.totalCostUsd ?? null)),
+      ...turnCost(usage?.totalCostUsd ?? null, previous, provider, firstTurn(agent?.createdAt, previous, startedAt ?? endedAt)),
       contextUsedTokens: usage?.contextWindowUsedTokens ?? null,
       contextMaxTokens: usage?.contextWindowMaxTokens ?? null,
       ...toolSummary(items),
       error: event.outcome.kind === "failed" ? redactSecrets(event.outcome.error.message).slice(0, 500) : null,
+      ...(event.agent.background ? { background: true } : {}),
     };
     stats.failures = stats.failures.map((failure) => ({ ...failure, error: redactSecrets(failure.error) }));
+    if (this.previous.size > 2_000) this.previous.clear();
+    // A turn without a total (a canceled one) keeps the last total known for the next turn.
+    this.previous.set(event.agent.id, { endedAt, costTotalUsd: stats.costTotalUsd ?? previous?.costTotalUsd ?? null });
     await this.append(stats);
     return stats;
   }
 
-  /** The cost of this turn from the session's running total; unknown for the first turn seen of a session. */
-  private async turnCost(agentId: string, total: number | null): Promise<{ costUsd: number | null; costTotalUsd: number | null }> {
-    if (total === null) return { costUsd: null, costTotalUsd: null };
-    let previous = this.costTotals.get(agentId);
-    if (previous === undefined) {
-      const earlier = (await this.read(this.now() - 2 * 86_400_000).catch(() => [])).filter((row) => row.agentId === agentId && typeof row.costTotalUsd === "number");
-      previous = earlier.at(-1)?.costTotalUsd ?? undefined;
-    }
-    if (this.costTotals.size > 2_000) this.costTotals.clear();
-    this.costTotals.set(agentId, total);
-    // A lower total means the session started over (a new provider session).
-    const cost = previous === undefined ? null : total >= previous ? total - previous : total;
-    return { costUsd: cost === null ? null : Math.round(cost * 10_000) / 10_000, costTotalUsd: total };
+  /**
+   * When the turn started. Providers that name a turn only once it has run (ACP's message ids) end it under
+   * another id than it started with, so any start seen since the last end counts. After a plugin reload
+   * the session's last message from the person stands in, when it came after the previous turn ended.
+   */
+  private startOf(start: { at: number } | undefined, lastUserMessageAt: string | null | undefined, previous: PreviousTurn | null, endedAt: number): number | null {
+    if (start && start.at <= endedAt) return start.at;
+    const asked = lastUserMessageAt ? Date.parse(lastUserMessageAt) : Number.NaN;
+    if (Number.isNaN(asked) || asked > endedAt) return null;
+    if (previous && asked < previous.endedAt) return null;
+    return asked;
+  }
+
+  /** The session's last recorded turn, from memory or the ledger's last two days. */
+  private async previousTurn(agentId: string): Promise<PreviousTurn | null> {
+    const known = this.previous.get(agentId);
+    if (known !== undefined) return known;
+    const earlier = (await this.read(this.now() - LOOKBACK_MS).catch(() => [])).filter((row) => row.agentId === agentId);
+    const last = earlier.at(-1);
+    if (!last) return null;
+    const total = [...earlier].reverse().find((row) => typeof row.costTotalUsd === "number")?.costTotalUsd ?? null;
+    return { endedAt: last.endedAt, costTotalUsd: total };
   }
 
   private async append(stats: TurnStats): Promise<void> {
@@ -127,4 +147,23 @@ export class TurnTelemetry {
     }
     return rows;
   }
+}
+
+/** Whether this is the session's first turn: nothing recorded for it, and it was made just before the turn began. */
+function firstTurn(createdAt: string | undefined, previous: PreviousTurn | null, startedAt: number): boolean {
+  if (previous) return false;
+  const created = createdAt ? Date.parse(createdAt) : Number.NaN;
+  return !Number.isNaN(created) && startedAt - created < FIRST_TURN_WINDOW_MS;
+}
+
+/** The cost of this turn from the session's running total, or "unknown" with why. */
+function turnCost(total: number | null, previous: PreviousTurn | null, provider: string, first: boolean): Pick<TurnStats, "costUsd" | "costTotalUsd" | "costUnknownReason"> {
+  if (total === null) return { costUsd: "unknown", costTotalUsd: null, costUnknownReason: `${provider || "The provider"} doesn't report a cost for this session.` };
+  const before = previous?.costTotalUsd ?? (first ? 0 : null);
+  if (before === null) {
+    return { costUsd: "unknown", costTotalUsd: total, costUnknownReason: `No earlier turn of this session was recorded, so this turn's share of its $${total.toFixed(2)} total isn't known.` };
+  }
+  // A lower total means the session started over (a new provider session).
+  const cost = total >= before ? total - before : total;
+  return { costUsd: Math.round(cost * 10_000) / 10_000, costTotalUsd: total };
 }

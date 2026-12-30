@@ -32,7 +32,7 @@ export const sessionStatsTool = defineTool({
       ...turns.map((row) => {
         const when = new Date(row.endedAt).toLocaleString("zh-CN", { hour12: false });
         const failures = row.failures.map((failure) => `    ✗ ${failure.tool}: ${failure.error}`).join("\n");
-        return `- ${when} ${row.outcome}${row.error ? ` (${row.error})` : ""} | ${statsLine(row) || "no data"}${failures ? `\n${failures}` : ""}`;
+        return `- ${when} ${row.outcome}${row.error ? ` (${row.error})` : ""} | ${statsLine(row) || "no data"}${row.costUsd === "unknown" ? ` | cost unknown: ${row.costUnknownReason ?? "not reported"}` : ""}${failures ? `\n${failures}` : ""}`;
       }),
     ].join("\n");
   },
