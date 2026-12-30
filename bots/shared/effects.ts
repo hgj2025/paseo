@@ -1476,8 +1476,10 @@ function copy(program: string, args: readonly Arg[], ctx: Ctx): void {
   const sources = targetDir ? plain : plain.slice(0, -1);
   const destination = targetDir ?? plain.at(-1);
   if (!destination || !sources.length) return;
-  // ln without -f won't replace anything.
-  const replaces = program !== "ln" || has(args, /^-[a-zA-Z]*f|^--force$/);
+  // ln without -f won't replace anything, and neither will `cp -n`, `--no-clobber` or `--update=none` (unless -f comes too).
+  const forced = has(args, /^-[a-zA-Z]*f|^--force$/);
+  const keeps = program !== "ln" && program !== "install" && program !== "ditto" && !forced && has(args, /^-[a-zA-Z]*n[a-zA-Z]*$|^--no-clobber$|^--update=none(-fail)?$/);
+  const replaces = program === "ln" ? forced : !keeps;
   const into = targetDir !== undefined || sources.length > 1 || destination.value.endsWith("/") || kindOf(destination, ctx) === "dir";
   for (const source of sources) {
     if (move) change(ctx, "move", source);
@@ -2280,6 +2282,8 @@ function packages(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx)
     if (!inWorkspace(ctx)) add(ctx, "unclear", `runs ${program} ${verb} outside the workspace`);
     return;
   }
+  // `npm version patch` commits and tags a release; on its own it prints the versions.
+  if (verb === "version" && next && !has(args, /^--(no-git-tag-version|git-tag-version=false)$/)) return add(ctx, "release", `bumps the version and tags it (${program} version ${next})`);
   if (/^(ls|list|view|v|info|show|outdated|audit|why|explain|whoami|ping|search|help|docs|bugs|repo|root|prefix|bin|fund|doctor|query|version|-v|--version|licenses|config|pack|cache|store)$/.test(verb)) {
     if (/^(config|cache|store)$/.test(verb) && !/^(get|list|ls|path|dir|verify|status)$/.test(next)) add(ctx, "write", `changes ${program}'s settings or cache`);
     return;

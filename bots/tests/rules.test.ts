@@ -884,7 +884,13 @@ describe("what can't be taken back, by the tool that does it", () => {
   });
   it("counts writing over a file on another machine, or moving one away, as a delete", () => {
     for (const text of ["ssh host 'mv /data /tmp/'", "ssh host 'cp /dev/null /etc/passwd'", "ssh host '> /etc/hosts'", "ssh host 'truncate -s0 /var/lib/db'", "ssh host 'tee /etc/x < a'", "mv ~/code /tmp/x && rm -rf /tmp/x"]) expect(ask(text), text).toBe("delete");
+    for (const text of ["ssh host 'cp a /etc/x'", "ssh host 'cp -nf a /etc/x'", "ssh host 'cp -u a /etc/x'"]) expect(ask(text), text).toBe("delete");
+    for (const text of ["ssh host 'cp -n a /etc/x'", "ssh host 'cp -an a /etc/x'", "ssh host 'cp --no-clobber a /etc/x'", "ssh host 'cp --update=none a /etc/x'"]) expect(ask(text), text).toBeNull();
     for (const text of ["ssh host 'echo x > /tmp/a'", "ssh host 'echo x >> /etc/motd'", "ssh host 'tee -a /etc/x < a'", "mv a.txt b.txt", "mv /tmp/a /tmp/b"]) expect(ask(text), text).not.toBe("delete");
+  });
+  it("counts a version bump, which tags, as a release", () => {
+    for (const text of ["npm version patch", "npm version 1.2.3 -m 'v%s'", "npm version minor && git push --follow-tags", "yarn version --new-version 2.0.0"]) expect(ask(text), text).toBe("release");
+    for (const text of ["npm version", "npm --version", "npm version patch --no-git-tag-version"]) expect(ask(text), text).toBeNull();
   });
   it("judges a push with no branch named by the branch checked out", () => {
     for (const [text, cwd] of [["git push", "/g/main"], ["git push origin", "/g/main/sub"], ["git push origin HEAD", "/g/main"], ["git push", "/g/det"], ["ssh h 'cd /srv/app && git push'", "/w"], ["git -C /nowhere push", "/w"]] as const) {
