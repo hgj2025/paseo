@@ -5,7 +5,7 @@ import { useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { botToolName } from "../../shared/bot-tools";
-import { commandPrefix, irreversibleReason, permissionSubject } from "../../shared/rules";
+import { commandPrefix, permissionSubject, ruleBlockReason } from "../../shared/rules";
 import { commandAllowRpc } from "../../shared/rpc";
 import { humanizeToolName, type ToolCallDetail } from "../../shared/tools";
 import { errorText } from "../native";
@@ -36,7 +36,7 @@ export function PermissionCard({ colors, permission, api, agentId, compact = fal
   const toast = useToast();
   const allowCommand = useRpc(commandAllowRpc);
   const subject = botId && cwd && permission.kind === "tool" ? permissionSubject(permission, cwd) : null;
-  const irreversible = subject ? irreversibleReason(subject) : null;
+  const irreversible = subject ? ruleBlockReason(subject) : null;
   const shell = subject?.kind === "command" && !irreversible ? subject : null;
   const prefix = shell ? commandPrefix(shell.command) : null;
   const tool = subject?.kind === "tool" && !irreversible ? subject : null;

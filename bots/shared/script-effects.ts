@@ -19,6 +19,8 @@ export interface ScriptHost {
   change(how: "remove" | "overwrite" | "replace" | "edit" | "move", path: string | null): Effect[];
   /** Whether a database file is the workspace's own. */
   database(path: string): boolean;
+  /** The script file's own path, when it was run from one. */
+  file?: string;
   /** Every value each of sys.argv's words can have (null for one that can't be known), when the command line is known. */
   argv?: (string[] | null)[];
 }
@@ -270,15 +272,17 @@ function evaluate(scope: Scope, start: number, end: number, depth = 0): string[]
     const index = Number(argv[1]) - (text.startsWith("process") ? 1 : 0);
     return index >= 0 ? (scope.host.argv?.[index] ?? null) : null;
   }
-  if (/^[A-Za-z_$][\w$]*$/.test(text)) {
-    if (text === "__file__" || text === "__dirname") return null;
-    return scope.vars.get(text) ?? null;
-  }
+  // The script's own file: `__file__`, `__dirname`, `import.meta.url`.
+  const file = scope.host.file && !scope.host.remote ? scope.host.file : null;
+  if (/^(__file__|__filename|import\.meta\.filename)$/.test(text)) return file ? [file] : null;
+  if (/^(__dirname|import\.meta\.dirname)$/.test(text)) return file ? [file.slice(0, file.lastIndexOf("/")) || "/"] : null;
+  if (text === "import.meta.url") return file ? [`file://${file}`] : null;
+  if (/^[A-Za-z_$][\w$]*$/.test(text)) return scope.vars.get(text) ?? null;
   const call = /^([A-Za-z_$][\w$.]*)\s*\(/.exec(text);
   const suffix = /^(.*)\.\s*(resolve|absolute|expanduser|as_posix|absolute_path|normalize)\s*\(\s*\)$/s.exec(text);
   if (suffix && !call?.[1]?.match(/^(path|os\.path)\./)) return evaluate(scope, lead, lead + suffix[1]!.length, depth + 1)?.map((value) => expandHome(scope, value)) ?? null;
   if (call && text.endsWith(")")) {
-    const name = call[1]!;
+    const name = canonicalPath(scope, call[1]!);
     const inner = splitTop(text.slice(call[0].length, -1), ",");
     const args: string[][] = [];
     let at = lead + call[0].length;
@@ -290,8 +294,11 @@ function evaluate(scope: Scope, start: number, end: number, depth = 0): string[]
       }
       at += part.length + 1;
     }
-    if (/^(os\.path\.join|path\.join|path\.posix\.join|posixpath\.join|Path|pathlib\.Path|PurePath|PosixPath|pathlib\.PurePath|str|os\.fspath|String|path\.normalize|os\.path\.normpath|File\.join)$/.test(name)) return args.length ? joinPaths(args) : [""];
-    if (/^(os\.path\.(abspath|realpath)|path\.resolve)$/.test(name)) return joinPaths([...(scope.host.cwds ? [scope.host.cwds] : [[]]), ...args]);
+    // Node's path functions and Python's normpath/abspath settle `..` in the text, before the file system sees it.
+    if (/^(path\.join|path\.posix\.join|path\.normalize|os\.path\.normpath)$/.test(name)) return args.length ? joinPaths(args)?.map(settle) ?? null : [""];
+    if (/^(os\.path\.join|posixpath\.join|Path|pathlib\.Path|PurePath|PosixPath|pathlib\.PurePath|str|os\.fspath|String|File\.join)$/.test(name)) return args.length ? joinPaths(args) : [""];
+    if (/^(os\.path\.(abspath|realpath)|path\.resolve)$/.test(name)) return joinPaths([...(scope.host.cwds ? [scope.host.cwds] : [[]]), ...args])?.map(settle) ?? null;
+    if (/^(url\.)?fileURLToPath$/.test(name)) return args[0]?.every((value) => value.startsWith("file:///")) ? args[0].map((value) => value.slice("file://".length)) : null;
     if (/^(os\.path\.expanduser|File\.expand_path)$/.test(name)) return args[0]?.map((value) => expandHome(scope, value)) ?? null;
     if (/^(Path\.home|os\.homedir|pathlib\.Path\.home)$/.test(name)) return scope.host.home && !scope.host.remote ? [scope.host.home] : null;
     if (/^(os\.getcwd|Path\.cwd|process\.cwd|pathlib\.Path\.cwd|Dir\.pwd|getcwd)$/.test(name)) return scope.host.cwds;
@@ -299,6 +306,25 @@ function evaluate(scope: Scope, start: number, end: number, depth = 0): string[]
     if (/^(os\.path\.basename|path\.basename)$/.test(name)) return args[0]?.map((value) => value.slice(value.lastIndexOf("/") + 1)) ?? null;
   }
   return null;
+}
+
+/** `a/b/../c` as `a/c`, the way path.join and normpath write it. */
+function settle(path: string): string {
+  const out: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "..") { if (out.length && out.at(-1) !== ".." && out.at(-1) !== "") out.pop(); else if (out.at(-1) !== "") out.push(".."); }
+    else if (part !== "." || !out.length) out.push(part);
+  }
+  return out.join("/") || (path.startsWith("/") ? "/" : ".");
+}
+
+/** `join`, `resolve` and `dirname` imported from node's path module, as `path.join` and so on. */
+function canonicalPath(scope: Scope, name: string): string {
+  if (scope.language !== "javascript" || !/^(join|resolve|dirname|basename|normalize|fileURLToPath)$/.test(name)) return name;
+  const imported = new RegExp(`import\\s*\\{[^}]*\\b${name}\\b[^}]*\\}\\s*from\\s*["'](node:)?(path|url)["']|\\{[^}]*\\b${name}\\b[^}]*\\}\\s*=\\s*require\\(\\s*["'](node:)?(path|url)["']`);
+  const match = imported.exec(scope.source.text);
+  if (!match) return name;
+  return (match[2] ?? match[4]) === "url" ? `url.${name}` : `path.${name}`;
 }
 
 function expandHome(scope: Scope, value: string): string {
@@ -315,10 +341,16 @@ function variables(scope: Scope): Map<string, string[] | null> {
   for (const match of code.matchAll(assign)) {
     const name = match[1]!;
     const start = match.index + match[0].length;
+    // A value can run over a few lines while its brackets are open: `resolve(\n  root,\n  "x",\n)`.
+    const depthOf = (text: string) => text.split("").reduce((depth, ch) => depth + ("([{".includes(ch) ? 1 : ")]}".includes(ch) ? -1 : 0), 0);
     let end = code.indexOf("\n", start);
     if (end < 0) end = code.length;
+    for (let lines = 0; lines < 12 && end < code.length && depthOf(code.slice(start, end)) > 0; lines++) {
+      const next = code.indexOf("\n", end + 1);
+      end = next < 0 ? code.length : next;
+    }
     const line = splitTop(code.slice(start, end), ";")[0]!.trimEnd();
-    const balanced = line.split("").reduce((depth, ch) => depth + ("([{".includes(ch) ? 1 : ")]}".includes(ch) ? -1 : 0), 0) === 0;
+    const balanced = depthOf(line) === 0;
     const value = balanced ? evaluate(scope, start, start + line.length) : null;
     const before = vars.get(name);
     if (!value || before === null) poison(name);

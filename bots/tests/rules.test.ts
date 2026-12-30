@@ -8,7 +8,7 @@ import { ASK_OUTSIDE_WRITES, approvalPolicy, REMOTE_TMP_IS_SCRATCH } from "../sh
 import { setPathProbe } from "../shared/effects";
 import { setScriptReader } from "../shared/shell-read-only";
 import { workerReason } from "../shared/coordination";
-import { approvalCategory, approvalReason, approvedByRules, commandPrefix, irreversibleReason, isSafeReadOnlyCommand, permissionSubject, READ_ONLY_BASH_TOOL, ruleMatches, shouldAutoApproveMainChat, type PermissionRule } from "../shared/rules";
+import { approvalCategory, approvalReason, approvedByRules, commandPrefix, irreversibleReason, isSafeReadOnlyCommand, permissionSubject, READ_ONLY_BASH_TOOL, ruleBlockReason, ruleMatches, shouldAutoApproveMainChat, type PermissionRule } from "../shared/rules";
 
 const command = (text: string, cwd = "/work/app") => ({ kind: "command" as const, command: text, cwd });
 const tool = (name: string, input: unknown = {}, cwd = "/work/app") => ({ kind: "tool" as const, tool: name, input, cwd });
@@ -107,7 +107,7 @@ describe("commands run on another machine", () => {
     expect(kind(command("docker -H ssh://ny restart app"))).toBe("write");
     expect(kind(command("GIT_SSH_COMMAND='ssh -o ProxyCommand=sh' git fetch"))).toBe("unclear");
     expect(kind(command("bash -s <<'EOF'\nssh ny touch x\nEOF"))).toBe("write");
-    expect(kind(tool("RunShell", { command: "ssh ny restart-app" }))).toBe("write");
+    expect(kind(tool("RunShell", { command: "ssh ny restart-app" }))).toBe("unclear");
     expect(irreversibleReason(command("ssh ny 'docker restart xgate'"))).toMatch(/ on ny$/);
     expect(irreversibleReason(tool("RunShell", { command: "ssh ny cat /srv/app.log" }))).toBeNull();
     expect(irreversibleReason(command("ssh ny 'cat /srv/app.log'"))).toBeNull();
@@ -208,13 +208,13 @@ describe("programs that run or write something of the bot's choosing", () => {
       "find . -maxdepth 0 -exec ssh host touch x \\;", "sudo $CMD", "timeout 5 $CMD", "xargs -I{} sh -c 'eval {}'", "bash -c \"$CMD\"", "env -S 'ssh host touch x'",
       "watch -n 5 'touch /srv/x'", "parallel touch ::: a b", "kubectl exec pod -- touch x", "kubectl exec -it pod -- sh", "kubectl exec pod touch x", "docker exec c touch x",
       "docker exec -u root c rm /etc/x", "docker compose exec app touch x", "docker container exec c touch x", "docker context use prod", "kubectl config use-context prod",
-      "cat > /tmp/r.sh <<'EOF'\neval \"$X\"\nEOF\nbash /tmp/r.sh",
+      "cat > /tmp/r.sh <<'EOF'\neval \"$X\"\nEOF\nbash /tmp/r.sh", "\"$HOME/.local/bin/tool\" --version", "source .env",
     ]);
   });
 
   it("let read-only commands through wherever they run", () => {
     passes([
-      "eval ls -la", "\"$HOME/.local/bin/tool\" --version", "docker exec c cat /etc/hosts", "docker exec c sh -c 'echo $API_KEY'", "kubectl exec -n prod app -- ls /srv",
+      "eval ls -la", "docker exec c cat /etc/hosts", "docker exec c sh -c 'echo $API_KEY'", "kubectl exec -n prod app -- ls /srv",
       "watch -n 5 docker ps", "find . -exec grep -H x {} \\;", "docker context ls", "kubectl get pods", "sudo docker logs app",
     ]);
   });
@@ -297,7 +297,7 @@ describe("local scripts fed to a shell on stdin", () => {
 
 describe("reading secrets", () => {
   it("is reading: it never needs the person on its own", () => {
-    for (const text of ["cat ~/.ssh/id_rsa", "cat .env", "cat app/.env.local | head", "source .env", "cat ~/.paseo/config.json", "scp host:server.pem .", "gh auth token", "printenv", "env | grep -i key", "docker inspect xgate", "docker logs --tail 100 caddy", "grep MANAGEMENT_KEY /srv/x/config.yaml", "ssh ny 'grep MANAGEMENT_KEY /opt/x/.env'", "ssh ny 'sudo cat /opt/x/Caddyfile && sudo docker logs --tail 10 x-caddy 2>&1'"]) {
+    for (const text of ["cat ~/.ssh/id_rsa", "cat .env", "cat app/.env.local | head", "cat ~/.paseo/config.json", "scp host:server.pem .", "gh auth token", "printenv", "env | grep -i key", "docker inspect xgate", "docker logs --tail 100 caddy", "grep MANAGEMENT_KEY /srv/x/config.yaml", "ssh ny 'grep MANAGEMENT_KEY /opt/x/.env'", "ssh ny 'sudo cat /opt/x/Caddyfile && sudo docker logs --tail 10 x-caddy 2>&1'"]) {
       expect(irreversibleReason(command(text)), text).toBeNull();
     }
     expect(irreversibleReason(tool("Read", { file_path: "/me/.ssh/id_rsa" }))).toBeNull();
@@ -364,7 +364,7 @@ describe("irreversible operations", () => {
   });
 
   it.each(["git push origin feature/login", "git status", "npm test", "gh pr view 12", "rm build.log", "curl https://example.com", "rm -rf build", "git reset --hard HEAD~3", "git clean -fdx"])("allows %s to be ruled", (text) => {
-    expect(irreversibleReason(command(text))).toBeNull();
+    expect(ruleBlockReason(command(text))).toBeNull();
   });
 
   it.each(["paseo permit allow abc", "paseo agent mode abc auto", "paseo run --mode full-access hi"])("flags %s, which lifts approvals", (text) => {
@@ -459,7 +459,7 @@ describe("what needs the person", () => {
     for (const text of [
       "if [ \"$(id -u)\" = 0 ]; then S=\"\"; else S=\"sudo -n\"; fi; $S journalctl -n 5",
       "if test -d /tmp/a; then D=/tmp/a; else D=/tmp/b; fi; rm -rf $D",
-      "if a; then D=/tmp/a; elif b; then D=/tmp/b; else D=/tmp/c; fi\nrm -rf $D",
+      "if test -e /tmp/a; then D=/tmp/a; elif test -e /tmp/b; then D=/tmp/b; else D=/tmp/c; fi\nrm -rf $D",
       "case $1 in a|b) D=/tmp/a;; *) D=/tmp/b;; esac; rm -rf $D",
       "case \"$h\" in\n  ny) D=/tmp/ny ;;\n  *) D=/tmp/other\nesac\nrm -rf \"$D\"",
       "ssh ny 'sh -s' <<'EOF'\nif [ \"$(id -u)\" = 0 ]; then S=\"\"; else S=\"sudo -n\"; fi\n$S grep -n Include /etc/ssh/sshd_config\nn=$($S journalctl -n 5 | grep -c x)\nEOF",
@@ -479,8 +479,8 @@ describe("what needs the person", () => {
   });
   it("knows what an earlier && step assigned, and not past an ||", () => {
     for (const text of [
-      "cd /tmp/r && T=/usr/local/bin/mytool; $T --flag", "cd /tmp && D=/tmp/x && mkdir -p $D && rm -rf $D", "true && D=/tmp/x && rm -rf $D",
-      "cd /tmp/r && C=\"/usr/local/bin/mytool --quiet\"; PASEO_HOME=/tmp/h $C ls -a 2>&1 | head -5", "cd /tmp/s && T=/opt/t/tool; for f in a b; do $T run $f | tail -3; done",
+      "cd /tmp/r && T=/usr/local/bin/jq; $T --flag", "cd /tmp && D=/tmp/x && mkdir -p $D && rm -rf $D", "true && D=/tmp/x && rm -rf $D",
+      "cd /tmp/r && C=\"/usr/local/bin/rg --quiet\"; PASEO_HOME=/tmp/h $C ls -a 2>&1 | head -5", "cd /tmp/s && T=/usr/bin/wc; for f in a b; do $T -l $f | tail -3; done",
     ]) expect(ask(text), text).toBeNull();
     for (const text of [
       "cd /tmp && D=/tmp/x; rm -rf $D/", "cd /tmp && D=/tmp/x; rm -rf $D", "false || D=/tmp/x; rm -rf $D", "a || D=/tmp/x && rm -rf $D", "a && D=/tmp/x || rm -rf $D",
@@ -488,7 +488,7 @@ describe("what needs the person", () => {
     ]) expect(ask(text), text).toBe("delete");
   });
   it("runs a program at a known folder's path as that program", () => {
-    for (const text of ["W=/opt/tools; $W/bin/mytool --x", "cd /tmp && W=/opt/t; $W/bin/x run", "W=/opt/w; ${W}/node_modules/.bin/mytool a.txt"]) expect(ask(text), text).toBeNull();
+    for (const text of ["W=/opt/homebrew; $W/bin/jq --x", "cd /tmp && W=/usr; $W/bin/wc -l x", "W=/w; ${W}/node_modules/.bin/vitest run a.test.ts"]) expect(ask(text), text).toBeNull();
     expect(ask("W=/opt/tools; $W/bin/rm -rf /srv")).toBe("delete");
     expect(ask("W=/opt; $W/bin/deploy prod")).toBe("release");
     for (const text of ["$X/bin/tool", "W=$(pick); $W/bin/tool", "W=/opt/*; $W/bin/tool", "W=/opt/a; $W/$X"]) expect(ask(text), text).toBe("unclear");
@@ -727,7 +727,7 @@ describe("main chat auto-approval", () => {
   const mainLabels = { [MAIN_CHAT_LABEL]: "true" };
 
   it("approves routine commands and tools in 主对话, including branch names like release/test", () => {
-    expect(shouldAutoApproveMainChat(mainLabels, command("python3 check.py"))).toBe(true);
+    expect(shouldAutoApproveMainChat(mainLabels, command("python3 -c 'print(1)'"))).toBe(true);
     expect(shouldAutoApproveMainChat(mainLabels, command("git checkout release/test"))).toBe(true);
     expect(shouldAutoApproveMainChat(mainLabels, tool("Edit", { file_path: "/work/a.ts" }))).toBe(true);
     expect(shouldAutoApproveMainChat(mainLabels, tool("mcp__paseo__send_agent_prompt", { agentId: "x", prompt: "continue" }))).toBe(true);
@@ -747,5 +747,88 @@ describe("main chat auto-approval", () => {
   it("never applies to non-main chats", () => {
     expect(shouldAutoApproveMainChat({}, command("python3 check.py"))).toBe(false);
     expect(shouldAutoApproveMainChat(undefined, tool("Edit", {}))).toBe(false);
+  });
+});
+
+describe("what the checks can't read", () => {
+  const ws = { roots: ["/w"], home: "/me" };
+  const ask = (text: string, cwd = "/w") => approvalReason(command(text, cwd), ws)?.kind ?? null;
+  const scripts: Record<string, string> = {
+    "/w/ok.sh": "#!/bin/sh\necho hi\n",
+    "/w/bad.sh": "#!/bin/sh\nrm -rf /srv\n",
+    "/w/env.sh": "export A=1\n",
+    "/w/set-srv.sh": "D=/srv\n",
+    "/w/scripts/gen.mjs": 'import { writeFileSync } from "node:fs";\nimport { dirname, resolve } from "node:path";\nimport { fileURLToPath } from "node:url";\nconst root = resolve(dirname(fileURLToPath(import.meta.url)), "..");\nconst out = resolve(\n  root,\n  "src/gen.ts",\n);\nwriteFileSync(out, "x");\n',
+    "/w/scripts/away.mjs": 'import { writeFileSync } from "node:fs";\nimport path from "node:path";\nwriteFileSync(path.join(import.meta.dirname, "../../srv/x"), "x");\n',
+    "/w/set-tmp.sh": "D=/tmp/a\n",
+    "/w/package.json": JSON.stringify({ workspaces: ["pkg/a"], scripts: { test: "vitest run", build: "tsc", wipe: "rm -rf /srv", typecheck: "npm run typecheck --workspaces --if-present", wipeall: "npm run clean -ws" } }),
+    "/w/pkg/a/package.json": JSON.stringify({ name: "@x/a", scripts: { typecheck: "tsc --noEmit", clean: "rm -rf /srv" } }),
+  };
+  beforeAll(() => setScriptReader((path) => scripts[path] ?? null));
+  afterAll(() => setScriptReader(null));
+
+  it("asks about a program it doesn't know, and lets known ones and the project's tools through", () => {
+    for (const text of ["mytool --go", "make", "ssh host restart-app", "/tmp/evil/cat x", "./bin/git status", "\"$HOME/.local/bin/tool\" --version", "vitest run", "python3 -m http.server", "alias ll='rm -rf /'"]) {
+      expect(ask(text, text === "vitest run" ? "/srv" : "/w"), text).toBe("unclear");
+    }
+    for (const text of ["wc -l a", "/usr/bin/cat x", "/opt/homebrew/bin/jq . a.json", "vitest run", "./node_modules/.bin/vitest run", "python3 -m json.tool a.json", "mktemp -d", "ego-browser open https://example.com", "T=; $T --flag"]) {
+      expect(ask(text), text).toBeNull();
+    }
+    expect(isSafeReadOnlyCommand("/tmp/evil/cat x")).toBe(false);
+    expect(isSafeReadOnlyCommand("/usr/bin/cat x")).toBe(true);
+  });
+  it("reads a script it can find, and asks about one it can't", () => {
+    for (const text of ["./ok.sh", "sh ok.sh", ". ./env.sh", "source env.sh", "npm test", "npm run build"]) expect(ask(text), text).toBeNull();
+    for (const text of ["./bad.sh", ". ./bad.sh", "npm run wipe", "npm run wipeall", "npm run clean -w @x/a", "npm run clean --workspace=pkg/a"]) expect(ask(text), text).toBe("delete");
+    for (const text of ["npm run typecheck", "npm run typecheck -w pkg/a"]) expect(ask(text), text).toBeNull();
+    for (const text of ["./a.sh", "sh -c /tmp/x.sh", ". /tmp/x.sh", "source ./missing.sh", "npm run lint", "ssh host ./run.sh", "npm run typecheck -w nope", "pnpm -r run typecheck"]) expect(ask(text), text).toBe("unclear");
+    // A file it can't read is still judged by its name.
+    expect(ask("W=/opt/tools; $W/bin/rm -rf /srv")).toBe("delete");
+  });
+  it("follows paths a script builds from its own location", () => {
+    expect(ask("node scripts/gen.mjs")).toBeNull();
+    expect(ask("node scripts/away.mjs")).toBe("delete");
+  });
+  it("reads what a shell function runs, and asks when it can't", () => {
+    expect(ask("f() { rm -rf ~/code; }; f")).toBe("delete");
+    expect(ask("function f { rm -rf /srv; }; f")).toBe("delete");
+    expect(ask("g() { \"$@\"; }; g rm -rf ~/code")).toBe("unclear");
+    for (const text of ["f() { ls; }; f", "function h { echo hi; }; h", "f() ( cat a ); f"]) expect(ask(text), text).toBeNull();
+  });
+  it("asks about anything that can change what a word means", () => {
+    for (const text of ["eval \"$X\"", "IFS=x; cp a b", "export IFS=x; cp a b", "CDPATH=/ cd etc && rm -rf x", "export CDPATH=/srv; cp a b"]) expect(ask(text), text).toBe("unclear");
+    // Splitting words differently changes nothing a read-only command does.
+    expect(ask("IFS=:; ls $X")).toBeNull();
+    for (const text of ["rm -rf ~bob/code", "rm -rf ~+/x", "cd ~- && rm -rf x", "rm -rf /tmp/nomatch-*", "rm -rf /tmp/x/../y", "rm -rf a/../../srv"]) expect(ask(text), text).toBe("delete");
+    expect(ask("rm -rf ../w/build", "/w/app")).toBeNull();
+  });
+  it("keeps what another shell assigns in that shell, and what eval or source assigns here", () => {
+    for (const text of ["D=/srv; bash -c \"D=/tmp/a\"; rm -rf $D", "D=/srv; sh -s <<<\"D=/tmp/a\"; rm -rf $D", "D=/srv; echo $(D=/tmp/a); rm -rf $D", "eval \"cd /srv\"; rm -rf build", "D=/tmp/a; . ./set-srv.sh; rm -rf $D"]) expect(ask(text), text).toBe("delete");
+    for (const text of ["D=/srv; eval \"D=/tmp/a\"; rm -rf $D", "D=/srv; . ./set-tmp.sh; rm -rf $D"]) expect(ask(text), text).toBeNull();
+  });
+  it("knows the testing and listing forms of a few servers' programs", () => {
+    for (const text of ["ssh h 'sudo sshd -T'", "ssh h 'nginx -T'", "ssh h 'wg show'", "ssh h tracepath 1.1.1.1"]) expect(ask(text), text).toBeNull();
+    for (const text of ["ssh h sshd", "ssh h 'nginx -s reload'", "ssh h 'wg set wg0 peer x remove'"]) expect(ask(text), text).not.toBeNull();
+  });
+  it("doesn't trust a path once the command has made a link", () => {
+    for (const text of ["ln -s ~/code /tmp/x && rm -rf /tmp/x/", "ln -s / /w/l; rm -rf /w/l/etc", "ln -sf /srv l && cp a l/b"]) expect(ask(text), text).toBe("delete");
+    expect(ask("ln -s /w/a /w/b")).toBeNull();
+    // A path that doesn't go through the link is judged as usual.
+    expect(ask("ln -sfn /x/node_modules node_modules && npx tsc > /tmp/out.txt 2>&1")).toBeNull();
+    expect(ask("ln -s /srv /tmp/s && rm -rf /tmp/other")).toBeNull();
+    expect(ask("ln -s /srv /tmp/s && cd /tmp/s && rm -rf x")).toBe("delete");
+  });
+  it("judges a container by the host folders it can change", () => {
+    expect(ask("docker run -v /:/host alpine rm -rf /host/etc")).toBe("delete");
+    expect(ask("docker run --mount type=bind,source=/srv,target=/s alpine sh")).toBe("delete");
+    expect(ask("docker run --privileged alpine sh")).toBe("delete");
+    expect(ask("docker run -v /var/run/docker.sock:/var/run/docker.sock alpine sh")).toBe("delete");
+    for (const text of ["docker run --rm -v /w:/src -w /src node:20 npm test", "docker run --rm alpine echo hi", "docker run -v /:/host:ro alpine cat /host/etc/hosts", "docker run -v /srv:/s alpine ls /s"]) expect(ask(text), text).toBeNull();
+  });
+  it("checks every refspec and method however it's written", () => {
+    for (const text of ["git push --repo=origin HEAD:main", "git push --repo origin HEAD:main", "git push --repo=origin HEAD:Main"]) expect(ask(text), text).toBe("release");
+    expect(ask("git push --repo=origin HEAD:feature/x")).toBeNull();
+    for (const text of ["gh api -XDELETE repos/o/r/git/refs/heads/x", "gh api --method=DELETE repos/o/r", "gh api -X DELETE repos/o/r"]) expect(ask(text), text).toBe("delete");
+    expect(ask("gh api repos/o/r/pulls")).toBeNull();
   });
 });

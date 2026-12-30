@@ -17,6 +17,7 @@ import { approvalPolicy, ASK_OUTSIDE_WRITES } from "../shared/approval-policy";
 import { askingModeId } from "../shared/model-choice";
 import { controlsPaseo, MAIN_TURN_MAX_REQUESTS, mainChatOptions, TURN_MAX_TOOLS, TurnMeter } from "../shared/runaway";
 import { permissionSubject, shouldAutoApproveMainChat } from "../shared/rules";
+import { setScriptReader } from "../shared/shell-read-only";
 import { WORKER_LABEL, WORKER_METADATA } from "../shared/workers";
 import { makeBot } from "./helpers";
 
@@ -119,6 +120,15 @@ describe("a project bot's main chat", () => {
 });
 
 describe("a worker's requests", () => {
+  // The project's scripts and the scratch scripts it runs, so what they do can be read.
+  const files: Record<string, string> = {
+    "/wt/package.json": JSON.stringify({ scripts: { test: "vitest run" } }),
+    "/repo/package.json": JSON.stringify({ scripts: { test: "vitest run" } }),
+    "/tmp/check.py": "print('ok')\n",
+    "/tmp/report.sh": "echo report\n",
+  };
+  beforeAll(() => setScriptReader((path) => files[path] ?? null));
+  afterAll(() => setScriptReader(null));
   const origin = { botId: "bot-1", chatId: "c", branch: "b", repo: "/repo" };
   const may = (cwd: string, request: { kind: string; name: string; detail?: unknown }) => new MainGuard({ data: () => "/data", home: () => "/me" }).approvesWorker(origin, { id: "w", cwd }, request, permissionSubject(request, cwd)!);
   it("are answered for the person when they can be taken back and stay in its worktree", () => {

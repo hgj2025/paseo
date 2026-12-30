@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { isAbsolute, join } from "node:path";
 import { redactSecrets } from "../shared/activity";
-import { approvedByRules, irreversibleReason, isCompound, type PermissionRule, type PermissionSubject } from "../shared/rules";
+import { approvedByRules, ruleBlockReason, isCompound, type PermissionRule, type PermissionSubject } from "../shared/rules";
 import { pluginDataPath } from "./bot-home";
 import { atomicWrite, missingFile } from "./files";
 
@@ -62,7 +62,7 @@ function validateRule(rule: NewRule): void {
   if (!isAbsolute(rule.cwd) || rule.cwd.split(/[\\/]/).includes("..")) throw new Error("The folder must be an absolute path.");
   if (rule.kind === "tool") {
     if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(rule.tool)) throw new Error("That tool name can't be saved as a rule.");
-    const reason = irreversibleReason({ kind: "tool", tool: rule.tool, input: null, cwd: rule.cwd });
+    const reason = ruleBlockReason({ kind: "tool", tool: rule.tool, input: null, cwd: rule.cwd });
     if (reason) throw new Error(`This tool always asks because it looks irreversible (${reason}).`);
     return;
   }
@@ -71,7 +71,7 @@ function validateRule(rule: NewRule): void {
     throw new Error("The command must be text of at most 16 KB.");
   }
   if (redactSecrets(command) !== command) throw new Error("Commands with credentials in them can't be saved. Use an environment variable instead.");
-  const reason = irreversibleReason({ kind: "command", command, cwd: rule.cwd });
+  const reason = ruleBlockReason({ kind: "command", command, cwd: rule.cwd });
   if (reason) throw new Error(`This command always asks because it looks irreversible (${reason}).`);
   if (rule.match === "prefix" && (isCompound(command) || command.trim().split(/\s+/).length < 2)) {
     throw new Error("A command prefix must be at least two words and run a single program.");

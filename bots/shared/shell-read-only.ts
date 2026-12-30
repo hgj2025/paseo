@@ -88,6 +88,10 @@ interface Command {
   orBefore?: boolean;
   /** Not a command: marks where an if/case block ends, with its arm count and whether one arm always runs (`else`, `*)`). */
   closes?: { block: number; arms: number; exhaustive: boolean };
+  /** Calls a shell function this script defined; its body was checked where it was defined. */
+  calls?: boolean;
+  /** Inside a function body: runs whenever the function is called, with arguments this can't know. */
+  inFunction?: boolean;
 }
 
 /** One `a && b || c` list. Shared by its commands. */
@@ -119,11 +123,24 @@ class Parser {
   private pos = 0;
   private pending: Redirect[] = [];
   private ids = 0;
+  /** Shell functions defined so far. */
+  private readonly functions = new Set<string>();
+  /** Open `{`/`(` bodies of function definitions, by the `nest`/`groups` inside them. */
+  private bodies: { nest: number; groups: number }[] = [];
+  /** A function name and `()` were read; its body (`{ …; }` or `( … )`) comes next. */
+  private pendingBody = false;
+
+  private defineFunction(name: string, nest: number, groups: number): void {
+    if (this.pendingBody || nest + groups > 8) throw new Unsafe();
+    this.functions.add(name);
+    this.pendingBody = true;
+  }
 
   constructor(private readonly text: string) {}
 
   parse(): Command[] {
     const commands = this.list(false);
+    if (this.pendingBody || this.bodies.length) throw new Unsafe();
     if (this.pending.length) this.readHeredocs();
     if (this.pending.some((redirect) => redirect.heredoc?.body === null)) throw new Unsafe();
     return commands;
@@ -170,6 +187,8 @@ class Parser {
       if (!empty()) {
         if (nextPiped) { current.unconditional = false; current.pipes = true; }
         if (current.words[0]?.literal && current.words[0].value === "for") nest++;
+        if (current.words[0]?.literal && this.functions.has(current.words[0].value)) current.calls = true;
+        if (this.bodies.length) { current.inFunction = true; current.unconditional = false; }
         place(current);
         // A list in this shell: its assignments last after it (a subshell's or substitution's don't).
         if (!inSubstitution && !groups && !at.groups && (chain || link === "&&" || link === "||")) {
@@ -270,12 +289,28 @@ class Parser {
         continue;
       }
       if (ch === "(") {
+        // `name() { …; }`: the body is checked where it's defined; calls to it aren't programs.
+        const name = current.words[0];
+        if (current.words.length === 1 && !current.assigns.length && !current.redirects.length && name!.literal && !name!.quoted && /^[A-Za-z_][\w.:-]*$/.test(name!.value) && /^\(\s*\)/.test(this.text.slice(this.pos))) {
+          this.pos += /^\(\s*\)/.exec(this.text.slice(this.pos))![0].length;
+          this.defineFunction(name!.value, nest, groups);
+          current = { assigns: [], words: [], redirects: [], piped: false, unconditional: false };
+          continue;
+        }
         if (current.words.length || current.assigns.length) throw new Unsafe();
-        this.pos++; groups++; continue;
+        this.pos++; groups++;
+        if (this.pendingBody) { this.pendingBody = false; this.bodies.push({ nest, groups }); }
+        continue;
       }
       if (ch === ")") {
         this.pos++;
-        if (groups) { groups--; finish(false); closed = true; continue; }
+        if (groups) {
+          groups--;
+          finish(false);
+          closed = true;
+          if (this.bodies.at(-1)?.groups === groups + 1 && this.bodies.at(-1)?.nest === nest) this.bodies.pop();
+          continue;
+        }
         if (!inSubstitution) throw new Unsafe();
         finish(false);
         return commands;
@@ -289,12 +324,15 @@ class Parser {
         if (word.literal && /^(if|then|elif|else|fi|do|done|while|until|\{|\}|!|time)$/.test(word.value) && !current.assigns.length) {
           const top = branches.at(-1);
           const own = top?.kind === "if" && top.nest === nest && top.groups === groups ? top : null;
+          if (this.pendingBody && word.value !== "{") throw new Unsafe();
           if (/^(if|while|until|\{)$/.test(word.value)) nest++;
+          if (this.pendingBody) { this.pendingBody = false; this.bodies.push({ nest, groups }); }
           if (word.value === "if") branches.push({ id: this.ids++, kind: "if", nest, groups, arms: 0, inArm: false, exhaustive: false, unconditional: current.unconditional });
           if (own && word.value === "then") { own.arms++; own.inArm = true; }
           if (own && word.value === "elif") own.inArm = false;
           if (own && word.value === "else") { own.arms++; own.inArm = true; own.exhaustive = true; }
           if (/^(fi|done|\})$/.test(word.value)) {
+            if (word.value === "}" && this.bodies.at(-1)?.nest === nest && this.bodies.at(-1)?.groups === groups) this.bodies.pop();
             nest = Math.max(0, nest - 1);
             closed = true;
             if (word.value === "fi") {
@@ -332,10 +370,20 @@ class Parser {
           current.unconditional = false;
           continue;
         }
-        if (word.literal && /^(function|select|coproc)$/.test(word.value)) throw new Unsafe();
+        if (word.literal && word.value === "function" && !current.assigns.length) {
+          blank();
+          const name = this.word();
+          if (!name.literal || name.quoted || !/^[A-Za-z_][\w.:-]*$/.test(name.value)) throw new Unsafe();
+          const parens = /^\s*\(\s*\)/.exec(this.text.slice(this.pos));
+          if (parens) this.pos += parens[0].length;
+          this.defineFunction(name.value, nest, groups);
+          continue;
+        }
+        if (word.literal && /^(select|coproc)$/.test(word.value)) throw new Unsafe();
         const assign = /^[A-Za-z_][A-Za-z0-9_]*\+?=/.exec(word.value);
         if (assign && !word.value.slice(0, assign[0].length).includes("$")) { current.assigns.push(word); continue; }
       }
+      if (this.pendingBody) throw new Unsafe();
       current.words.push(word);
     }
   }
@@ -617,6 +665,9 @@ function variableValues(commands: readonly Command[], values = new Map<string, S
 function literalWord(value: string): Word {
   return { value, literal: true, splits: false, first: value[0] ?? null, startVar: null, quoted: false, subs: [] };
 }
+
+/** Where the system and Homebrew keep programs, so `/usr/bin/git` is git and `/tmp/x/cat` is whatever that file is. */
+export const SYSTEM_PROGRAM = /^\/(usr\/(local\/)?)?s?bin\/[^/]+$|^\/opt\/homebrew\/(s?bin|opt\/[^/]+\/bin)\/[^/]+$/;
 
 export function base(value: string): string {
   return value.slice(value.lastIndexOf("/") + 1);
@@ -1034,6 +1085,7 @@ function checkCommand(command: Command, context: Context): void {
 function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Context): void {
   const [programWord, ...args] = words;
   if (!programWord || !exact(programWord)) throw new Unsafe();
+  if (programWord.value.includes("/") && !SYSTEM_PROGRAM.test(programWord.value)) throw new Unsafe();
   const program = base(programWord.value);
   const values = args.map((arg) => arg.value);
   const allSafe = () => { if (!args.every((arg) => argSafe(arg, context))) throw new Unsafe(); };

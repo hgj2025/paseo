@@ -116,6 +116,16 @@ export function irreversibleReason(subject: PermissionSubject, workspace?: Works
   return approvalReason(subject, workspace)?.reason ?? null;
 }
 
+/**
+ * Why a saved rule can't cover a request, or null. A rule is the person's own
+ * decision about a command, so one the checks only can't read (unclear) may be
+ * saved and applied; deletes, releases and credentials always ask.
+ */
+export function ruleBlockReason(subject: PermissionSubject, workspace?: Workspace): string | null {
+  const effect = approvalReason(subject, workspace);
+  return effect && effect.kind !== "unclear" ? effect.reason : null;
+}
+
 const COMMAND_KEYS = /^(command|commands|cmd|script|shell|args|argv|run)$/i;
 
 function commandStrings(value: unknown, depth = 0, underCommand = false): string[] {
@@ -168,7 +178,7 @@ export function approvedByRules(rules: readonly PermissionRule[], subject: Permi
   if (subject.kind === "command" && rules.some((rule) => rule.kind === "tool" && rule.tool === READ_ONLY_BASH_TOOL && withinFolder(rule.cwd, subject.cwd)) && isSafeReadOnlyCommand(subject.command, subject.cwd)) {
     return true;
   }
-  if (irreversibleReason(subject)) return false;
+  if (ruleBlockReason(subject)) return false;
   return rules.some((rule) => ruleMatches(rule, subject));
 }
 
