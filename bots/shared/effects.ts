@@ -1227,10 +1227,16 @@ function sed(args: readonly Arg[], ctx: Ctx): void {
   const parsed = sedScripts(values);
   if (!parsed) return;
   for (const script of parsed.scripts) {
-    const effects = args[script.index]?.texts?.length === 1 ? sedEffects(script.text) : null;
-    if (!effects) return add(ctx, "unclear", "runs a sed script it can't read");
-    if (effects.runs) return add(ctx, "unclear", "runs a shell command from sed");
-    for (const written of effects.writes) change(ctx, "overwrite", literal(written));
+    // `sed "s|^|$f: |"` in `for f in a b`: each script it can be is read.
+    const arg = args[script.index];
+    const texts = arg?.texts?.length === 1 ? [script.text] : arg?.texts && !arg.glob ? arg.texts.map((text) => sedScripts(values.map((value, i) => (i === script.index ? text : value)))?.scripts.find((other) => other.index === script.index)?.text ?? null) : [null];
+    const all = texts.length <= 16 ? texts : [null];
+    for (const text of all) {
+      const effects = text === null ? null : sedEffects(text);
+      if (!effects) return add(ctx, "unclear", "runs a sed script it can't read");
+      if (effects.runs) return add(ctx, "unclear", "runs a shell command from sed");
+      for (const written of effects.writes) change(ctx, "overwrite", literal(written));
+    }
   }
   if (!parsed.inPlace) return;
   const scripts = new Set(parsed.scripts.map((script) => script.index));

@@ -471,6 +471,12 @@ describe("what needs the person", () => {
       "case $1 in a) D=/tmp/a;& *) D=/tmp/b;; esac; rm -rf $D", "case $(rm -rf /srv) in *) :;; esac", "if a; then D=/tmp/a; else D=$X; fi; rm -rf $D", "if a; then (D=/tmp/a); else D=/tmp/b; fi; rm -rf $D",
     ]) expect(ask(text), text).toBe("delete");
   });
+  it("reads every sed script a loop variable can make", () => {
+    expect(ask("for f in /var/log/auth.log /var/log/secure; do grep x \"$f\" | sed \"s|^|$f: |\"; done")).toBeNull();
+    expect(ask("for f in p 'e id'; do echo | sed \"1$f\"; done")).toBe("unclear");
+    expect(ask("for f in p 'w /srv/x'; do echo | sed \"$f\"; done")).toBe("delete");
+    expect(ask("echo | sed \"$X\"")).toBe("unclear");
+  });
   it("knows what an earlier && step assigned, and not past an ||", () => {
     for (const text of [
       "cd /tmp/r && T=/usr/local/bin/mytool; $T --flag", "cd /tmp && D=/tmp/x && mkdir -p $D && rm -rf $D", "true && D=/tmp/x && rm -rf $D",
