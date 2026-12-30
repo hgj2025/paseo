@@ -1,3 +1,4 @@
+import { approvalPolicy } from "./approval-policy";
 import { isTempItem, showsWith } from "./command-safety";
 
 // Whether a shell command only reads. It parses the command the way bash
@@ -46,6 +47,22 @@ export function setScriptReader(reader: ((path: string) => string | null) | null
   scriptReader = reader;
 }
 
+/** A local script's text through the server's reader; null on the client or for a file it won't vouch for. */
+export function readScript(path: string): string | null {
+  return path.startsWith("/") ? (scriptReader?.(path) ?? null) : null;
+}
+
+/** `path` against `cwd`, with `.` and `..` taken out; null when it's relative and the folder isn't known. */
+export function joinPath(cwd: string | null, path: string): string | null {
+  if (!path.startsWith("/") && !cwd) return null;
+  const parts: string[] = [];
+  for (const part of (path.startsWith("/") ? path : `${cwd}/${path}`).split("/")) {
+    if (part === "..") parts.pop();
+    else if (part && part !== ".") parts.push(part);
+  }
+  return `/${parts.join("/")}`;
+}
+
 interface Redirect {
   op: string;
   target: Word | null;
@@ -91,6 +108,8 @@ class Parser {
     let nest = 0;
     /** The next command runs only depending on the one before (`&&`, `||`). */
     let chained = false;
+    /** A `(…)` or `{ …; }` just closed, so a `|` pipes its output on. */
+    let closed = false;
     const empty = () => !current.words.length && !current.assigns.length && !current.redirects.length;
     const start = () => { if (empty()) current.unconditional = !inSubstitution && !nest && !groups && !chained && !piped; };
     const finish = (nextPiped: boolean, nextChained = false) => {
@@ -98,7 +117,8 @@ class Parser {
         if (nextPiped) current.unconditional = false;
         if (current.words[0]?.literal && current.words[0].value === "for") nest++;
         commands.push(current);
-      } else if (nextPiped) throw new Unsafe();
+      } else if (nextPiped && !closed) throw new Unsafe();
+      closed = false;
       piped = nextPiped;
       if (!nextPiped) chained = nextChained;
       current = { assigns: [], words: [], redirects: [], piped, unconditional: false };
@@ -120,7 +140,8 @@ class Parser {
       }
       if (ch === "&") {
         if (this.peek(1) === "&") { this.pos += 2; finish(false, true); continue; }
-        if (this.peek(1) !== ">") throw new Unsafe();
+        // `a & b`: a runs in the background; both still run, so both are checked.
+        if (this.peek(1) !== ">") { this.pos++; finish(false, true); continue; }
       }
       if (ch === "|") {
         if (this.peek(1) === "|") { this.pos += 2; finish(false, true); continue; }
@@ -134,7 +155,7 @@ class Parser {
       }
       if (ch === ")") {
         this.pos++;
-        if (groups) { groups--; finish(false); continue; }
+        if (groups) { groups--; finish(false); closed = true; continue; }
         if (!inSubstitution) throw new Unsafe();
         finish(false);
         return commands;
@@ -147,7 +168,7 @@ class Parser {
         // Reserved words only matter where a command starts; the commands inside them are checked one by one.
         if (word.literal && /^(if|then|elif|else|fi|do|done|while|until|\{|\}|!|time)$/.test(word.value) && !current.assigns.length) {
           if (/^(if|while|until|\{)$/.test(word.value)) nest++;
-          if (/^(fi|done|\})$/.test(word.value)) nest = Math.max(0, nest - 1);
+          if (/^(fi|done|\})$/.test(word.value)) { nest = Math.max(0, nest - 1); closed = true; }
           // `! x` and the commands after `then`/`do` don't run unconditionally either.
           current.unconditional = false;
           continue;
@@ -280,8 +301,25 @@ class Parser {
       if (!inDouble) word.splits = true;
       if (!started && inDouble && variable) word.startVar = variable;
     };
+    if (next === "(" && this.peek(2) === "(") {
+      // Arithmetic: a number, unless it hides a command substitution.
+      let depth = 0;
+      let end = -1;
+      for (let i = this.pos + 3; i < this.text.length; i++) {
+        const ch = this.text[i]!;
+        if (ch === "`" || (ch === "$" && this.text[i + 1] === "(" && this.text[i + 2] !== "(")) throw new Unsafe();
+        if (ch === "(") depth++;
+        else if (ch === ")") {
+          if (depth === 0) { if (this.text[i + 1] !== ")") throw new Unsafe(); end = i + 2; break; }
+          depth--;
+        }
+      }
+      if (end < 0) throw new Unsafe();
+      this.pos = end;
+      expanded("$((…))", null);
+      return;
+    }
     if (next === "(") {
-      if (this.peek(2) === "(") throw new Unsafe();
       this.pos += 2;
       word.subs.push(this.list(true));
       expanded("$(…)", null);
@@ -378,6 +416,10 @@ interface Context {
   values: Map<string, Set<string> | null>;
   /** Variables the script has already set unconditionally, so they no longer hold whatever the environment gave them. */
   based: Set<string>;
+  /** The folder relative paths start from, when it's known and the script runs on this machine. */
+  cwd: string | null;
+  /** Whether the script runs here, so the files it names are this machine's. */
+  local: boolean;
 }
 
 /** A value `$VAR` can stand for as a program: plain words. */
@@ -442,6 +484,15 @@ export function writesTo(path: string): boolean {
   return path === "/dev/null" || path === "/dev/stdout" || path === "/dev/stderr" || path === "-" || isTempItem(path);
 }
 
+const DEVICES = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "-"]);
+const REMOTE_TEMP_ITEM = /^\/(tmp|var\/tmp)(\/[\w.@%+=:,-]+)+\/?$/;
+
+/** A named scratch item where the script runs: the temp folders here, or /tmp and /var/tmp over there while REMOTE_TMP_IS_SCRATCH is on. */
+function scratchItem(path: string, context: Context): boolean {
+  if (context.local) return isTempItem(path);
+  return approvalPolicy.remoteTmpIsScratch && REMOTE_TEMP_ITEM.test(path) && !path.split("/").includes("..");
+}
+
 const SUBPROCESS_CALL = /\bsubprocess\s*\.\s*(run|Popen|check_output|check_call|call)\s*\(/g;
 const SUBPROCESS_KEYWORD = /^(stdout|stderr|stdin)\s*=\s*(subprocess\s*\.\s*(PIPE|STDOUT|DEVNULL)|None)$|^(text|universal_newlines|check|capture_output)\s*=\s*(True|False)$|^timeout\s*=\s*[\d.]+$|^(encoding|errors)\s*=\s*(['"])[\w-]+\6$|^bufsize\s*=\s*-?\d+$/;
 const PYTHON_ARGV = /^\[\s*((['"])[^'"\\\n]*\2\s*,\s*)*(['"])[^'"\\\n]*\3\s*,?\s*\]$/;
@@ -467,8 +518,34 @@ export function shellJoin(argv: readonly string[]): string {
   return argv.map((word) => (/^[\w./:=@%+,-]+$/.test(word) ? word : `'${word}'`)).join(" ");
 }
 
+/** What a script may use from os: paths, file facts and listings, which only read. */
+const OS_READS = /\bos\s*\.\s*(path\s*\.\s*\w+|path\b|stat|lstat|listdir|scandir|walk|getcwd|getenv|environ|cpu_count|sep|linesep|getpid|getuid|getgid|access|readlink|fspath|uname|curdir|pardir|devnull|R_OK|W_OK|X_OK|F_OK)\b/g;
+
+/** The script with its reading uses of os taken out, or null when it uses os some other way or under another name. */
+function withoutOsReads(script: string): string | null {
+  if (/\bimport\s+[\w., \t]*\bos(\.path)?\s+as\b|\bfrom\s+os\s+import\s+(?!path\b\s*(?:$|[;#]))/m.test(script)) return null;
+  const rest = script
+    .replace(/^(\s*import\s+)([\w., \t]+?)(?=\s*(;|$))/gm, (_line, head: string, names: string) => {
+      const kept = names.split(",").map((name) => name.trim()).filter((name) => name && name !== "os" && name !== "os.path");
+      return kept.length ? `${head}${kept.join(", ")}` : "";
+    })
+    .replace(/^(\s*)from\s+os(\.path)?\s+import\s+[\w, \t]+?(?=\s*(;|$))/gm, "$1")
+    .replace(OS_READS, "_os_read_");
+  return /\bos\b/.test(withoutStrings(rest)) ? null : rest;
+}
+
+/** The script with one-line string literals emptied, so a word inside a string isn't read as code. */
+function withoutStrings(script: string): string {
+  return script.replace(/(['"])(?:\\.|(?!\1)[^\\\n])*\1/g, '""');
+}
+
 function pythonReads(script: string, depth: number): boolean {
   if (script.length > MAX_LENGTH) return false;
+  if (/\bos\b/.test(withoutStrings(script))) {
+    const rest = withoutOsReads(script);
+    if (rest === null) return false;
+    script = rest;
+  }
   // A subprocess given a plain argv list, no shell, runs exactly that command; it may if the command only reads.
   if (/\bsubprocess\b/.test(script)) {
     const found = subprocessCalls(script);
@@ -703,16 +780,21 @@ function sqliteReads(sql: string): boolean {
 }
 
 function scriptText(stdin: Stdin | null): string | null {
-  if (stdin?.path !== undefined) return scriptReader?.(stdin.path) ?? null;
+  if (stdin?.path !== undefined) return readScript(stdin.path);
   if (!stdin || stdin.text === null) return null;
   return stdin.expands && /\$/.test(stdin.text) ? null : stdin.text;
 }
 
-export function readsOnly(command: string, depth = 0, stdin: Stdin | null = null): boolean {
+/**
+ * Whether a command only reads. `cwd` is the folder it runs in, so a script it
+ * names by a relative path (`bash x.sh`, `< x.sh`) can be read; scripts are only
+ * read for commands that run on this machine.
+ */
+export function readsOnly(command: string, depth = 0, stdin: Stdin | null = null, cwd: string | null = null, local = true): boolean {
   if (depth > MAX_DEPTH) return false;
   const commands = parse(command);
   if (!commands) return false;
-  const context: Context = { depth, stdin, safeVars: new Set(), files: new Map(), values: variableValues(commands), based: new Set() };
+  const context: Context = { depth, stdin, safeVars: new Set(), files: new Map(), values: variableValues(commands), based: new Set(), cwd, local };
   try {
     for (const entry of commands) checkCommand(entry, context);
     return true;
@@ -726,7 +808,7 @@ export function readsOnly(command: string, depth = 0, stdin: Stdin | null = null
 export function wordsReadOnly(words: readonly Word[], depth = 0): boolean {
   if (depth > MAX_DEPTH) return false;
   try {
-    const context: Context = { depth, stdin: null, safeVars: new Set(), files: new Map(), values: new Map(), based: new Set() };
+    const context: Context = { depth, stdin: null, safeVars: new Set(), files: new Map(), values: new Map(), based: new Set(), cwd: null, local: false };
     checkSubs(words, context);
     checkProgram(words, { text: "", expands: false }, context);
     return true;
@@ -746,10 +828,10 @@ function checkCommand(command: Command, context: Context): void {
   for (const redirect of command.redirects) {
     if (redirect.heredoc) stdin = { text: redirect.heredoc.body, expands: !redirect.heredoc.quoted };
     else if (redirect.op === "<<<") stdin = { text: exact(redirect.target!) ? `${redirect.target!.value}\n` : null, expands: false };
-    else if (redirect.op === "<" && exact(redirect.target!) && redirect.target!.value.startsWith("/")) stdin = { text: null, expands: false, path: redirect.target!.value };
+    else if (redirect.op === "<" && context.local && exact(redirect.target!) && joinPath(context.cwd, redirect.target!.value)) stdin = { text: null, expands: false, path: joinPath(context.cwd, redirect.target!.value)! };
     else if (redirect.op === "<" || redirect.op === "<&") stdin = { text: null, expands: false };
     else if (redirect.op === ">&" && /^(\d+|-)$/.test(redirect.target!.value)) continue;
-    else if (redirect.op === "<>" || !redirect.target!.literal || !writesTo(redirect.target!.value)) throw new Unsafe();
+    else if (redirect.op === "<>" || !redirect.target!.literal || !(DEVICES.has(redirect.target!.value) || scratchItem(redirect.target!.value, context))) throw new Unsafe();
   }
   for (const assign of command.assigns) {
     const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(assign.value)![0];
@@ -779,6 +861,10 @@ function checkCommand(command: Command, context: Context): void {
   checkProgram(command.words, stdin, context);
   // `cat > /tmp/check.py <<'EOF'` keeps the script, for when it's run.
   const program = base(command.words[0]!.value);
+  if (program === "cd" || program === "pushd" || program === "popd") {
+    const target = command.words[1];
+    context.cwd = command.unconditional && program !== "popd" && target && exact(target) ? joinPath(context.cwd, target.value) : null;
+  }
   const script = scriptText(stdin);
   if (script === null) return;
   const targets = program === "cat" && command.words.length === 1 ? command.redirects.filter((redirect) => redirect.op === ">" || redirect.op === ">|").map((redirect) => redirect.target!.value)
@@ -944,8 +1030,9 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
       return;
     }
     case "sshd":
-      // -T and -t test and print the configuration; without them sshd starts a server.
+      // -T and -t test and print the configuration, -V the version; without them sshd starts a server.
       allExact();
+      if (values.length === 1 && values[0] === "-V") return;
       if (!values.some((value) => value === "-T" || value === "-t") || values.some((value, i) => !/^(-T|-t|-G|-C|-f)$/.test(value) && !/^(-C|-f)$/.test(values[i - 1] ?? ""))) throw new Unsafe();
       return;
     case "crontab":
@@ -957,13 +1044,14 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
     case "kubectl": case "oc": {
       const inner = kubectlExecCommand(args);
       if (!inner || context.depth >= MAX_DEPTH) throw new Unsafe();
-      return checkProgram(inner, { text: null, expands: false }, { ...context, depth: context.depth + 1 });
+      return checkProgram(inner, { text: null, expands: false }, { ...context, depth: context.depth + 1, cwd: null, local: false });
     }
     case "systemctl": case "journalctl":
       allExact();
       if (!showsWith(program, ` ${values.join(" ")}`)) throw new Unsafe();
       return;
     case "curl": return checkCurl(args, context);
+    case "wget": return checkWget(args, context);
     case "sqlite3": return checkSqlite(args, stdin, context);
     case "openssl":
       allSafe();
@@ -976,7 +1064,7 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
       if ((sub === "plugin" || sub === "project" || sub === "script" || sub === "host") && (sub2 === "ls" || sub2 === "logs")) return;
       throw new Unsafe();
     }
-    case "rm": case "mkdir": case "touch": case "tee": case "cp": case "mv": return checkScratch(program, args);
+    case "rm": case "mkdir": case "touch": case "tee": case "cp": case "mv": return checkScratch(program, args, context);
     case "bash": case "sh": case "zsh": case "dash": case "ksh": return checkShell(args, stdin, context);
     case "ssh": return checkSsh(args, stdin, context);
     case "orb": return checkOrb(args, stdin, context);
@@ -1006,20 +1094,38 @@ function checkGit(args: readonly Word[], context: Context): void {
     if (!rest.some((value) => /^(--get|--get-all|--get-regexp|--list|-l)$/.test(value)) || rest.some((value) => /^--(unset|unset-all|add|replace-all|edit|rename-section|remove-section)$/.test(value))) throw new Unsafe();
     return;
   }
-  if ((sub === "branch" || sub === "tag") && (rest.some((value) => GIT_BRANCH_WRITES.has(value)) || rest.some((value) => !value.startsWith("-")))) throw new Unsafe();
+  if (sub === "branch" || sub === "tag") {
+    if (rest.some((value) => GIT_BRANCH_WRITES.has(value) || (sub === "tag" && /^-[asumFfe]/.test(value)))) throw new Unsafe();
+    // A word that isn't an option names a branch or tag to create, unless the command lists: `--list 'feat/*'`, `--contains HEAD`.
+    const lists = rest.some((value) => /^(-l|--list|-a|--all|-r|--remotes|--contains|--no-contains|--merged|--no-merged|--points-at)(=|$)/.test(value) || /^-[arvl]+$/.test(value) && /l/.test(value));
+    const takesValue = /^(--contains|--no-contains|--merged|--no-merged|--points-at|--sort|--format|--color|--column)$/;
+    const named = rest.filter((value, at) => !value.startsWith("-") && !takesValue.test(rest[at - 1] ?? ""));
+    if (named.length && !lists) throw new Unsafe();
+  }
   if (sub === "remote" && rest.length && !/^(-v|--verbose|show|get-url)$/.test(rest[0]!)) throw new Unsafe();
   if (sub === "fetch" && rest.some((value) => GIT_FETCH_WRITES.has(value) || value.includes(":") || value.startsWith("+"))) throw new Unsafe();
   if (sub === "reflog" && rest.some((value) => /^(expire|delete|drop)$/.test(value))) throw new Unsafe();
 }
 
-function checkDocker(program: string, args: readonly Word[], stdin: Stdin | null, context: Context): void {
-  // Global options (a remote host, a config folder) aren't read here.
-  if (args[0]?.value.startsWith("-")) throw new Unsafe();
+/** docker's options before the subcommand that pick a machine or change logging, and whether they take a value. */
+const DOCKER_GLOBAL = /^(--context|-c|--host|-H|--log-level|-l)$/;
+const DOCKER_GLOBAL_FLAG = /^(-D|--debug|--context=\S+|--host=\S+|--log-level=\S+)$/;
+
+function checkDocker(program: string, words: readonly Word[], stdin: Stdin | null, context: Context): void {
+  // `docker --context prod ps`: reading on another machine is still reading.
+  let start = 0;
+  while (start < words.length && words[start]!.value.startsWith("-")) {
+    if (!exact(words[start]!)) throw new Unsafe();
+    if (DOCKER_GLOBAL.test(words[start]!.value)) { if (!words[start + 1] || !exact(words[start + 1]!)) throw new Unsafe(); start += 2; continue; }
+    if (DOCKER_GLOBAL_FLAG.test(words[start]!.value)) { start++; continue; }
+    throw new Unsafe();
+  }
+  const args = words.slice(start);
   const inner = dockerExecCommand(program, args);
   if (inner) {
     if (context.depth >= MAX_DEPTH) throw new Unsafe();
     const interactive = args.some((arg) => /^-[a-zA-Z]*i|^--interactive$/.test(arg.value));
-    return checkProgram(inner, interactive ? stdin : { text: "", expands: false }, { ...context, depth: context.depth + 1 });
+    return checkProgram(inner, interactive ? stdin : { text: "", expands: false }, { ...context, depth: context.depth + 1, cwd: null, local: false });
   }
   const values = args.map((arg) => arg.value);
   const [sub, sub2] = program === "docker-compose" ? ["compose", values[0]] : [values[0], values[1]];
@@ -1126,6 +1232,37 @@ function checkCurl(args: readonly Word[], context: Context): void {
   }
 }
 
+/** wget that only fetches to stdout or scratch: `wget -qO- url`. */
+function checkWget(args: readonly Word[], context: Context): void {
+  if (!args.every((arg) => argSafe(arg, context))) throw new Unsafe();
+  const values = args.map((arg) => arg.value);
+  let output: string | null = null;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]!;
+    if (value.startsWith("--")) {
+      const [flag, inline] = value.split(/=(.*)/s);
+      if (flag === "--output-document") { output = inline ?? values[++i] ?? ""; continue; }
+      if (flag === "--method" && /^(GET|HEAD)$/i.test(inline ?? values[i + 1] ?? "")) { if (inline === undefined) i++; continue; }
+      if (/^--(quiet|no-verbose|verbose|spider|server-response|no-check-certificate|timeout|tries|wait|header|user-agent|max-redirect|https-only|inet4-only|inet6-only|show-progress|progress|no-hsts|retry-connrefused|read-timeout|connect-timeout|dns-timeout|compression)$/.test(flag!)) {
+        if (inline === undefined && /^--(timeout|tries|wait|header|user-agent|max-redirect|progress|read-timeout|connect-timeout|dns-timeout|compression)$/.test(flag!)) i++;
+        continue;
+      }
+      throw new Unsafe();
+    }
+    if (value.startsWith("-") && value.length > 1) {
+      for (let at = 1; at < value.length; at++) {
+        const flag = value[at]!;
+        if (flag === "O") { output = value.slice(at + 1) || (values[++i] ?? ""); break; }
+        if (flag === "T" || flag === "t" || flag === "U" || flag === "e") { if (at === value.length - 1) i++; break; }
+        if (!"qvnS46".includes(flag)) throw new Unsafe();
+      }
+      continue;
+    }
+  }
+  // Without -O, wget saves the page in the current folder.
+  if (output === null || !writesTo(output)) throw new Unsafe();
+}
+
 function checkSqlite(args: readonly Word[], stdin: Stdin | null, context: Context): void {
   if (!args.every((arg) => argSafe(arg, context))) throw new Unsafe();
   const values = args.map((arg) => arg.value);
@@ -1154,6 +1291,15 @@ function checkSqlite(args: readonly Word[], stdin: Stdin | null, context: Contex
   if (!sql.every(sqliteReads)) throw new Unsafe();
 }
 
+/** A script a command names by path: one this command wrote, or a local file the server reads. */
+function namedScript(word: Word, context: Context): string | null {
+  if (!word.literal) return null;
+  const written = context.files.get(word.value);
+  if (written !== undefined) return written;
+  const path = context.local ? joinPath(context.cwd, word.value) : null;
+  return path ? readScript(path) : null;
+}
+
 function checkPython(args: readonly Word[], stdin: Stdin | null, context: Context): void {
   const values = args.map((arg) => arg.value);
   let i = 0;
@@ -1171,8 +1317,8 @@ function checkPython(args: readonly Word[], stdin: Stdin | null, context: Contex
   } else if (mode === "-" || mode === undefined) {
     script = scriptText(stdin);
   } else {
-    // A script file is only known when this command wrote it.
-    script = mode !== undefined && args[i]!.literal ? (context.files.get(mode) ?? null) : null;
+    // A script file is known when this command wrote it, or the server can read it.
+    script = mode !== undefined ? namedScript(args[i]!, context) : null;
   }
   if (script === null || !pythonReads(script, context.depth)) throw new Unsafe();
 }
@@ -1194,15 +1340,15 @@ function checkShell(args: readonly Word[], stdin: Stdin | null, context: Context
     if (value === "--") { i++; break; }
     break;
   }
-  if (command !== null) { if (!readsOnly(command, context.depth + 1, stdin)) throw new Unsafe(); return; }
-  // A script file is only known when this command wrote it; without one the shell reads its script from stdin.
+  if (command !== null) { if (!readsOnly(command, context.depth + 1, stdin, context.cwd, context.local)) throw new Unsafe(); return; }
+  // A script file is known when this command wrote it, or the server can read it; without one the shell reads its script from stdin.
   if (i < values.length && !fromStdin) {
-    const written = args[i]!.literal ? context.files.get(values[i]!) : undefined;
-    if (written === undefined || !readsOnly(written, context.depth + 1, null)) throw new Unsafe();
+    const written = namedScript(args[i]!, context);
+    if (written === null || !readsOnly(written, context.depth + 1, null, context.cwd, context.local)) throw new Unsafe();
     return;
   }
   const script = scriptText(stdin);
-  if (script === null || !readsOnly(script, context.depth + 1, null)) throw new Unsafe();
+  if (script === null || !readsOnly(script, context.depth + 1, null, context.cwd, context.local)) throw new Unsafe();
 }
 
 /** ssh options that take a value. */
@@ -1215,7 +1361,7 @@ const SSH_SAFE_OPTIONS = /^\s*(BatchMode|ConnectTimeout|ConnectionAttempts|Serve
  * read with confidence: tunnels, control commands, a config file, options
  * that run local commands, or options this doesn't know.
  */
-function sshCommandWords(args: readonly Word[]): { host: Word; command: Word[] } | null {
+export function sshCommandWords(args: readonly Word[]): { host: Word; command: Word[] } | null {
   let host: Word | null = null;
   let i = 0;
   while (i < args.length) {
@@ -1252,16 +1398,19 @@ function checkRemote(words: readonly Word[], stdin: Stdin | null, context: Conte
   // The remote shell parses the joined words again; anything this side would expand first can't be known.
   if (!words.every(exact)) throw new Unsafe();
   const remote = words.map((word) => word.value).join(" ");
+  // Files the remote script names are the other machine's, so none are read here.
   if (remote.trim()) {
-    if (!readsOnly(remote, context.depth + 1, stdin)) throw new Unsafe();
+    if (!readsOnly(remote, context.depth + 1, stdin, null, false)) throw new Unsafe();
     return;
   }
   // No command: the remote login shell runs what comes on stdin.
   const script = scriptText(stdin);
-  if (script === null || !readsOnly(script, context.depth + 1, null)) throw new Unsafe();
+  if (script === null || !readsOnly(script, context.depth + 1, null, null, false)) throw new Unsafe();
 }
 
 function checkSsh(args: readonly Word[], stdin: Stdin | null, context: Context): void {
+  // -G prints the configuration it would use and connects nowhere.
+  if (args.length === 2 && args[0]!.value === "-G" && args.every(exact)) return;
   const parsed = sshCommandWords(args);
   if (!parsed) throw new Unsafe();
   checkRemote(parsed.command, args.some((arg) => exact(arg) && /^-[^-]*n/.test(arg.value) && !arg.value.startsWith("--")) ? { text: "", expands: false } : stdin, context);
@@ -1286,15 +1435,15 @@ function checkOrb(args: readonly Word[], stdin: Stdin | null, context: Context):
   else if (i === 0 && ORB_CHANGES.test(first)) throw new Unsafe();
   // No command starts an interactive shell.
   if (i >= args.length || context.depth >= MAX_DEPTH) throw new Unsafe();
-  checkProgram(args.slice(i), stdin, { ...context, depth: context.depth + 1 });
+  checkProgram(args.slice(i), stdin, { ...context, depth: context.depth + 1, cwd: null, local: false });
 }
 
 /** Scratch work: creating, copying into and removing named items in the temp folders. */
-function checkScratch(program: string, args: readonly Word[]): void {
+function checkScratch(program: string, args: readonly Word[], context: Context): void {
   if (!args.every(exact)) throw new Unsafe();
   const plain = args.map((arg) => arg.value).filter((value) => !value.startsWith("-"));
   if (!plain.length) throw new Unsafe();
   const written = program === "cp" ? plain.slice(-1) : plain;
   if ((program === "cp" || program === "mv") && plain.length < 2) throw new Unsafe();
-  if (!written.every(isTempItem)) throw new Unsafe();
+  if (!written.every((path) => scratchItem(path, context))) throw new Unsafe();
 }

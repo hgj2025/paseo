@@ -1,0 +1,1690 @@
+import { approvalPolicy } from "./approval-policy";
+import { isTempItem } from "./command-safety";
+import { scriptEffects, sqlKind } from "./script-effects";
+import {
+  awkEffects,
+  base,
+  type Command,
+  dockerExecCommand,
+  exact,
+  joinPath,
+  kubectlExecCommand,
+  parse,
+  readScript,
+  readsOnly,
+  sedEffects,
+  sedScripts,
+  sshCommandWords,
+  type Word,
+} from "./shell-read-only";
+
+// What a command changes, judged by one principle: inside the workspace (a
+// worker's worktree, the bot's working folder, scratch in the temp folders)
+// anything goes; outside it, deleting asks, and so do releases. Writing outside
+// without deleting is its own kind, which ASK_OUTSIDE_WRITES (approval-policy.ts)
+// turns into a question or not. A command that hides what it runs is "unclear".
+//
+// The command is parsed the way bash parses it (shell-read-only.ts) and each
+// program's arguments are read for the paths and services they touch. Paths
+// are taken strictly: through `cd`, `..`, `~`, variables the script set, globs
+// and (on the server, see setPathProbe) symlinks; a path that can't be pinned
+// down counts as outside. Heredoc bodies are only read when something runs
+// them, by whatever runs them: a shell, Python, Node or an SQL client.
+
+export type EffectKind = "delete" | "write" | "release" | "unclear";
+
+export interface Effect {
+  kind: EffectKind;
+  reason: string;
+}
+
+export interface Workspace {
+  /** Folders whose contents may be changed and deleted without asking. */
+  roots: readonly string[];
+  /** Files outside the roots that may be edited, though not deleted or copied over: memory notes. */
+  editable?: (path: string) => boolean;
+  home?: string | null;
+  /** Folders outside the roots that this chat leaves alone even when other writes outside go through: a worker's project checkout. */
+  guarded?: readonly string[];
+}
+
+/** The file system, for the server: the client and the tests go by the words alone. */
+export interface PathProbe {
+  /** The path with every symlink resolved, as far as it exists. */
+  real(path: string): string;
+  /** What's at the path, or null when it can't be looked at. */
+  kind(path: string): "file" | "dir" | "missing" | null;
+  /** The names in a folder, or null. */
+  list(dir: string): string[] | null;
+}
+
+let probe: PathProbe | null = null;
+
+export function setPathProbe(next: PathProbe | null): void {
+  probe = next;
+}
+
+const MAX_DEPTH = 5;
+const MAX_MATCHES = 2_000;
+const REMOTE_TEMP_ITEM = /^\/(tmp|var\/tmp)(\/[\w.@%+=:,-]+)+\/?$/;
+const DEV = /^\/dev\/(null|stdout|stderr|stdin|tty|zero|random|urandom|fd\/\d+)$/;
+/** Words that name a release: `make deploy`, `./release.sh`, `fly deploy`. */
+const RELEASE_WORD = /^(deploy|release|publish|rollback|roll-back|promote|ship)([-_:.]|$)/i;
+const PROTECTED_BRANCH = /^(refs\/heads\/)?(main|master|trunk|release\S*|prod\S*|production)$/;
+const REMOTE_PATH = /^(rsync:\/\/|(?![./~])[^\s/:]+:)/;
+
+const BUILT = "runs a command built at run time";
+const NAMED = "runs a program named by a variable or command output";
+const CHOSEN = "runs a command of the bot's choosing through another program";
+
+/** Variables whose value a program runs as a command, or loads as code. */
+const EXEC_VARIABLE = /^(GIT_\w*(PAGER|EDITOR|ASKPASS|EXTERNAL_DIFF|PROXY_COMMAND|SSH|SSH_COMMAND)|GIT_CONFIG_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)|PAGER|MANPAGER|EDITOR|VISUAL|SSH_ASKPASS|SUDO_ASKPASS|LESSOPEN|LESSCLOSE|BASH_ENV|ENV|PROMPT_COMMAND|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|RSYNC_RSH)$/;
+const PLAIN_PROGRAM = /^(cat|true|false|:|less( -[A-Za-z]+)*|more|vi|vim|nvim|nano|code( --wait)?)?$/;
+const GIT_EXEC_KEYS = /^(core\.(pager|editor|fsmonitor|hookspath|sshcommand|askpass|gitproxy)|alias\.|diff\.external|sequence\.editor|gpg\.\w*program|credential\.helper|uploadpack\.|receivepack\.|.*\.(textconv|command|cmd|clean|smudge|process|driver|helper|program|tool)$)/i;
+/** Paths a program word may start with when they come from the environment. */
+const KNOWN_PATH = /^\$\{?(HOME|PWD|TMPDIR|VIRTUAL_ENV|PASEO_HOME)\}?\/[^$]*$/;
+
+/** A word as a program gets it: the values it can stand for, or null when they can't be known. */
+interface Arg {
+  value: string;
+  texts: string[] | null;
+  glob: boolean;
+}
+
+type Stdin = { kind: "none" } | { kind: "pipe" } | { kind: "text"; text: string | null; expands: boolean } | { kind: "file"; arg: Arg };
+
+interface Ctx {
+  ws: Workspace;
+  /** Where the commands run when it isn't here: "another machine", "a container". */
+  remote: string | null;
+  /** The folders the command can be in; null when not known. */
+  cwds: string[] | null;
+  depth: number;
+  /** Scripts this command wrote, by absolute path. */
+  files: Map<string, string>;
+  /** Every plain value the script gave a variable; null when it was set some other way. */
+  vars: Map<string, string[] | null>;
+  out: Effect[];
+}
+
+/** What a shell command changes outside the workspace, run in `cwd`. */
+export function commandEffects(command: string, ws: Workspace, cwd: string | null): Effect[] {
+  const ctx: Ctx = { ws, remote: null, cwds: cwd ? [cwd] : null, depth: 0, files: new Map(), vars: new Map(), out: [] };
+  walk(command, ctx);
+  return ctx.out;
+}
+
+/** Whether an absolute path, as written, may be written to inside the workspace (symlinks followed). */
+/** What writing a file does, as an editing tool would: "overwrite" replaces it (Write), "edit" changes it in place. */
+export function fileEdit(path: string, how: "overwrite" | "edit", ws: Workspace): Effect[] {
+  const ctx: Ctx = { ws, remote: null, cwds: ["/"], depth: 0, files: new Map(), vars: new Map(), out: [] };
+  change(ctx, how, literal(path), how === "overwrite" ? "writes over" : "edits");
+  return ctx.out;
+}
+
+export function writesInside(path: string, ws: Workspace): boolean {
+  return inside(physical(path, true), { ws, remote: null }, "write");
+}
+
+function add(ctx: Ctx, kind: EffectKind, reason: string): void {
+  ctx.out.push({ kind, reason: ctx.remote && !reason.endsWith(ctx.remote) ? `${reason} on ${ctx.remote}` : reason });
+}
+
+function child(ctx: Ctx, patch: Partial<Ctx> = {}): Ctx {
+  return { ...ctx, depth: ctx.depth + 1, ...patch };
+}
+
+function walk(text: string, ctx: Ctx): void {
+  if (ctx.depth > MAX_DEPTH) return add(ctx, "unclear", "runs commands nested too deep to read");
+  const commands = parse(text);
+  if (!commands) return fallback(text, ctx);
+  for (const command of commands) simple(command, ctx);
+}
+
+/** Commands on another machine or in a container: whatever they change is outside the workspace. */
+function walkRemote(text: string, ctx: Ctx, where: string): void {
+  const remote = child(ctx, { remote: where, cwds: null, files: new Map(), vars: new Map(), out: [] });
+  walk(text, remote);
+  ctx.out.push(...remote.out);
+  if (!remote.out.length && !readsOnly(text, 1, null, null, false)) add(ctx, "write", `changes something on ${where}`);
+}
+
+// ---------------------------------------------------------------------------
+// Words and paths.
+
+function literal(value: string): Arg {
+  return { value, texts: [value], glob: false };
+}
+
+function unknown(value = "$?"): Arg {
+  return { value, texts: null, glob: false };
+}
+
+function argOf(word: Word, ctx: Ctx): Arg {
+  if (exact(word)) return literal(word.value);
+  if (word.subs.length) return substituted(word, ctx);
+  let value = word.value;
+  if (!word.literal && value.startsWith("~") && (value.length === 1 || value[1] === "/")) {
+    if (!ctx.ws.home || ctx.remote) return unknown(word.value);
+    value = `${ctx.ws.home}${value.slice(1)}`;
+  }
+  const texts = expandVariables(value, ctx);
+  return { value: word.value, texts, glob: /[*?[]|\{[^}]*(,|\.\.)[^}]*\}/.test(value) };
+}
+
+/** A word with `$(…)` in it, known when each one prints a name this can work out. */
+function substituted(word: Word, ctx: Ctx): Arg {
+  const parts = word.value.split("$(…)");
+  if (parts.length !== word.subs.length + 1 || /^~/.test(word.value)) return unknown(word.value);
+  let results = [""];
+  for (let i = 0; i < parts.length; i++) {
+    const texts = expandVariables(parts[i]!, ctx);
+    if (!texts) return unknown(word.value);
+    results = [...new Set(results.flatMap((result) => texts.map((text) => result + text)))];
+    if (i < word.subs.length) {
+      const out = printed(word.subs[i]!, ctx);
+      // Unquoted, what it prints is split at spaces and globbed.
+      if (!out || out.some((text) => /[*?[\]]/.test(text) || (word.splits && /\s/.test(text)))) return unknown(word.value);
+      results = [...new Set(results.flatMap((result) => out.map((text) => result + text)))];
+    }
+    if (results.length > 16) return unknown(word.value);
+  }
+  return { value: word.value, texts: results, glob: /[*?[]|\{[^}]*(,|\.\.)[^}]*\}/.test(parts.join("")) };
+}
+
+/** What `$(basename x)`, `$(dirname x)` or `$(date +%Y%m%d)` prints; `date` gives zeros in place of its fields, which can't add a slash or a space. */
+function printed(commands: readonly Command[], ctx: Ctx): string[] | null {
+  const command = commands.length === 1 ? commands[0]! : null;
+  if (!command || command.assigns.length || command.redirects.length || command.piped) return null;
+  const [head, ...words] = command.words;
+  if (!head || !exact(head)) return null;
+  const args = words.map((word) => argOf(word, ctx));
+  // A new folder or file in the temp folders, named at random: `$(mktemp -d)`.
+  if (head.value === "mktemp" && args.every((arg) => /^-[dqu]+$/.test(arg.value) || (!arg.value.startsWith("-") && /^[\w.-]*X{3,}[\w.-]*$/.test(arg.value)))) return ["/tmp/tmp.0000000000"];
+  if (args.some((arg) => !arg.texts || arg.glob || arg.value.startsWith("-"))) return null;
+  if (head.value === "date") {
+    const format = args.length === 1 && args[0]!.texts!.length === 1 ? args[0]!.texts![0]! : null;
+    if (!format || !/^\+(%[YmdHMSjsuyIpbBaAhFTRzZVGgUWN%]|[A-Za-z0-9_.:-])*$/.test(format)) return null;
+    return [format.slice(1).replace(/%./g, "0")];
+  }
+  if (head.value === "basename" && (args.length === 1 || args.length === 2)) {
+    const suffixes = args[1]?.texts ?? [""];
+    return unique(args[0]!.texts!.flatMap((text) => suffixes.map((suffix) => {
+      const trimmed = text.replace(/\/+$/, "");
+      if (!trimmed) return text ? "/" : "";
+      const name = trimmed.slice(trimmed.lastIndexOf("/") + 1);
+      return suffix && name !== suffix && name.endsWith(suffix) ? name.slice(0, -suffix.length) : name;
+    })));
+  }
+  if (head.value === "dirname" && args.length === 1) {
+    return unique(args[0]!.texts!.map((text) => {
+      const trimmed = text.replace(/\/+$/, "");
+      if (!trimmed) return text ? "/" : ".";
+      const at = trimmed.lastIndexOf("/");
+      return at < 0 ? "." : trimmed.slice(0, at).replace(/\/+$/, "") || "/";
+    }));
+  }
+  return null;
+}
+
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
+/** Every value `$NAME` and `${NAME}` in a word can stand for; null when one of them can't be known. */
+function expandVariables(value: string, ctx: Ctx): string[] | null {
+  let results = [""];
+  let rest = value;
+  for (;;) {
+    const at = rest.indexOf("$");
+    if (at < 0) return results.map((result) => result + rest);
+    const head = rest.slice(0, at);
+    const match = /^\$(?:\{([A-Za-z_]\w*)(?:(%%|%|##|#)([^{}$`/]*))?\}|([A-Za-z_]\w*))/.exec(rest.slice(at));
+    if (!match) return null;
+    const found = variable((match[1] ?? match[4])!, ctx);
+    if (!found) return null;
+    // `${h%%:*}`, `${f#./}`: the value with a pattern taken off one end.
+    const values = match[2] ? found.map((value) => trimmed(value, match[2]!, match[3]!)) : found;
+    results = results.flatMap((result) => values.map((item) => result + head + item));
+    if (results.length > 16) return null;
+    rest = rest.slice(at + match[0].length);
+  }
+}
+
+/** `${v%pat}`, `${v%%pat}`, `${v#pat}`, `${v##pat}` with a glob of `*` and `?`: the shortest or longest match taken off one end. */
+function trimmed(value: string, operator: string, pattern: string): string {
+  const matches = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+  const cuts = [...Array(value.length + 1).keys()];
+  if (operator === "%" || operator === "%%") {
+    const at = (operator === "%" ? cuts.reverse() : cuts).find((i) => matches.test(value.slice(i)));
+    return at === undefined ? value : value.slice(0, at);
+  }
+  const at = (operator === "#" ? cuts : cuts.reverse()).find((i) => matches.test(value.slice(0, i)));
+  return at === undefined ? value : value.slice(at);
+}
+
+function variable(name: string, ctx: Ctx): string[] | null {
+  const set = ctx.vars.get(name);
+  if (set !== undefined) return set;
+  if (ctx.remote) return null;
+  if (name === "HOME") return ctx.ws.home ? [ctx.ws.home] : null;
+  if (name === "TMPDIR") return ["/tmp"];
+  if (name === "PWD") return ctx.cwds;
+  return null;
+}
+
+/** `a{b,c}d` as `abd` and `acd`; a range like `{1..3}` becomes a glob. */
+function expandBraces(text: string): string[] | null {
+  const match = /\{([^{}]*)\}/.exec(text);
+  if (!match || !/,|\.\./.test(match[1]!)) return [text];
+  const options = match[1]!.includes(",") ? match[1]!.split(",") : ["*"];
+  const out = options.flatMap((option) => expandBraces(text.slice(0, match.index) + option + text.slice(match.index + match[0].length)) ?? []);
+  return out.length > 64 ? null : out;
+}
+
+function normalize(path: string): string {
+  return joinPath("/", path)!;
+}
+
+/** The path the file system would reach: each symlink on the way resolved, and the last one too when `followLast`. */
+function physical(path: string, followLast: boolean): string {
+  if (!probe) return normalize(path);
+  const segments = path.split("/").filter((segment) => segment && segment !== ".");
+  let current = "/";
+  segments.forEach((segment, i) => {
+    if (segment === "..") { current = current === "/" ? "/" : current.slice(0, current.lastIndexOf("/")) || "/"; return; }
+    const next = current === "/" ? `/${segment}` : `${current}/${segment}`;
+    current = i < segments.length - 1 || followLast ? probe!.real(next) : next;
+  });
+  return current;
+}
+
+function globPattern(segment: string): RegExp {
+  let source = "";
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (ch === "*") source += "[^/]*";
+    else if (ch === "?") source += "[^/]";
+    else if (ch === "[") {
+      const end = segment.indexOf("]", i + 1);
+      if (end < 0) { source += "\\["; continue; }
+      source += `[${segment.slice(i + 1, end).replace(/^!/, "^").replace(/\\/g, "\\\\")}]`;
+      i = end;
+    } else source += ch.replace(/[.+^${}()|\\]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`);
+}
+
+/** What a glob matches; without the file system, a stand-in under its fixed part. Null when it reaches anywhere. */
+function expandGlob(path: string, mode: "entry" | "follow"): string[] | null {
+  const segments = path.split("/").filter(Boolean);
+  const first = segments.findIndex((segment) => /[*?[]/.test(segment));
+  if (first < 0) return [physical(path, mode === "follow" || path.endsWith("/"))];
+  if (segments.slice(first).includes("..")) return null;
+  if (!probe) return [`${normalize(`/${segments.slice(0, first).join("/")}`)}/${segments.slice(first).join("/")}`.replace(/\/+/g, "/")];
+  let found = [physical(`/${segments.slice(0, first).join("/")}`, true)];
+  for (let i = first; i < segments.length; i++) {
+    const segment = segments[i]!;
+    const last = i === segments.length - 1;
+    const follow = !last || mode === "follow" || path.endsWith("/");
+    if (!/[*?[]/.test(segment)) {
+      found = found.map((dir) => physical(`${dir}/${segment}`, follow));
+      continue;
+    }
+    const pattern = globPattern(segment);
+    const next: string[] = [];
+    for (const dir of found) {
+      const names = probe.list(dir);
+      if (names === null) continue;
+      for (const name of names) {
+        if (name.startsWith(".") && !segment.startsWith(".")) continue;
+        if (pattern.test(name)) next.push(follow ? probe.real(`${dir}/${name}`) : `${dir}/${name}`);
+      }
+      if (next.length > MAX_MATCHES) return null;
+    }
+    found = next;
+  }
+  return found;
+}
+
+/** Where a word points: every place it can, or null when that can't be known. */
+function locate(arg: Arg, ctx: Ctx, mode: "entry" | "follow"): string[] | null {
+  if (!arg.texts) return null;
+  const out: string[] = [];
+  for (const text of arg.texts) {
+    if (!text) return null;
+    const starts = text.startsWith("/") ? ["/"] : ctx.cwds;
+    if (!starts) return null;
+    for (const start of starts) {
+      const absolute = text.startsWith("/") ? text : `${start}/${text}`;
+      if (ctx.remote) { out.push(normalize(absolute)); continue; }
+      for (const option of expandBraces(absolute) ?? [null]) {
+        if (option === null) return null;
+        const matches = arg.glob ? expandGlob(option, mode) : [physical(option, mode === "follow" || option.endsWith("/"))];
+        if (!matches) return null;
+        out.push(...matches);
+      }
+    }
+  }
+  return out;
+}
+
+function withinFolder(parent: string, path: string): boolean {
+  const root = parent.replace(/\/+$/, "") || "/";
+  return path === root || path.startsWith(root === "/" ? "/" : `${root}/`);
+}
+
+/** Whether a resolved path is in the workspace. A root itself can be written, not deleted. */
+function inside(path: string, ctx: Pick<Ctx, "ws" | "remote">, how: "remove" | "write" | "replace"): boolean {
+  // Over there, a named item under /tmp or /var/tmp; the path is already normalized, so `/tmp/../etc` is /etc.
+  if (ctx.remote) return approvalPolicy.remoteTmpIsScratch && REMOTE_TEMP_ITEM.test(path);
+  if (isTempItem(path)) return true;
+  for (const root of ctx.ws.roots) {
+    const real = physical(root, true);
+    if (withinFolder(real, path) && (path !== real || how !== "remove")) return true;
+  }
+  return how === "write" && (ctx.ws.editable?.(path) ?? false);
+}
+
+type Change = "remove" | "overwrite" | "replace" | "edit" | "move";
+
+/**
+ * A change to a path. "overwrite" is a redirect or an in-place rewrite,
+ * "replace" a copy or move landing on it (never allowed on memory notes),
+ * "edit" an append or a change in place, "move" taking a file away to put it elsewhere.
+ */
+function change(ctx: Ctx, how: Change, arg: Arg, what = ""): void {
+  if (arg.texts?.every((text) => DEV.test(text))) return;
+  const paths = locate(arg, ctx, how === "remove" || how === "move" ? "entry" : "follow");
+  const label = what || { remove: "deletes", overwrite: "overwrites", replace: "copies over", edit: "changes", move: "moves" }[how];
+  if (!paths) {
+    add(ctx, how === "remove" || how === "overwrite" || how === "replace" ? "delete" : "write", `${label} a path it can't pin down (${arg.value})`);
+    return;
+  }
+  for (const path of paths) {
+    if (DEV.test(path)) continue;
+    if (inside(path, ctx, how === "remove" ? "remove" : how === "replace" || how === "move" ? "replace" : "write")) continue;
+    // A write that would go through still asks in a checkout this chat leaves alone.
+    const write = (reason: string) => (!ctx.remote && ctx.ws.guarded?.some((folder) => withinFolder(physical(folder, true), path)) ? add(ctx, "unclear", `${reason}, in the project's own checkout, which workers leave to their worktrees`) : add(ctx, "write", reason));
+    if (how === "remove") add(ctx, "delete", `${label} ${path}`);
+    else if (how === "overwrite" || how === "replace") {
+      // Over there nothing can be looked at; a file changed on another machine is a write.
+      const kind = ctx.remote ? "write" : (probe?.kind(path) ?? null);
+      if (kind === "missing" || kind === "write") write(`writes ${path}`);
+      else if (kind === "dir") write(`writes into ${path}`);
+      else add(ctx, "delete", `${label} ${path}`);
+    } else write(`${label} ${path}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Commands.
+
+function simple(command: Command, ctx: Ctx): void {
+  const words = [...command.assigns, ...command.words, ...command.redirects.flatMap((redirect) => (redirect.target ? [redirect.target] : []))];
+  for (const word of words) for (const sub of word.subs) for (const inner of sub) simple(inner, child(ctx));
+  for (const assign of command.assigns) {
+    const [, name, operator, value] = /^([A-Za-z_]\w*)(\+?=)(.*)$/s.exec(assign.value) ?? [];
+    if (!name) continue;
+    if (EXEC_VARIABLE.test(name) && (/^(LD_|DYLD_)/.test(name) ? Boolean(value) : !(exact(assign) && PLAIN_PROGRAM.test(value!)))) add(ctx, "unclear", CHOSEN);
+    if (command.words.length) continue;
+    const known = exact(assign) && operator === "=" ? [value!] : (argOf(assign, ctx).texts?.map((text) => text.slice(text.indexOf("=") + 1)) ?? null);
+    if (!known || operator === "+=") ctx.vars.set(name, null);
+    else if (command.unconditional) ctx.vars.set(name, known);
+    else {
+      const before = ctx.vars.get(name);
+      ctx.vars.set(name, before ? [...new Set([...before, ...known])] : null);
+    }
+  }
+  let stdin: Stdin = command.piped ? { kind: "pipe" } : { kind: "none" };
+  for (const redirect of command.redirects) {
+    const target = redirect.target;
+    if (redirect.heredoc) stdin = { kind: "text", text: redirect.heredoc.body, expands: !redirect.heredoc.quoted };
+    else if (redirect.op === "<<<") stdin = { kind: "text", text: exact(target!) ? `${target!.value}\n` : null, expands: false };
+    else if (redirect.op === "<") stdin = { kind: "file", arg: argOf(target!, ctx) };
+    else if (redirect.op === "<&") stdin = { kind: "pipe" };
+    else if (redirect.op === ">&" && /^(\d+|-)$/.test(target!.value)) continue;
+    else if (redirect.op === ">>" || redirect.op === "&>>") change(ctx, "edit", argOf(target!, ctx), "appends to");
+    else change(ctx, "overwrite", argOf(target!, ctx), "writes over");
+  }
+  if (!command.words.length) return;
+  const head = command.words[0]!;
+  const rest = command.words.slice(1).map((word) => argOf(word, ctx));
+  // `for f in a b`: the loop's variable takes each word in turn.
+  if (exact(head) && head.value === "for") {
+    const name = rest[0]?.value ?? "";
+    const items = rest[1]?.value === "in" ? rest.slice(2) : [];
+    if (/^[A-Za-z_]\w*$/.test(name)) ctx.vars.set(name, items.length && items.every((item) => item.texts && !item.glob) ? [...new Set(items.flatMap((item) => item.texts!))] : null);
+    return;
+  }
+  // `cat > /tmp/run.py <<'EOF'` keeps the script, for when it's run.
+  if (exact(head) && base(head.value) === "cat" && !rest.length) {
+    const script = stdinScript(stdin, ctx);
+    for (const redirect of command.redirects) if (redirect.op === ">" || redirect.op === ">|") rememberScript(argOf(redirect.target!, ctx), script, ctx);
+  }
+  if (!exact(head)) {
+    const ref = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))$/.exec(head.value);
+    const values = ref && !head.subs.length ? ctx.vars.get((ref[1] ?? ref[2])!) : undefined;
+    if (values) {
+      // `$SUDO cmd`, where the script set SUDO to plain words: checked for each.
+      for (const value of values) {
+        const words = value.split(" ").filter(Boolean).map(literal);
+        if (words.length + rest.length) run([...words, ...rest], stdin, ctx);
+      }
+      return;
+    }
+    // `"$HOME/.local/bin/tool"`: a path the environment sets, to a program named in full.
+    if (head.splits || head.subs.length || !KNOWN_PATH.test(head.value)) return add(ctx, "unclear", NAMED);
+    run([literal(argOf(head, ctx).texts?.[0] ?? head.value), ...rest], stdin, ctx);
+  } else run([literal(head.value), ...rest], stdin, ctx);
+  if (base(head.value) === "cd" || base(head.value) === "pushd" || base(head.value) === "popd") moveTo(command, rest, ctx);
+}
+
+function moveTo(command: Command, args: readonly Arg[], ctx: Ctx): void {
+  const program = base(command.words[0]!.value);
+  const target = args.find((arg) => !arg.value.startsWith("-"));
+  let next: string[] | null;
+  if (program === "popd") next = null;
+  else if (!target) next = ctx.ws.home && !ctx.remote ? [ctx.ws.home] : null;
+  else next = target.texts && !target.glob && ctx.cwds ? target.texts.flatMap((text) => ctx.cwds!.map((cwd) => joinPath(cwd, text)!)) : target.texts?.every((text) => text.startsWith("/")) ? target.texts.map(normalize) : null;
+  // A cd that may not run (in a group, after && or ||) leaves either folder possible.
+  if (!next) ctx.cwds = null;
+  else if (command.unconditional) ctx.cwds = next;
+  else ctx.cwds = ctx.cwds ? [...new Set([...ctx.cwds, ...next])] : null;
+}
+
+/** The script on stdin: undefined for none, null when it can't be read. */
+function stdinScript(stdin: Stdin, ctx: Ctx): string | null | undefined {
+  if (stdin.kind === "none") return undefined;
+  if (stdin.kind === "pipe") return null;
+  if (stdin.kind === "text") {
+    if (stdin.text === null) return null;
+    if (!stdin.expands || !/\$/.test(stdin.text)) return stdin.text;
+    // An unquoted heredoc: the shell fills in its variables first, so the script is what they come to.
+    const expanded = expandVariables(stdin.text.replace(/\$\(\([^)]*\)\)/g, "0"), ctx);
+    return expanded?.length === 1 ? expanded[0]! : null;
+  }
+  if (ctx.remote) return null;
+  const paths = locate(stdin.arg, ctx, "follow");
+  if (!paths || paths.length !== 1) return null;
+  return ctx.files.get(paths[0]!) ?? readScript(paths[0]!);
+}
+
+/** A script named by argument: one this command wrote, or a local file the server reads; null when neither. */
+function namedScript(arg: Arg, ctx: Ctx): string | null {
+  if (ctx.remote) return null;
+  const paths = locate(arg, ctx, "follow");
+  if (!paths || paths.length !== 1) return null;
+  return ctx.files.get(paths[0]!) ?? readScript(paths[0]!);
+}
+
+/** Splits arguments into options and the rest; `valued` names the options that take the next word. */
+function operands(args: readonly Arg[], valued: RegExp | null = null): Arg[] {
+  const out: Arg[] = [];
+  let options = true;
+  for (let i = 0; i < args.length; i++) {
+    const value = args[i]!.value;
+    if (options && value === "--") { options = false; continue; }
+    if (options && value.startsWith("-") && value.length > 1) {
+      if (valued?.test(value)) i++;
+      continue;
+    }
+    out.push(args[i]!);
+  }
+  return out;
+}
+
+function option(args: readonly Arg[], names: RegExp): Arg | null | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const value = args[i]!.value;
+    const inline = /^(--[\w-]+)=(.*)$/s.exec(value);
+    if (inline && names.test(inline[1]!)) return literal(inline[2]!);
+    if (names.test(value)) return args[i + 1] ?? null;
+  }
+  return undefined;
+}
+
+function has(args: readonly Arg[], pattern: RegExp): boolean {
+  return args.some((arg) => pattern.test(arg.value));
+}
+
+/** An argv as one shell command again; words that can't be known stay expansions. */
+function argvText(args: readonly Arg[]): string {
+  return args.map((arg) => (arg.texts?.length === 1 ? quote(arg.texts[0]!) : '"$__unknown"')).join(" ");
+}
+
+function quote(word: string): string {
+  return /^[\w./:=@%+,-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`;
+}
+
+const WRAPPERS: Record<string, RegExp | null> = {
+  sudo: /^-[ugChpDrtTUR]$|^--(user|group|chdir|host|prompt|role|type|other-user)$/,
+  doas: /^-[uC]$/,
+  timeout: /^-[sk]$|^--(signal|kill-after)$/,
+  nice: /^-n$|^--adjustment$/,
+  stdbuf: /^-[ioe]$/,
+  nohup: null,
+  command: null,
+  builtin: null,
+  exec: /^-a$/,
+  time: null,
+  caffeinate: /^-[tw]$/,
+  ionice: /^-[cnp]$/,
+  chrt: null,
+  taskset: null,
+  unbuffer: null,
+};
+
+function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
+  const [head, ...rest] = args;
+  if (!head) return;
+  // `timeout 5 $CMD`, `xargs "$TOOL"`: the program itself can't be known.
+  if (!head.texts || head.texts.length !== 1 || head.glob) return add(ctx, "unclear", NAMED);
+  const program = base(head.value);
+  const values = rest.map((arg) => arg.value);
+
+  if (program in WRAPPERS) {
+    const valued = WRAPPERS[program];
+    let i = 0;
+    while (i < rest.length) {
+      const value = values[i]!;
+      if (value === "--") { i++; break; }
+      if (program === "timeout" && /^\d+(\.\d+)?[smhd]?$/.test(value)) { i++; continue; }
+      if (program === "nice" && /^-\d+$/.test(value)) { i++; continue; }
+      if (!value.startsWith("-")) break;
+      i += valued?.test(value) ? 2 : 1;
+    }
+    if (program === "command" && (values[0] === "-v" || values[0] === "-V")) return;
+    if (i >= rest.length) {
+      if (program === "sudo" && !has(rest, /^-[a-zA-Z]*[vlkK]+$/)) add(ctx, "write", "opens a root shell");
+      return;
+    }
+    const inner = rest.slice(i);
+    if (program !== "sudo" && program !== "doas") return run(inner, stdin, ctx);
+    // As root, anything that isn't plainly a read changes the system.
+    const before = ctx.out.length;
+    run(inner, stdin, ctx);
+    if (ctx.out.length === before && !readsOnly(argvText(inner), 1, null, null, false)) add(ctx, "write", `runs ${base(inner[0]!.value)} as root`);
+    return;
+  }
+
+  switch (program) {
+    case "cd": case "pushd": case "popd": case "true": case "false": case ":": case "echo": case "printf": case "test": case "[": case "[[":
+      return;
+    case "env": {
+      let i = 0;
+      while (i < rest.length) {
+        const value = values[i]!;
+        if (/^-S|^--split-string/.test(value)) return rest.slice(i).every((arg) => arg.texts) ? walk(rest.slice(i + 1).map((arg) => arg.texts![0]).join(" "), child(ctx)) : add(ctx, "unclear", BUILT);
+        if (value === "-u" || value === "--unset" || value === "-C" || value === "--chdir") { i += 2; continue; }
+        if (/^[A-Za-z_]\w*=/.test(value)) {
+          const [, name, assigned] = /^([A-Za-z_]\w*)=(.*)$/s.exec(value)!;
+          if (EXEC_VARIABLE.test(name!) && !(rest[i]!.texts && PLAIN_PROGRAM.test(assigned!))) add(ctx, "unclear", CHOSEN);
+          i++;
+          continue;
+        }
+        if (!value.startsWith("-")) break;
+        i++;
+      }
+      return i < rest.length ? run(rest.slice(i), stdin, ctx) : undefined;
+    }
+    case "xargs": {
+      let i = 0;
+      while (i < rest.length) {
+        const value = values[i]!;
+        if (value === "--") { i++; break; }
+        if (/^-I\S+$/.test(value)) { i++; continue; }
+        if (/^-[IJLnPdsEa]$|^--(max-args|max-procs|delimiter|arg-file|replace|max-lines|max-chars|eof)$/.test(value)) { i += 2; continue; }
+        if (!value.startsWith("-")) break;
+        i++;
+      }
+      const inner = rest.slice(i);
+      if (!inner.length) return;
+      // Its input becomes arguments, which can't be known here.
+      const replaced = has(rest.slice(0, i), /^-I|^-i|^--replace/);
+      return run(replaced ? inner.map((arg) => (arg.value.includes("{}") ? unknown(arg.value) : arg)) : [...inner, unknown()], { kind: "none" }, ctx);
+    }
+    case "watch": {
+      let i = 0;
+      while (i < rest.length && values[i]!.startsWith("-")) i += /^-[nq]$|^--(interval|chgexit)$/.test(values[i]!) ? 2 : 1;
+      const inner = rest.slice(i);
+      if (!inner.length) return;
+      return inner.length === 1 && inner[0]!.texts ? walk(inner[0]!.texts[0]!, child(ctx)) : run(inner, { kind: "none" }, ctx);
+    }
+    case "parallel":
+      return add(ctx, "unclear", "runs commands in parallel from its input");
+    case "eval":
+      return rest.every((arg) => arg.texts?.length === 1) ? walk(rest.map((arg) => arg.texts![0]).join(" "), child(ctx)) : add(ctx, "unclear", BUILT);
+    case "source": case ".": {
+      // Only a script this command wrote: what an activate script or rc file does is left alone, as before.
+      const paths = rest[0] ? locate(rest[0], ctx, "follow") : null;
+      const script = paths?.length === 1 ? ctx.files.get(paths[0]!) : undefined;
+      return script === undefined ? undefined : walk(script, child(ctx));
+    }
+    case "bash": case "sh": case "zsh": case "dash": case "ksh": case "fish":
+      return shell(program, rest, stdin, ctx);
+    case "rm": case "rmdir": case "unlink": case "shred": case "srm": case "trash": case "trash-put":
+      if (program === "shred" && !has(rest, /^-[a-zA-Z]*u|^--remove/)) { for (const target of operands(rest, /^-[ns]$/)) change(ctx, "overwrite", target, "shreds"); return; }
+      for (const target of operands(rest)) change(ctx, "remove", target);
+      return;
+    case "cp": case "install": case "ln": case "mv": case "gcp": case "gmv": case "ditto":
+      return copy(program, rest, ctx);
+    case "rsync":
+      return rsync(rest, ctx);
+    case "scp":
+      return scp(rest, ctx);
+    case "dd": {
+      const out = values.find((value) => value.startsWith("of="));
+      if (!out) return;
+      if (/^of=\/dev\/(r?disk|sd|nvme|hd|xvd|mmcblk)/.test(out)) return add(ctx, "delete", `writes over the disk ${out.slice(3)}`);
+      return change(ctx, "overwrite", literal(out.slice(3)));
+    }
+    case "truncate":
+      for (const target of operands(rest, /^-[sr]$|^--(size|reference)$/)) change(ctx, "overwrite", target, "truncates");
+      return;
+    case "tee": {
+      const append = has(rest, /^-[a-zA-Z]*a|^--append$/);
+      const script = stdinScript(stdin, ctx);
+      for (const target of operands(rest)) {
+        change(ctx, append ? "edit" : "overwrite", target, append ? "appends to" : "writes over");
+        rememberScript(target, script, ctx);
+      }
+      return;
+    }
+    case "touch": case "mkdir": case "mkfifo": case "mknod": case "chmod": case "chown": case "chgrp": case "chflags": case "xattr": case "setfacl": case "lchown": {
+      const targets = operands(rest, /^-[mt]$|^--(mode|reference)$/);
+      for (const target of /^(chmod|chown|chgrp|chflags|lchown)$/.test(program) ? targets.slice(1) : targets) change(ctx, "edit", target);
+      return;
+    }
+    case "sed": case "gsed":
+      return sed(rest, ctx);
+    case "perl": case "ruby": case "php": case "lua":
+      return interpreter(program, rest, stdin, ctx);
+    case "awk": case "gawk": case "mawk": case "nawk":
+      return awk(rest, ctx);
+    case "sort":
+      if (has(rest, /^--compress-program/)) return add(ctx, "unclear", CHOSEN);
+      for (const out of outputs(rest, /^-[a-zA-Z]*o(.*)$/, "--output")) change(ctx, "overwrite", out);
+      return;
+    case "tree":
+      for (const out of outputs(rest, /^-o(.*)$/, null)) change(ctx, "overwrite", out);
+      return;
+    case "rg":
+      if (has(rest, /^--pre(-glob)?(=|$)/)) add(ctx, "unclear", "runs a program on every file it searches");
+      return;
+    case "patch": {
+      const dir = option(rest, /^(-d|--directory)$/);
+      const out = option(rest, /^(-o|--output)$/);
+      if (out) return change(ctx, "overwrite", out);
+      const files = operands(rest, /^-[pdiBoFDrVYzg]$|^--(directory|input|output|strip|reject-file|prefix|suffix|fuzz|backup-if-mismatch)$/);
+      if (files[0]) return change(ctx, "edit", files[0]);
+      return change(ctx, "edit", dir ?? literal("."), "patches files in");
+    }
+    case "tar": case "bsdtar": case "gtar": {
+      const flags = values.filter((value) => !value.startsWith("--")).join("") + values.join(" ");
+      const archive = option(rest, /^(-f|--file)$/) ?? (/^[a-zA-Z]*f[a-zA-Z]*$/.test(values[0] ?? "") ? rest[1] : undefined);
+      if (/(^|\s)-?[a-zA-Z]*x|--extract|--get/.test(flags)) change(ctx, "edit", option(rest, /^(-C|--directory)$/) ?? literal("."), "unpacks into");
+      if (/(^|\s)-?[a-zA-Z]*[crAu]|--create|--append|--update|--delete/.test(flags) && archive && archive.value !== "-") change(ctx, has(rest, /^--delete$/) ? "overwrite" : "replace", archive);
+      return;
+    }
+    case "unzip":
+      return change(ctx, "edit", option(rest, /^-d$/) ?? literal("."), "unpacks into");
+    case "zip": case "7z": case "gzip": case "gunzip": case "xz": case "bzip2": case "zstd":
+      return;
+    case "find":
+      return find(rest, ctx);
+    case "date":
+      if (has(rest, /^-[a-zA-Z]*s|^--set/) || (!has(rest, /^-[a-zA-Z]*j/) && operands(rest, /^-[drfvzI]$/).some((arg) => !arg.value.startsWith("+")))) add(ctx, "write", "changes the system clock");
+      return;
+    case "curl":
+      return curl(rest, ctx);
+    case "wget":
+      return wget(rest, ctx);
+    case "http": case "https": case "xh": case "xhs":
+      return httpie(rest, ctx);
+    case "ssh": case "autossh":
+      return ssh(rest, stdin, ctx);
+    case "sshpass": {
+      const at = rest.findIndex((arg, i) => !arg.value.startsWith("-") && !/^-[pfde]$/.test(values[i - 1] ?? ""));
+      return at >= 0 ? run(rest.slice(at), stdin, ctx) : undefined;
+    }
+    case "mosh": case "sftp": case "telnet":
+      return add(ctx, "unclear", "opens a session on another machine");
+    case "ssh-copy-id":
+      return add(ctx, "write", "adds a key on another machine");
+    case "orb": case "orbctl":
+      return orb(rest, stdin, ctx);
+    case "git":
+      return git(rest, ctx);
+    case "gh": case "glab":
+      return forge(program, rest, ctx);
+    case "docker": case "podman": case "nerdctl": case "docker-compose": case "podman-compose":
+      return docker(program, rest, stdin, ctx);
+    case "kubectl": case "oc": case "k":
+      return kubectl(rest, stdin, ctx);
+    case "helm":
+      return helm(rest, ctx);
+    case "terraform": case "tofu": case "terragrunt": case "pulumi":
+      return infra(program, rest, ctx);
+    case "psql": case "mysql": case "mariadb": case "sqlite3": case "duckdb": case "clickhouse": case "clickhouse-client": case "sqlcmd": case "cqlsh": case "mongosh": case "mongo": case "usql":
+      return database(program, rest, stdin, ctx);
+    case "redis-cli": case "valkey-cli": case "keydb-cli":
+      return redis(rest, stdin, ctx);
+    case "npm": case "pnpm": case "yarn": case "bun": case "npx": case "pnpx": case "bunx": case "deno":
+      return packages(program, rest, stdin, ctx);
+    case "cargo": case "twine": case "gem": case "poetry": case "uv": case "flit": case "hatch": case "mvn": case "gradle": case "dotnet": case "vsce": case "ovsx":
+      if (has(rest, /^(publish|deploy|upload|push|yank|release)$/)) add(ctx, "release", `publishes with ${program}`);
+      return;
+    case "systemctl": case "launchctl": case "service": case "rc-service": case "sv":
+      if (!has(rest, /^(status|is-active|is-enabled|is-failed|show|cat|list|list-[\w-]+|print|print-disabled|help|--version|blame|get-default)$/)) add(ctx, "write", `changes a service with ${program}`);
+      return;
+    case "shutdown": case "reboot": case "halt": case "poweroff":
+      return add(ctx, "write", "shuts down or restarts the machine");
+    case "mkfs": case "newfs": case "wipefs": case "fdisk": case "parted": case "sgdisk":
+      return add(ctx, "delete", "wipes a disk");
+    case "diskutil":
+      if (has(rest, /^(erase\w*|zeroDisk|randomDisk|secureErase|partitionDisk|apfs)$/)) add(ctx, "delete", "wipes a disk");
+      return;
+    case "crontab":
+      if (has(rest, /^-[a-zA-Z]*r$/)) return add(ctx, "delete", "removes the crontab");
+      if (!has(rest, /^-[a-zA-Z]*l$/)) add(ctx, "write", "changes the crontab");
+      return;
+    case "ufw": case "iptables": case "ip6tables": case "nft": case "firewall-cmd": case "pfctl":
+      if (!readsOnly(argvText(args), 1, null, null, false)) add(ctx, "write", "changes the firewall");
+      return;
+    case "userdel": case "groupdel": case "deluser": case "delgroup": case "dscl":
+      if (program !== "dscl" || has(rest, /^-(delete|create|append|change|passwd)$/)) add(ctx, program === "dscl" && !has(rest, /^-delete$/) ? "write" : "delete", "changes the system's users");
+      return;
+    case "scutil": case "networksetup":
+      // One command per call, named first: `scutil --proxy`, `networksetup -getwebproxy Wi-Fi`.
+      if (!/^(--(proxy|nwi|dns|get|help)|-r|-(get|list|print|show)\w*|-version|-help|-printcommands)$/.test(rest[0]?.value ?? "")) add(ctx, "write", "changes system settings");
+      return;
+    case "useradd": case "usermod": case "groupadd": case "passwd": case "chsh": case "hostnamectl": case "timedatectl": case "pmset":
+      if (!has(rest, /^(--get\w*|-get\w*|status|show|--help)$/)) add(ctx, "write", "changes system settings");
+      return;
+    case "defaults":
+      if (rest[0]?.value === "delete") add(ctx, "delete", "deletes a system setting");
+      else if (/^(write|rename|import)$/.test(rest[0]?.value ?? "")) add(ctx, "write", "changes a system setting");
+      return;
+    case "sysctl":
+      if (has(rest, /^-[a-zA-Z]*w$|=/)) add(ctx, "write", "changes kernel settings");
+      return;
+    case "paseo":
+      return paseo(rest, ctx);
+    case "aws": case "gcloud": case "gsutil": case "az": case "doctl": case "rclone": case "mc": case "s3cmd": case "fly": case "flyctl": case "vercel": case "netlify": case "firebase": case "wrangler": case "heroku": case "railway": case "supabase": case "render": case "linode-cli": case "hcloud": case "vultr-cli": case "oci": case "aliyun": case "tccli":
+      return cloud(program, rest, ctx);
+    default:
+      if (/^python(3(\.\d+)?)?$|^pypy3?$/.test(program)) return python(rest, stdin, ctx);
+      if (/^(node|nodejs|tsx|ts-node|bun)$/.test(program)) return javascript(rest, stdin, ctx);
+      return other(head, rest, ctx);
+  }
+}
+
+/** Programs whose arguments are data, so a word like "release" in them names nothing. */
+const DATA_ARGS = /^(grep|egrep|fgrep|rg|ag|ack|cat|head|tail|echo|printf|jq|yq|sort|uniq|wc|ls|less|more|diff|tr|cut|column|man|which|type|file|stat|open|code|vim|vi|nano|basename|dirname|realpath|readlink|md5|shasum|sha256sum|base64|xxd|od|strings|tee|touch|mkdir|test|expr|seq|sleep|date|env|printenv|export|set|unset|local|declare|read|wait|kill|pkill|pgrep|ps|lsof|tmux|screen|say|osascript|pbcopy|pbpaste|clear|history|alias|hash|true|false)$/;
+
+/** A word that names a release, not a file about one: `deploy`, `release:prod`, `deploy.yml`, but not `release.test.ts` or `docs/release.md`. */
+function releaseWord(word: string): boolean {
+  if (word.startsWith("-") || word.includes("/") || /\.(test|spec)\./.test(word) || /\.(md|txt|log|json|ts|tsx|js|mjs|cjs|py|rs|go|java|kt|swift|css|html|lock|toml)$/i.test(word)) return false;
+  return RELEASE_WORD.test(word);
+}
+
+/** A program this doesn't know: a release when its name or a subcommand says so. */
+function other(head: Arg, rest: readonly Arg[], ctx: Ctx): void {
+  const program = base(head.value);
+  if (DATA_ARGS.test(program)) return;
+  const words = operands(rest).slice(0, 3).map((arg) => arg.value);
+  if (RELEASE_WORD.test(program.replace(/\.\w+$/, "")) || words.some(releaseWord)) add(ctx, "release", `deploys or releases (${[program, ...words].join(" ")})`);
+}
+
+function rememberScript(target: Arg, script: string | null | undefined, ctx: Ctx): void {
+  if (typeof script !== "string") return;
+  const paths = locate(target, ctx, "follow");
+  if (paths?.length === 1) ctx.files.set(paths[0]!, script);
+}
+
+function scriptInto(ctx: Ctx, language: "python" | "javascript" | "perl" | "ruby" | "php" | "lua", script: string, cwd = ctx.cwds, argv?: readonly Arg[]): void {
+  for (const effect of scriptEffects(language, script, {
+    ...(argv ? { argv: argv.map((arg) => (arg.glob ? null : arg.texts)) } : {}),
+    remote: ctx.remote !== null,
+    cwds: cwd,
+    home: ctx.ws.home ?? null,
+    shell: (command, folder) => {
+      const inner = child(ctx, { cwds: folder === undefined ? cwd : folder ? [folder] : null, out: [] });
+      walk(command, inner);
+      return inner.out;
+    },
+    change: (how, path) => {
+      const inner = child(ctx, { cwds: cwd, out: [] });
+      change(inner, how, path === null ? unknown() : literal(path));
+      return inner.out;
+    },
+    database: (path) => {
+      if (path === ":memory:" || path === "") return true;
+      const inner = child(ctx, { cwds: cwd });
+      const located = locate(literal(path.replace(/^file:/, "").replace(/\?.*$/, "")), inner, "follow");
+      return Boolean(located?.every((place) => inside(place, inner, "remove")));
+    },
+  })) add(ctx, effect.kind, effect.reason);
+}
+
+// Shells and interpreters ---------------------------------------------------
+
+function shell(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  const values = args.map((arg) => arg.value);
+  let i = 0;
+  let fromStdin = false;
+  while (i < values.length) {
+    const value = values[i]!;
+    if (value === "-o" || value === "+o" || value === "-O" || value === "+O") { i += 2; continue; }
+    if (/^[-+][a-zA-Z]+$/.test(value)) {
+      if (value.endsWith("o") || value.endsWith("O")) { if (value.includes("s")) fromStdin = true; i += 2; continue; }
+      if (value.includes("c")) {
+        const code = args[i + 1];
+        if (!code?.texts || code.texts.length !== 1) return add(ctx, "unclear", BUILT);
+        return walk(code.texts[0]!, child(ctx));
+      }
+      if (value.includes("s")) fromStdin = true;
+      if (value.includes("i")) return add(ctx, "unclear", "opens an interactive shell");
+      i++;
+      continue;
+    }
+    if (value === "--") { i++; break; }
+    if (value.startsWith("--")) { i++; continue; }
+    break;
+  }
+  if (i < args.length && !fromStdin) {
+    const file = args[i]!;
+    if (RELEASE_WORD.test(base(file.value).replace(/\.\w+$/, ""))) add(ctx, "release", `runs ${base(file.value)}`);
+    const script = namedScript(file, ctx);
+    // A script that can't be read is left to what the agent does with it, as before.
+    return script === null ? undefined : walk(script, child(ctx));
+  }
+  const script = stdinScript(stdin, ctx);
+  if (script === undefined) return;
+  if (script === null) return add(ctx, "unclear", `runs a ${program} script it can't read`);
+  walk(script, child(ctx));
+}
+
+function python(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  const values = args.map((arg) => arg.value);
+  let i = 0;
+  while (i < values.length && /^-[IBEsSuqObdvRP]+$/.test(values[i]!)) i++;
+  while (i < values.length && (values[i] === "-X" || values[i] === "-W")) i += 2;
+  const mode = values[i];
+  let script: string | null | undefined;
+  // sys.argv: the script's name ("-c" or "-"), then the words after it.
+  const argv = mode === "-c" ? [literal("-c"), ...args.slice(i + 2)] : args.slice(i);
+  if (mode === "-c") script = args[i + 1]?.texts?.length === 1 ? args[i + 1]!.texts![0]! : null;
+  else if (mode === "-m") return;
+  else if (mode === "-" || mode === undefined) script = stdinScript(stdin, ctx);
+  else {
+    if (RELEASE_WORD.test(base(mode).replace(/\.\w+$/, ""))) add(ctx, "release", `runs ${base(mode)}`);
+    script = namedScript(args[i]!, ctx);
+    // A file this can't read was left alone before, and still is.
+    if (script === null) return;
+  }
+  if (script === undefined) return;
+  if (script === null) return add(ctx, "unclear", "runs a Python script it can't read");
+  scriptInto(ctx, "python", script, ctx.cwds, argv);
+}
+
+function javascript(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  const values = args.map((arg) => arg.value);
+  const evalAt = values.findIndex((value) => /^(-e|--eval|-p|--print)$/.test(value));
+  let script: string | null | undefined;
+  if (evalAt >= 0) script = args[evalAt + 1]?.texts?.length === 1 ? args[evalAt + 1]!.texts![0]! : null;
+  else {
+    const file = args.findIndex((arg, at) => !arg.value.startsWith("-") && !/^(-r|--require|--import|--loader|-C|--conditions)$/.test(values[at - 1] ?? ""));
+    if (file < 0 || values[file] === "-") script = stdinScript(stdin, ctx);
+    else {
+      script = namedScript(args[file]!, ctx);
+      if (script === null) return;
+    }
+  }
+  if (script === undefined) return;
+  if (script === null) return add(ctx, "unclear", "runs a JavaScript program it can't read");
+  scriptInto(ctx, "javascript", script);
+}
+
+/** The flags of each substitution when a perl script is only `s/a/b/g; s/c/d/`, else null. */
+function perlSubstitutions(script: string): string[] | null {
+  const flags: string[] = [];
+  let rest = script;
+  while (rest.trim()) {
+    const match = /^\s*s([^\w\s])(?:\\.|(?!\1).)*?\1(?:\\.|(?!\1).)*?\1([a-z]*)\s*(?:;|$)/s.exec(rest);
+    if (!match) return null;
+    flags.push(match[2]!);
+    rest = rest.slice(match[0].length);
+  }
+  return flags.length ? flags : null;
+}
+
+function interpreter(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  const language = program === "perl" ? "perl" : program === "ruby" ? "ruby" : program === "php" ? "php" : "lua";
+  const values = args.map((arg) => arg.value);
+  const scripts: string[] = [];
+  const files: Arg[] = [];
+  let unreadable = false;
+  for (let i = 0; i < args.length; i++) {
+    const value = values[i]!;
+    if (/^-[a-zA-Z0-9]*[eE]$/.test(value) || value === "-r") {
+      const code = args[i + 1];
+      if (value !== "-r") { if (code?.texts?.length === 1) scripts.push(code.texts[0]!); else unreadable = true; }
+      i++;
+      continue;
+    }
+    if (value.startsWith("-")) continue;
+    files.push(args[i]!);
+  }
+  // A substitution with the `e` flag runs its replacement as code.
+  if (program === "perl" && scripts.some((script) => perlSubstitutions(script)?.some((flag) => flag.includes("e")))) return add(ctx, "unclear", "runs perl code from a substitution");
+  const inPlace = has(args, /^-[a-zA-Z0-9]*i/);
+  if (inPlace) {
+    for (const file of scripts.length ? files : files.slice(1)) change(ctx, "edit", file);
+    if (program === "perl" && scripts.length && scripts.every((script) => perlSubstitutions(script)?.every((flag) => /^[gimsxr]*$/.test(flag)))) return;
+  }
+  if (unreadable) return add(ctx, "unclear", `runs ${program} code it can't read`);
+  if (!scripts.length) {
+    const script = files[0] ? namedScript(files[0], ctx) : stdinScript(stdin, ctx);
+    if (typeof script === "string") scripts.push(script);
+    else if (inPlace) return add(ctx, "unclear", `edits files in place with ${program} code it can't read`);
+    else return;
+  }
+  for (const script of scripts) scriptInto(ctx, language, script);
+}
+
+function sed(args: readonly Arg[], ctx: Ctx): void {
+  const values = args.map((arg) => arg.value);
+  const parsed = sedScripts(values);
+  if (!parsed) return;
+  for (const script of parsed.scripts) {
+    const effects = args[script.index]?.texts?.length === 1 ? sedEffects(script.text) : null;
+    if (!effects) return add(ctx, "unclear", "runs a sed script it can't read");
+    if (effects.runs) return add(ctx, "unclear", "runs a shell command from sed");
+    for (const written of effects.writes) change(ctx, "overwrite", literal(written));
+  }
+  if (!parsed.inPlace) return;
+  const scripts = new Set(parsed.scripts.map((script) => script.index));
+  args.forEach((arg, i) => {
+    if (scripts.has(i) || arg.value === "" || arg.value.startsWith("-") || /^(-l|--line-length|-e|--expression|-f|--file)$/.test(values[i - 1] ?? "")) return;
+    if (/^-[a-zA-Z]*i$/.test(values[i - 1] ?? "") && /^\.\w*$/.test(arg.value)) return;
+    change(ctx, "edit", arg);
+  });
+}
+
+function awk(args: readonly Arg[], ctx: Ctx): void {
+  let i = 0;
+  while (i < args.length) {
+    const value = args[i]!.value;
+    if (value === "--") { i++; break; }
+    if (value === "-f" || value.startsWith("--file") || value === "-i" || value.startsWith("--include")) return;
+    if (/^-[Fv]$/.test(value)) { i += 2; continue; }
+    if (!value.startsWith("-")) break;
+    i++;
+  }
+  const program = args[i];
+  if (!program?.texts || program.texts.length !== 1) return;
+  const effects = awkEffects(program.texts[0]!);
+  if (effects.runs) return add(ctx, "unclear", "runs a shell command from awk");
+  for (const written of effects.writes) change(ctx, "overwrite", written ? literal(written) : unknown());
+}
+
+/** The files an option writes to: `-oFILE`, `-o FILE`, `--output=FILE`, `--output FILE`. */
+function outputs(args: readonly Arg[], short: RegExp, long: string | null): Arg[] {
+  const found: Arg[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const value = args[i]!.value;
+    if (long && value.startsWith(`${long}=`)) found.push(literal(value.slice(long.length + 1)));
+    else if (long && value === long) found.push(args[++i] ?? unknown());
+    else if (!value.startsWith("--")) {
+      const match = short.exec(value);
+      if (match) found.push(match[1] ? literal(match[1]) : (args[++i] ?? unknown()));
+    }
+  }
+  return found;
+}
+
+// Files --------------------------------------------------------------------
+
+function copy(program: string, args: readonly Arg[], ctx: Ctx): void {
+  const valued = /^-[tSbmogV]$|^--(target-directory|suffix|backup|mode|owner|group)$/;
+  const plain = operands(args, valued);
+  const targetDir = option(args, /^(-t|--target-directory)$/);
+  const move = program === "mv" || program === "gmv";
+  if (program === "install" && has(args, /^-[a-zA-Z]*d$/)) { for (const dir of plain) change(ctx, "edit", dir); return; }
+  if (program === "ln" && plain.length === 1 && !targetDir) return change(ctx, "edit", literal(base(plain[0]!.value) || "."), "links");
+  const sources = targetDir ? plain : plain.slice(0, -1);
+  const destination = targetDir ?? plain.at(-1);
+  if (!destination || !sources.length) return;
+  // ln without -f won't replace anything.
+  const replaces = program !== "ln" || has(args, /^-[a-zA-Z]*f|^--force$/);
+  const into = targetDir !== undefined || sources.length > 1 || destination.value.endsWith("/") || kindOf(destination, ctx) === "dir";
+  for (const source of sources) {
+    if (move) change(ctx, "move", source);
+    const name = source.texts?.length === 1 && !source.glob ? base(source.texts[0]!.replace(/\/+$/, "")) : null;
+    const target = !into ? destination : name ? { ...destination, texts: destination.texts?.map((text) => `${text.replace(/\/+$/, "")}/${name}`) ?? null } : null;
+    if (target) change(ctx, replaces ? "replace" : "edit", target, program === "ln" ? "links over" : undefined);
+    else if (!destinationInside(destination, ctx)) add(ctx, replaces ? "delete" : "write", `${move ? "moves" : "copies"} files it can't name into ${destination.value}`);
+  }
+}
+
+function kindOf(arg: Arg, ctx: Ctx): "file" | "dir" | "missing" | null {
+  if (ctx.remote || !probe) return null;
+  const paths = locate(arg, ctx, "follow");
+  return paths?.length === 1 ? probe.kind(paths[0]!) : null;
+}
+
+function destinationInside(arg: Arg, ctx: Ctx): boolean {
+  const paths = locate(arg, ctx, "follow");
+  return Boolean(paths?.every((path) => inside(path, ctx, "replace")));
+}
+
+/** Keys, tokens and credential stores: sending one to another machine gives it away, which can't be taken back. */
+const SECRET_FILE = /(^|\/)\.ssh(\/(?!.*\.pub$|known_hosts|config$).*)?\/?$|(^|\/)\.(aws|gnupg|kube|docker|azure|config\/gcloud|config\/gh)(\/|$)|(^|\/)\.env(\.(?!example$|sample$|template$)[\w.-]+)?$|\.(pem|key|p12|pfx|keystore|jks)$|(^|\/)(credentials|secrets?)(\.\w+)?$|(^|\/)\.(netrc|git-credentials|npmrc|pypirc|pgpass)$|(^|\/)\.paseo(\/|$)/;
+
+/** Whether what's sent to another machine may be a secret: one named as such, or a source this can't pin down. */
+function sendsSecret(sources: readonly Arg[], ctx: Ctx): boolean {
+  return sources.some((source) => {
+    if (REMOTE_PATH.test(source.value)) return false;
+    const texts = source.texts?.map((text) => (ctx.ws.home ? text.replace(/^~(?=\/|$)/, ctx.ws.home) : text));
+    return !texts || texts.some((text) => SECRET_FILE.test(text) || (ctx.ws.home !== undefined && ctx.ws.home !== null && (text === ctx.ws.home || text === "~" || text === `${ctx.ws.home}/`)));
+  });
+}
+
+function rsync(args: readonly Arg[], ctx: Ctx): void {
+  const shellOption = option(args, /^(-e|--rsh)$/);
+  if (shellOption !== undefined && !(shellOption?.texts?.length === 1 && /^ssh(\s+-[46CAqTvx]+|\s+-[pilo]\s*\S+)*$/.test(shellOption.texts[0]!))) return add(ctx, "unclear", CHOSEN);
+  if (option(args, /^--rsync-path$/) !== undefined) return add(ctx, "unclear", CHOSEN);
+  const plain = operands(args, /^-[eTBfM]$|^--(rsh|rsync-path|temp-dir|filter|exclude|include|exclude-from|include-from|files-from|partial-dir|backup-dir|suffix|chmod|chown|log-file|password-file|timeout|contimeout|port|bwlimit|max-size|min-size|compare-dest|copy-dest|link-dest|out-format)$/);
+  if (plain.length < 2) return;
+  const destination = plain.at(-1)!;
+  const deletes = has(args, /^--(delete\S*|remove-source-files)$/) && !has(args, /^--remove-source-files$/) || has(args, /^--delete/);
+  if (has(args, /^--remove-source-files$/)) for (const source of plain.slice(0, -1)) change(ctx, "move", source);
+  if (REMOTE_PATH.test(destination.value) && sendsSecret(plain.slice(0, -1), ctx)) return add(ctx, "release", "sends a key or credential file to another machine");
+  if (REMOTE_PATH.test(destination.value)) return add(ctx, deletes ? "delete" : "write", deletes ? "deletes files on another machine to match a copy" : "copies to another machine");
+  if (!destinationInside(destination, ctx)) add(ctx, deletes ? "delete" : "write", `${deletes ? "deletes files in" : "copies into"} ${destination.value}`);
+}
+
+function scp(args: readonly Arg[], ctx: Ctx): void {
+  if (has(args, /^-[^-]*[S3]/) || args.some((arg) => /ProxyCommand|LocalCommand/i.test(arg.value))) return add(ctx, "unclear", CHOSEN);
+  const plain = operands(args, /^-[PicoFJlS]$/);
+  if (plain.length < 2) return;
+  const destination = plain.at(-1)!;
+  if (REMOTE_PATH.test(destination.value) && sendsSecret(plain.slice(0, -1), ctx)) return add(ctx, "release", "sends a key or credential file to another machine");
+  if (REMOTE_PATH.test(destination.value)) return add(ctx, "write", "copies to another machine");
+  copy("cp", [...plain.slice(0, -1), destination], ctx);
+}
+
+function find(args: readonly Arg[], ctx: Ctx): void {
+  const values = args.map((arg) => arg.value);
+  const firstTest = values.findIndex((value) => /^[-(!]/.test(value) && !/^-[HLP]$/.test(value));
+  const starts = args.slice(0, firstTest < 0 ? args.length : firstTest).filter((arg) => !/^-[HLP]$/.test(arg.value));
+  const roots = starts.length ? starts : [literal(".")];
+  // A start that's a whole root counts as inside: find never removes the folder it starts from.
+  const under = (arg: Arg): Arg => ({ ...arg, texts: arg.texts?.map((text) => `${text.replace(/\/+$/, "")}/x`) ?? null });
+  if (values.includes("-delete")) for (const start of roots) change(ctx, "remove", under(start), "deletes what it finds in");
+  for (let i = 0; i < values.length; i++) {
+    if (/^-(fprint|fprint0|fprintf|fls)$/.test(values[i]!)) change(ctx, "overwrite", args[i + 1] ?? unknown());
+    if (!/^-(exec|execdir|ok|okdir)$/.test(values[i]!)) continue;
+    const end = args.findIndex((arg, at) => at > i && (arg.value === ";" || (arg.value === "+" && values[at - 1] === "{}")));
+    if (end < 0 || end === i + 1) return add(ctx, "unclear", "runs a command on each file it finds");
+    for (const start of roots) {
+      const found = under(start);
+      const inner = args.slice(i + 1, end).map((arg) => (arg.value === "{}" ? found : arg.value.includes("{}") ? unknown(arg.value) : arg));
+      run(inner, { kind: "none" }, ctx);
+    }
+    i = end;
+  }
+}
+
+// Web ----------------------------------------------------------------------
+
+const CURL_VALUE_FLAGS = new Set("AbcCdDeEFHKmoQrtTuUwxXyYz");
+
+function curl(args: readonly Arg[], ctx: Ctx): void {
+  let method: string | null = null;
+  let sends = false;
+  const values = args.map((arg) => arg.value);
+  const look = (flag: string, value: Arg | undefined) => {
+    if (flag === "X" || flag === "--request") method = (value?.texts?.[0] ?? "?").toUpperCase();
+    else if (flag === "o" || flag === "--output" || flag === "D" || flag === "--dump-header" || flag === "c" || flag === "--cookie-jar" || flag === "--stderr" || flag === "--trace" || flag === "--trace-ascii" || flag === "--libcurl") change(ctx, "overwrite", value ?? unknown());
+    else if (flag === "O" || flag === "--remote-name" || flag === "J") change(ctx, "edit", option(args, /^--output-dir$/) ?? literal("."), "saves a download into");
+    else if (/^(d|F|T|G)$/.test(flag) || /^--(data\S*|json|form\S*|upload-file|url-query)$/.test(flag)) sends = sends || flag !== "G";
+    else if (flag === "K" || flag === "--config") add(ctx, "unclear", "reads its options from a file");
+  };
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]!;
+    if (value.startsWith("--")) {
+      const [flag, inline] = value.split(/=(.*)/s);
+      const takes = /^--(request|output|dump-header|cookie-jar|stderr|trace|trace-ascii|libcurl|data\S*|json|form\S*|upload-file|config|output-dir|header|max-time|connect-timeout|user-agent|user|proxy|write-out|referer|cookie|retry|resolve|cacert|cert|key|range|interface|limit-rate|url-query)$/.test(flag!);
+      look(flag!, inline !== undefined ? literal(inline) : takes ? args[i + 1] : undefined);
+      if (takes && inline === undefined) i++;
+      continue;
+    }
+    if (value.startsWith("-") && value.length > 1) {
+      for (let at = 1; at < value.length; at++) {
+        const flag = value[at]!;
+        if (CURL_VALUE_FLAGS.has(flag)) {
+          const inline = value.slice(at + 1);
+          look(flag, inline ? literal(inline) : args[i + 1]);
+          if (!inline) i++;
+          break;
+        }
+        look(flag, undefined);
+      }
+    }
+  }
+  web(ctx, method ?? (sends ? "POST" : "GET"), "curl");
+}
+
+function web(ctx: Ctx, method: string, program: string): void {
+  if (method === "DELETE") add(ctx, "delete", `sends an HTTP DELETE with ${program}`);
+  else if (!/^(GET|HEAD|OPTIONS)$/.test(method)) add(ctx, "write", `sends an HTTP ${method} with ${program}`);
+}
+
+function wget(args: readonly Arg[], ctx: Ctx): void {
+  let method = "GET";
+  let output: Arg | null = null;
+  let spider = false;
+  for (let i = 0; i < args.length; i++) {
+    const value = args[i]!.value;
+    const [flag, inline] = value.startsWith("--") ? value.split(/=(.*)/s) : [value, undefined];
+    const next = () => (inline !== undefined ? literal(inline) : args[++i] ?? unknown());
+    if (flag === "--method") method = (next().texts?.[0] ?? "?").toUpperCase();
+    else if (/^--(post-data|post-file|body-data|body-file)$/.test(flag!)) { next(); if (method === "GET") method = "POST"; }
+    else if (flag === "--output-document") output = next();
+    else if (flag === "--directory-prefix") output = { ...next(), value: "dir" };
+    else if (flag === "--spider") spider = true;
+    else if (!value.startsWith("--") && value.startsWith("-") && /O/.test(value)) {
+      const at = value.indexOf("O");
+      output = value.slice(at + 1) ? literal(value.slice(at + 1)) : (args[++i] ?? unknown());
+    }
+  }
+  web(ctx, method, "wget");
+  if (spider) return;
+  if (output && output.value !== "-" && output.texts?.[0] !== "-") change(ctx, output.value === "dir" ? "edit" : "overwrite", output);
+  else if (!output) change(ctx, "edit", literal("."), "saves a download into");
+}
+
+function httpie(args: readonly Arg[], ctx: Ctx): void {
+  const plain = operands(args, /^-[aov]$|^--(auth|output|session|session-read-only|verify|cert|cert-key|timeout|proxy)$/);
+  const method = /^[A-Z]+$/.test(plain[0]?.value ?? "") ? plain[0]!.value : null;
+  const items = plain.slice(method ? 2 : 1);
+  web(ctx, method ?? (items.some((item) => /^[^=:@]+(=|:=|@)/.test(item.value)) ? "POST" : "GET"), "httpie");
+}
+
+// Other machines --------------------------------------------------------------
+
+function ssh(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  if (args.length === 2 && args[0]!.value === "-G") return;
+  // `for h in a b; do ssh "$h" …`: checked for each value the word can take.
+  const several = args.findIndex((arg) => (arg.texts?.length ?? 0) > 1 && !arg.glob);
+  if (several >= 0) {
+    for (const text of args[several]!.texts!) ssh(args.map((arg, i) => (i === several ? literal(text) : arg)), stdin, ctx);
+    return;
+  }
+  const words = args.map((arg) => (arg.texts?.length === 1 && !arg.glob ? wordOf(arg.texts[0]!) : wordOf(arg.value, false)));
+  const parsed = sshCommandWords(words);
+  if (!parsed) return add(ctx, "unclear", "opens a connection it can't read the purpose of");
+  const host = parsed.host.value;
+  if (!parsed.command.every(exact)) return add(ctx, "unclear", `runs a command on ${host} that's built here at run time`);
+  const remote = parsed.command.map((word) => word.value).join(" ");
+  const noStdin = args.some((arg) => /^-[46AaCfGgKkMNnqsTtVvXxYy]*n[46AaCfGgKkMNnqsTtVvXxYy]*$/.test(arg.value));
+  if (remote.trim()) {
+    // `ssh host bash -s < script` or `ssh host 'python3 -'`: the script on stdin runs there.
+    const inner = parse(remote);
+    const fed = inner?.length === 1 && !noStdin && /^(bash|sh|zsh|dash|ksh|sudo|python3?|perl|ruby|node)$/.test(base(inner[0]!.words[0]?.value ?? "")) ? stdinScript(stdin, ctx) : undefined;
+    if (fed === undefined || fed === null) return walkRemote(remote, ctx, host);
+    return walkRemote(`${remote} <<'__PASEO_STDIN__'\n${fed}\n__PASEO_STDIN__`, ctx, host);
+  }
+  if (noStdin) return;
+  const script = stdinScript(stdin, ctx);
+  if (script === undefined) return add(ctx, "unclear", `opens a shell on ${host}`);
+  if (script === null) return add(ctx, "unclear", `runs a script on ${host} it can't read`);
+  walkRemote(script, ctx, host);
+}
+
+function wordOf(value: string, isLiteral = true): Word {
+  return { value, literal: isLiteral, splits: !isLiteral, first: value[0] ?? null, startVar: null, quoted: false, subs: [] };
+}
+
+function orb(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  let i = 0;
+  while (i < args.length) {
+    const value = args[i]!.value;
+    if (value === "--") { i++; break; }
+    if (/^-(m|u|w)$|^--(machine|user|workdir)$/.test(value)) { i += 2; continue; }
+    if (value.startsWith("-")) return add(ctx, "unclear", "runs orb with options it doesn't know");
+    break;
+  }
+  const first = args[i]?.value ?? "";
+  if (i === 0 && /^(list|ls|info|status|version|logs|help|doctor)$/.test(first)) return;
+  if (i === 0 && /^(delete|reset)$/.test(first)) return add(ctx, "delete", `deletes an OrbStack machine (orb ${first})`);
+  if (i === 0 && /^(clone|create|default|export|import|pull|push|rename|restart|debug|docker|k8s|config|login|logout|start|stop|update|usb)$/.test(first)) return add(ctx, "write", `changes OrbStack (orb ${first})`);
+  if (i === 0 && /^(run|exec|shell)$/.test(first)) i++;
+  const inner = args.slice(i);
+  if (!inner.length) return add(ctx, "unclear", "opens a shell in an OrbStack machine");
+  walkRemote(argvText(inner), ctx, "an OrbStack machine");
+  void stdin;
+}
+
+// Git and forges ---------------------------------------------------------------
+
+const GIT_READS = /^(status|log|diff|show|rev-parse|ls-files|ls-tree|ls-remote|describe|shortlog|blame|remote|fetch|for-each-ref|show-ref|rev-list|merge-base|cat-file|name-rev|diff-tree|diff-index|diff-files|symbolic-ref|check-ignore|check-attr|count-objects|grep|reflog|help|version|var|whatchanged|range-diff|verify-commit|verify-tag|fsck|bundle|archive|format-patch|request-pull|bisect|notes|cherry|show-branch|config|hash-object|mktree|commit-tree|interpret-trailers|column|credential|send-pack|fetch-pack|upload-pack|maintenance|lfs|submodule|sparse-checkout|annex)$/;
+/** Subcommands that throw away what's in the working tree or the index. */
+const GIT_DISCARDS = /^(reset|clean|checkout|restore|rm|switch|stash|mv)$/;
+
+function git(args: readonly Arg[], ctx: Ctx): void {
+  const values = args.map((arg) => arg.value);
+  let i = 0;
+  let dirs: Arg[] = [];
+  while (i < values.length && values[i]!.startsWith("-")) {
+    const value = values[i]!;
+    if (value === "-c" || /^-c./.test(value) || value.startsWith("--config-env") || value.startsWith("--exec-path=")) {
+      const setting = value === "-c" ? args[i + 1]?.value ?? "" : value.slice(2);
+      if (value !== "-c" || GIT_EXEC_KEYS.test(setting.split("=")[0]!) || !args[i + 1]?.texts) return add(ctx, "unclear", CHOSEN);
+      i += 2;
+      continue;
+    }
+    if (value === "-C") { dirs.push(args[i + 1] ?? unknown()); i += 2; continue; }
+    if (/^--(git-dir|work-tree)$/.test(value)) { dirs = [args[i + 1] ?? unknown()]; i += 2; continue; }
+    if (/^--(git-dir|work-tree)=/.test(value)) { dirs = [literal(value.slice(value.indexOf("=") + 1))]; i++; continue; }
+    if (value === "--namespace" || value === "--super-prefix") { i += 2; continue; }
+    i++;
+  }
+  const sub = values[i] ?? "";
+  const rest = args.slice(i + 1);
+  const restValues = rest.map((arg) => arg.value);
+  if (restValues.some((value) => /^--(upload-pack|receive-pack|exec)(=|$)/.test(value))) return add(ctx, "unclear", CHOSEN);
+  if ((sub === "ls-remote" || sub === "clone" || sub === "archive") && restValues.includes("-u")) return add(ctx, "unclear", CHOSEN);
+  if (sub === "clone" && restValues.some((value) => value === "-c" || value.startsWith("--config"))) return add(ctx, "unclear", CHOSEN);
+  if (sub === "rebase" && restValues.some((value) => value === "-x" || /^--exec/.test(value) || /^-[a-zA-Z]*x$/.test(value))) return add(ctx, "unclear", CHOSEN);
+  if (sub === "grep" && restValues.some((value) => value === "-O" || value.startsWith("--open-files-in-pager"))) return add(ctx, "unclear", CHOSEN);
+  if (sub === "config" && !restValues.some((value) => /^(--get|--get-all|--get-regexp|--list|-l|get|list)$/.test(value)) && restValues.some((value) => GIT_EXEC_KEYS.test(value))) return add(ctx, "unclear", "sets git to run a command of the bot's choosing");
+  for (const out of outputs(rest, /(?!)/, "--output")) change(ctx, "overwrite", out);
+
+  // The repository the command works on: -C folders taken in turn from here.
+  let repo: Arg = literal(".");
+  for (const dir of dirs) repo = dir.texts && repo.texts ? { ...dir, texts: dir.texts.flatMap((text) => repo.texts!.map((at) => (text.startsWith("/") ? text : `${at}/${text}`))) } : unknown();
+
+  switch (sub) {
+    case "push": return push(rest, ctx);
+    case "tag": {
+      if (has(rest, /^(-d|--delete)$/)) return add(ctx, "delete", "deletes a git tag");
+      const listing = has(rest, /^(-l|--list|-n\d*|--contains|--no-contains|--merged|--no-merged|--points-at|--sort|--format|--column)/) || !operands(rest, /^(-m|-F|-u|--message|--file|--local-user|--sort|--format|--contains|--merged|--points-at)$/).length;
+      if (!listing) add(ctx, "release", "tags a release");
+      return;
+    }
+    case "branch":
+      if (has(rest, /^(-D|--delete)$/) && (has(rest, /^-D$/) || has(rest, /^(-f|--force)$/)) || has(rest, /^-[a-zA-Z]*D/)) return add(ctx, "delete", "deletes a git branch, merged or not");
+      if (has(rest, /^-[a-zA-Z]*[fCM]$|^--force$/) && operands(rest).length) return add(ctx, "delete", "moves or replaces another git branch");
+      return;
+    case "stash":
+      if (/^(drop|clear)$/.test(restValues[0] ?? "")) return add(ctx, "delete", "drops a git stash, which every worktree shares");
+      break;
+    case "worktree":
+      // A forced remove deletes the folder and whatever is uncommitted in it; a scratch worktree is the bot's own.
+      if (/^(remove|rm)$/.test(restValues[0] ?? "") && has(rest, /^(-f|--force)$/)) {
+        const targets = operands(rest).slice(1);
+        if (!targets.length) return add(ctx, "delete", "removes a worktree with its changes");
+        for (const target of targets) change(ctx, "remove", target);
+      }
+      return;
+    case "reflog":
+      if (/^(expire|delete|drop)$/.test(restValues[0] ?? "")) return add(ctx, "delete", "discards git history");
+      return;
+    case "gc": case "prune":
+      if (sub === "prune" || has(rest, /^--prune/)) return add(ctx, "delete", "discards unreachable git history");
+      return;
+    case "update-ref":
+      if (has(rest, /^-d$|^--stdin$/)) return add(ctx, "delete", "deletes a git ref");
+      return;
+    case "filter-branch": case "filter-repo":
+      return add(ctx, "delete", "rewrites git history");
+    case "replace":
+      if (has(rest, /^-d$|^--delete$/)) add(ctx, "delete", "deletes a git replacement");
+      return;
+    case "clone": {
+      const plain = operands(rest, /^-[obcju]$|^--(origin|branch|config|depth|reference|separate-git-dir|template|jobs|filter|upload-pack)$/);
+      const target = plain[1] ?? (plain[0]?.texts?.[0] ? literal(base(plain[0].texts[0].replace(/\.git\/?$/, "").replace(/\/+$/, "")) || ".") : unknown());
+      return change(ctx, "edit", target, "clones into");
+    }
+    case "init":
+      return change(ctx, "edit", operands(rest, /^--(template|separate-git-dir|initial-branch|object-format)$|^-b$/)[0] ?? repo, "creates a repository in");
+  }
+  if (GIT_READS.test(sub)) {
+    if (sub === "config" && !restValues.some((value) => /^(--get|--get-all|--get-regexp|--list|-l|get|list)$/.test(value))) {
+      if (has(rest, /^--global$|^--system$/)) add(ctx, "write", "changes git's settings for every repository");
+      else change(ctx, "edit", repo, "changes the git settings of");
+    }
+    if (sub === "remote" && /^(add|remove|rm|rename|set-url|set-head|set-branches|prune)$/.test(restValues[0] ?? "")) change(ctx, "edit", repo, "changes the remotes of");
+    if (sub === "submodule" && /^(update|add|deinit|sync|init|absorbgitdirs|set-url|set-branch)$/.test(restValues[0] ?? "")) change(ctx, /^deinit$/.test(restValues[0]!) ? "remove" : "edit", repo, "changes the submodules of");
+    return;
+  }
+  // Everything else changes the repository: free inside the workspace, outside a write, or a delete when it throws away work.
+  const discards = GIT_DISCARDS.test(sub) && (sub !== "reset" || has(rest, /^--(hard|merge|keep)$/)) && (sub !== "checkout" || has(rest, /^(-f|--force|--)$/) || rest.length > 1) && (sub !== "switch" || has(rest, /^(-f|--force|--discard-changes)$/)) && (sub !== "stash" || /^(drop|clear)$/.test(restValues[0] ?? ""));
+  change(ctx, discards ? "remove" : "edit", { ...repo, texts: repo.texts?.map((text) => (discards ? `${text}/x` : text)) ?? null }, discards ? "throws away changes in" : `changes the repository (git ${sub}) in`);
+}
+
+function push(args: readonly Arg[], ctx: Ctx): void {
+  const values = args.map((arg) => arg.value).filter((value) => !value.startsWith("--"));
+  if (has(args, /^(-d|--delete|--prune|--mirror)$/)) return add(ctx, "delete", "deletes branches on the remote");
+  if (has(args, /^(--force|--force-with-lease(=\S*)?|--force-if-includes)$/) || values.some((value) => /^-[a-zA-Z]*f[a-zA-Z]*$/.test(value))) return add(ctx, "delete", "force-pushes, which overwrites history on the remote");
+  if (has(args, /^--(tags|follow-tags|all)$/)) return add(ctx, "release", "pushes tags or every branch");
+  const refs = operands(args, /^-o$|^--(push-option|repo|receive-pack|exec|signed)$/).slice(1);
+  for (const ref of refs) {
+    const text = ref.texts?.[0] ?? "";
+    if (!ref.texts) return add(ctx, "release", "pushes a ref it can't read");
+    if (text.startsWith("+")) return add(ctx, "delete", "force-pushes, which overwrites history on the remote");
+    if (text.startsWith(":")) return add(ctx, "delete", "deletes a branch on the remote");
+    const destination = text.includes(":") ? text.slice(text.indexOf(":") + 1) : text;
+    if (PROTECTED_BRANCH.test(destination)) return add(ctx, "release", `pushes to ${destination}`);
+    if (/^refs\/tags\//.test(destination) || /^v\d+(\.\d+)*/.test(destination)) return add(ctx, "release", `pushes the tag ${destination}`);
+  }
+}
+
+function forge(program: string, args: readonly Arg[], ctx: Ctx): void {
+  const plain = operands(args, /^-[RX]$|^--(repo|hostname|method|jq|template|input|field|raw-field|header)$/).map((arg) => arg.value);
+  const [group = "", action = ""] = plain;
+  const name = `${program} ${group} ${action}`.trim();
+  if (group === "api") {
+    const method = (option(args, /^(-X|--method)$/)?.texts?.[0] ?? (has(args, /^(-f|-F|--field|--raw-field|--input)(=|$)/) ? "POST" : "GET")).toUpperCase();
+    const graphql = /^\/?graphql$/.test(action);
+    if (graphql) { if (args.some((arg) => /\bmutation\b/.test(arg.value))) add(ctx, "write", "changes something through the GitHub API"); return; }
+    return web(ctx, method, `${program} api`);
+  }
+  if (/^(pr|mr)$/.test(group) && action === "merge") return add(ctx, "release", `merges a pull request (${name})`);
+  if (group === "release" && /^(create|edit|upload|new)$/.test(action)) return add(ctx, "release", `changes a release (${name})`);
+  if (/^(delete|delete-asset|remove|rm)$/.test(action)) return add(ctx, "delete", `deletes on the forge (${name})`);
+  if (group === "repo" && action === "sync" && has(args, /^--force$/)) return add(ctx, "delete", "force-syncs a repository");
+  if (group === "repo" && /^(create|edit|rename|archive|unarchive|deploy-key|set-default)$/.test(action)) return add(ctx, "write", `changes a repository (${name})`);
+  if (/^(issue|pr|mr)$/.test(group) && /^(close|reopen|comment|review|lock|unlock|transfer|pin|unpin|note|approve|revoke)$/.test(action)) return add(ctx, "write", `writes on the forge (${name})`);
+  if (/^(secret|variable|label|gist|ssh-key|gpg-key|ruleset|cache|codespace)$/.test(group) && /^(set|create|edit|add|clone|import)$/.test(action)) return add(ctx, "write", `writes on the forge (${name})`);
+  if (/^(workflow|run|ci|pipeline)$/.test(group) && /^(run|rerun|cancel|enable|disable|retry|trigger)$/.test(action)) return add(ctx, "write", `runs or stops CI (${name})`);
+}
+
+// Containers and clusters ------------------------------------------------------
+
+const DOCKER_DELETES: Record<string, RegExp> = {
+  "": /^(rm|rmi|prune)$/,
+  container: /^(rm|prune)$/,
+  image: /^(rm|prune)$/,
+  volume: /^(rm|prune)$/,
+  network: /^(rm|prune)$/,
+  system: /^prune$/,
+  builder: /^prune$/,
+  buildx: /^(prune|rm)$/,
+  context: /^(rm|remove)$/,
+  secret: /^rm$/,
+  config: /^rm$/,
+  service: /^rm$/,
+  stack: /^(rm|down)$/,
+  node: /^rm$/,
+  plugin: /^rm$/,
+  compose: /^(down|rm)$/,
+  machine: /^rm$/,
+};
+const DOCKER_READS = /^(ps|logs|inspect|stats|images|version|info|top|port|history|events|diff|search|ls|list|df|show|config|login|logout|build|pull|buildx|wait|export|save)$/;
+
+function docker(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  let start = 0;
+  while (start < args.length && args[start]!.value.startsWith("-")) start += /^(--context|-c|--host|-H|--log-level|-l|--config|--tlscacert|--tlscert|--tlskey)$/.test(args[start]!.value) ? 2 : 1;
+  const words = args.slice(start);
+  const values = words.map((arg) => arg.value);
+  const compose = /compose$/.test(program);
+  const [group, action] = compose ? ["compose", values[0] ?? ""] : DOCKER_DELETES[values[0] ?? ""] !== undefined && values[0] !== "" ? [values[0]!, values[1] ?? ""] : ["", values[0] ?? ""];
+  const inner = dockerExecCommand(compose ? "docker-compose" : program, words.map((arg) => wordOf(arg.texts?.length === 1 ? arg.texts[0]! : arg.value, Boolean(arg.texts))));
+  if (inner) return walkRemote(inner.map((word) => quote(word.value)).join(" "), ctx, "a container");
+  if (/^(exec|attach)$/.test(action) || (group === "compose" && /^(exec|run)$/.test(action))) return add(ctx, "unclear", "runs a command inside a container");
+  if (DOCKER_DELETES[group]?.test(action)) {
+    if (group === "compose" && action === "down" && !has(words, /^(-v|--volumes|--rmi)$/)) return add(ctx, "delete", "removes the compose project's containers");
+    return add(ctx, "delete", `deletes with ${program} ${[group, action].filter(Boolean).join(" ")}`);
+  }
+  if (action === "push" || (group === "compose" && action === "push")) return add(ctx, "release", `pushes an image with ${program}`);
+  if (group === "context" && /^(use|create|update|import)$/.test(action)) return add(ctx, "write", "switches which machine docker talks to");
+  if (action === "save" || action === "export") { const out = option(words, /^(-o|--output)$/); if (out) change(ctx, "overwrite", out); return; }
+  if (action === "cp") {
+    const plain = operands(words.slice(1));
+    if (plain.length === 2 && !/^[\w.-]+:/.test(plain[1]!.value)) change(ctx, "replace", plain[1]!);
+    else add(ctx, "write", "copies into a container");
+    return;
+  }
+  if (!action || DOCKER_READS.test(action) || (group && /^(ls|list|inspect|show|df|history|logs|ps|top|images|config|version|events|port)$/.test(action))) return;
+  add(ctx, "write", `changes containers with ${program} ${[group, action].filter(Boolean).join(" ")}`);
+  void stdin;
+}
+
+const KUBECTL_VALUED = /^(-n|--namespace|-c|--container|--context|--kubeconfig|--cluster|--user|-l|--selector|-o|--output|-f|--filename|--pod-running-timeout|--field-selector|--token|-s|--server|--as|--request-timeout|--sort-by|--template|-p|--type|--since|--tail|--timeout)$/;
+
+function kubectl(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  const plain = operands(args, KUBECTL_VALUED).map((arg) => arg.value);
+  const verb = plain[0] ?? "";
+  if (verb === "exec") {
+    const inner = kubectlExecCommand(args.map((arg) => wordOf(arg.texts?.length === 1 ? arg.texts[0]! : arg.value, Boolean(arg.texts))));
+    if (!inner) return add(ctx, "unclear", "runs a command inside a container");
+    return walkRemote(inner.map((word) => quote(word.value)).join(" "), ctx, "a container");
+  }
+  if (verb === "delete") return add(ctx, "delete", `deletes from a cluster (${plain.slice(0, 3).join(" ")})`);
+  if (/^(get|describe|logs|top|explain|api-resources|api-versions|version|cluster-info|events|wait|port-forward|completion|diff|auth|kustomize|plugin|options|help)$/.test(verb)) return;
+  if (verb === "config" && /^(view|get-contexts|current-context|get-clusters|get-users)$/.test(plain[1] ?? "")) return;
+  if (verb === "rollout" && /^(status|history)$/.test(plain[1] ?? "")) return;
+  if (verb === "cp") {
+    const [, from, to] = plain;
+    if (to && !/^[\w.-]+:/.test(to)) change(ctx, "replace", literal(to));
+    else add(ctx, "write", "copies into a container");
+    void from;
+    return;
+  }
+  if (verb === "attach" || verb === "debug" || verb === "run") return add(ctx, verb === "run" ? "write" : "unclear", `runs something in a cluster (kubectl ${verb})`);
+  add(ctx, "write", `changes a cluster (kubectl ${plain.slice(0, 2).join(" ")})`);
+  void stdin;
+}
+
+function helm(args: readonly Arg[], ctx: Ctx): void {
+  const plain = operands(args, /^(-n|--namespace|--kube-context|--kubeconfig|-f|--values|--set|--set-string|--version|-o|--output|--repo|--timeout)$/).map((arg) => arg.value);
+  const verb = plain[0] ?? "";
+  if (/^(uninstall|delete|del|un)$/.test(verb)) return add(ctx, "delete", "uninstalls a release from a cluster");
+  if (verb === "push") return add(ctx, "release", "pushes a chart");
+  if (/^(list|ls|status|get|history|hist|template|show|inspect|search|version|lint|env|verify|dependency|dep|completion|help|pull|fetch|package)$/.test(verb)) return;
+  if (/^(repo|plugin|registry)$/.test(verb)) return;
+  add(ctx, "write", `changes a cluster (helm ${verb})`);
+}
+
+function infra(program: string, args: readonly Arg[], ctx: Ctx): void {
+  const plain = operands(args, /^-(var|var-file|target|state|chdir|s|stack)$/).map((arg) => arg.value);
+  const [verb = "", sub = ""] = plain;
+  if (verb === "destroy" || (verb === "apply" && has(args, /^-destroy$/)) || (verb === "state" && sub === "rm") || (verb === "workspace" && sub === "delete") || (verb === "stack" && sub === "rm")) return add(ctx, "delete", `destroys infrastructure (${program} ${verb})`);
+  // Applying a plan can replace or remove resources as it goes: a deploy.
+  if (/^(apply|up|update)$/.test(verb)) return add(ctx, "release", `deploys infrastructure (${program} ${verb})`);
+  if (/^(import|taint|untaint|force-unlock|refresh|cancel)$/.test(verb) || (verb === "state" && /^(mv|push|replace-provider)$/.test(sub))) return add(ctx, "write", `changes infrastructure (${program} ${verb})`);
+}
+
+function cloud(program: string, args: readonly Arg[], ctx: Ctx): void {
+  const words = operands(args, /^--(profile|region|project|zone|output|query|config|context|app|account|endpoint-url|subscription|resource-group|env|environment)$|^-[apr]$/).map((arg) => arg.value);
+  const verbs = words.slice(0, 4);
+  if (has(args, /^--delete(-removed)?$/) || verbs.some((word) => /(^|[-:])(delete|destroy|rm|rb|remove|purge|prune|terminate|uninstall|drop|reset|wipe|cleanup|dedupe)($|[-:])/i.test(word)) || (program === "rclone" && /^(sync|move|moveto|bisync)$/.test(verbs[0] ?? ""))) {
+    return add(ctx, "delete", `deletes with ${program} ${verbs.join(" ")}`.trim());
+  }
+  if (verbs.some((word) => RELEASE_WORD.test(word)) || has(args, /^--prod$/)) return add(ctx, "release", `deploys with ${program} ${verbs.join(" ")}`.trim());
+  if (verbs.some((word) => /(^|[-:])(create|put|update|set|start|stop|reboot|restart|modify|run|attach|detach|tag|untag|invoke|send|apply|import|restore|cp|mv|sync|upload|enable|disable|add|register|deregister|associate|disassociate|authorize|revoke|scale|copy|move|mkdir|touch|mb|rename|replace|execute|exec|push|link|unlink|promote|rollback|resize|reset|grant)($|[-:])/i.test(word))) {
+    return add(ctx, "write", `changes cloud resources (${program} ${verbs.join(" ")})`);
+  }
+}
+
+// Data -----------------------------------------------------------------------
+
+function database(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  const values = args.map((arg) => arg.value);
+  const texts: (string | null)[] = [];
+  let file: Arg | null = null;
+  let target: string | null = null;
+  const textFlags = /^(-c|--command|-e|--execute|--eval|-q|--query|-Q|-cmd)$/;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]!;
+    const inline = /^(--command|--execute|--eval|--query|--file)=(.*)$/s.exec(value);
+    if (inline) { if (inline[1] === "--file") file = literal(inline[2]!); else texts.push(inline[2]!); continue; }
+    if (textFlags.test(value)) { const next = args[++i]; texts.push(next?.texts?.length === 1 ? next.texts[0]! : null); continue; }
+    if (/^(-f|--file|-i|--input|--queries-file)$/.test(value)) { file = args[++i] ?? unknown(); continue; }
+    if (/^(-h|--host|-p|--port|-U|--username|-u|--user|-d|--dbname|-D|--database|-P|-W|-S|-separator|-newline|-nullvalue|--authenticationDatabase|--set|-v|--variable)$/.test(value)) { if (/^(-d|--dbname|-D|--database)$/.test(value)) target = args[i + 1]?.texts?.[0] ?? null; i++; continue; }
+    if (value.startsWith("-")) continue;
+    // sqlite3/duckdb: the database file, then SQL; others: the database name, or a connection string.
+    if (target === null && !/^(clickhouse|clickhouse-client|sqlcmd|mongosh|mongo)$/.test(program)) { target = args[i]!.texts?.[0] ?? "?"; continue; }
+    if (/^(sqlite3|duckdb)$/.test(program)) texts.push(args[i]!.texts?.length === 1 ? args[i]!.texts![0]! : null);
+  }
+  // A database file in the workspace is the workspace's own.
+  if (/^(sqlite3|duckdb)$/.test(program)) {
+    if (has(args, /^-?-readonly$/) || /[?&]mode=ro(&|$)/.test(target ?? "")) return;
+    const path = (target ?? "").replace(/^file:/, "").replace(/\?.*$/, "");
+    if (!path || path === ":memory:") return;
+    const located = locate(literal(path), ctx, "follow");
+    if (located?.every((place) => inside(place, ctx, "remove"))) return;
+  }
+  if (file) texts.push(namedScript(file, ctx));
+  if (!texts.length && has(args, /^(-l|--list|-V|--version|--help|-\?)$/)) return;
+  if (!texts.length) {
+    const script = stdinScript(stdin, ctx);
+    if (script === undefined) return add(ctx, "unclear", `opens an interactive ${program} session`);
+    texts.push(script);
+  }
+  const mongo = /^(mongosh|mongo)$/.test(program);
+  for (const text of texts) {
+    if (text === null) return add(ctx, "unclear", `runs ${mongo ? "database commands" : "SQL"} it can't read with ${program}`);
+    const kind = mongo ? mongoKind(text) : sqlKind(text);
+    if (kind === "delete") return add(ctx, "delete", `deletes data with ${program}${target ? ` in ${target}` : ""}`);
+    if (kind === "write") add(ctx, "write", `writes data with ${program}${target ? ` in ${target}` : ""}`);
+    if (kind === "unclear") return add(ctx, "unclear", `runs shell commands from ${program}`);
+  }
+}
+
+function mongoKind(script: string): "delete" | "write" | null {
+  if (/\.(deleteOne|deleteMany|remove|drop|dropDatabase|dropIndex|dropIndexes|findOneAndDelete|findAndModify)\s*\(/.test(script)) return "delete";
+  if (/\.(insert\w*|update\w*|replaceOne|findOneAndUpdate|findOneAndReplace|createIndex|createCollection|renameCollection|bulkWrite|createUser|grantRolesToUser)\s*\(/.test(script)) return "write";
+  return null;
+}
+
+const REDIS_DELETES = /^(del|unlink|flushall|flushdb|hdel|srem|zrem|zremrangebyscore|zremrangebyrank|zremrangebylex|lrem|ltrim|lpop|rpop|spop|zpopmin|zpopmax|blpop|brpop|blmove|lmpop|getdel|xdel|xtrim|xgroup|script|function|swapdb)$/i;
+const REDIS_READS = /^(get|mget|getrange|strlen|keys|scan|sscan|hscan|zscan|hget|hmget|hgetall|hkeys|hvals|hlen|hexists|hstrlen|smembers|scard|sismember|smismember|srandmember|sdiff|sinter|sunion|zrange\w*|zrevrange\w*|zscore|zmscore|zcard|zcount|zlexcount|zrank|zrevrank|lrange|llen|lindex|lpos|type|ttl|pttl|expiretime|exists|info|ping|dbsize|memory|client|slowlog|config|xrange|xrevrange|xread|xlen|xinfo|xpending|pubsub|time|lastsave|role|command|object|dump|echo|select|auth|hello|bitcount|bitpos|getbit|pfcount|geopos|geodist|georadius_ro|geosearch|monitor|latency|module|acl|cluster|debug|randomkey|subscribe|psubscribe)$/i;
+
+function redis(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  const plain = operands(args, /^-[hpanucr]$|^--(user|pass|askpass|tls|cacert|cert|key|sni|pattern|count|eval|ldb|rdb|pipe-timeout|i|e)$/).map((arg) => arg.value);
+  if (has(args, /^--(scan|bigkeys|memkeys|hotkeys|stat|latency\S*|intrinsic-latency)$/) && !plain.length) return;
+  if (has(args, /^--(rdb|pipe)$/)) return add(ctx, "write", "writes Redis data in bulk");
+  const lines = plain.length ? [plain.join(" ")] : (() => {
+    const script = stdinScript(stdin, ctx);
+    return typeof script === "string" ? script.split("\n").map((line) => line.trim()).filter(Boolean) : null;
+  })();
+  if (!lines) return add(ctx, "unclear", "runs Redis commands it can't read");
+  for (const line of lines) {
+    const [name = "", sub = ""] = line.split(/\s+/);
+    if (REDIS_DELETES.test(name) && !(/^(script|function)$/i.test(name) && !/^(flush|delete|kill)$/i.test(sub)) && !(/^xgroup$/i.test(name) && !/^(destroy|delconsumer)$/i.test(sub))) return add(ctx, "delete", `deletes Redis data (${name.toLowerCase()})`);
+    if (!REDIS_READS.test(name) || (/^config$/i.test(name) && !/^get$/i.test(sub))) add(ctx, "write", `writes Redis data (${name.toLowerCase()})`);
+  }
+}
+
+// Packages and tools -------------------------------------------------------------
+
+function packages(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
+  const plain = operands(args, /^-[wC]$|^--(prefix|workspace|filter|dir|cwd|registry|tag|otp|access)$/).map((arg) => arg.value);
+  const [verb = "", next = ""] = plain;
+  if (/^(publish|pub)$/.test(verb)) return add(ctx, "release", `publishes a package with ${program}`);
+  if (verb === "unpublish") return add(ctx, "delete", `unpublishes a package with ${program}`);
+  if (/^(deprecate|dist-tag|dist-tags|owner|access)$/.test(verb) && !/^(ls|list)$/.test(next)) return add(ctx, "release", `changes a published package with ${program}`);
+  // Runners: `npx tsx x.mts`, `bunx wrangler deploy`, `npm run deploy`, `yarn release`.
+  if (/^(npx|pnpx|bunx)$/.test(program) || ((program === "pnpm" || program === "yarn" || program === "bun") && /^(dlx|x)$/.test(verb)) || (program === "npm" && /^(exec|x)$/.test(verb))) {
+    const from = args.findIndex((arg) => !arg.value.startsWith("-") && !/^(dlx|x|exec)$/.test(arg.value));
+    if (from >= 0) run([...args.slice(from)], stdin, ctx);
+    return;
+  }
+  if (program === "deno" && verb === "run") {
+    const file = args.find((arg, i) => i > 0 && !arg.value.startsWith("-"));
+    if (file) javascript([file], stdin, ctx);
+    return;
+  }
+  if (program === "bun" && verb && !/^(run|test|install|add|remove|update|build|x|create|init|link|pm|upgrade|outdated|i|a|rm)$/.test(verb) && /\.(m?[jt]s|tsx?)$/.test(verb)) return javascript(args, stdin, ctx);
+  const script = /^(run|run-script|rs)$/.test(verb) ? next : (program === "yarn" || program === "pnpm" || program === "bun") && !/^(install|add|remove|i|up|upgrade|why|info|list|ls|test|t|build|dev|exec|dlx|create|init|link|unlink|outdated|audit|config|cache|store|import|patch|rebuild|prune|dedupe|licenses|pack|version|workspace|workspaces|node|bin|global|set|plugin|constraints|explain|stage)$/.test(verb) ? verb : "";
+  if (RELEASE_WORD.test(script)) add(ctx, "release", `runs the ${script} script`);
+}
+
+function paseo(args: readonly Arg[], ctx: Ctx): void {
+  const text = args.map((arg) => arg.value).join(" ");
+  if (/^(permit\s+allow|agent\s+mode|terminal\s+send\S*)\b/.test(text) || /--mode[\s=]+\S*(bypass|full|yolo|dangerous)/i.test(text)) return add(ctx, "unclear", "lifts another session's approvals");
+  if (/^((agent|workspace|schedule|host|project)\s+)?(kill|rm|delete|remove|archive|stop)\b/.test(text)) return add(ctx, "delete", `stops or removes something in Paseo (paseo ${args.slice(0, 2).map((arg) => arg.value).join(" ")})`);
+  if (/^daemon\s+(restart|stop)\b/.test(text)) return add(ctx, "write", "restarts the Paseo daemon");
+}
+
+// When bash's syntax beats the parser ---------------------------------------------
+
+/** A command the parser gave up on: read word by word, everything it can't pin down counted as unknown. */
+function fallback(text: string, ctx: Ctx): void {
+  const body = text.replace(/<<-?\s*(['"]?)([A-Za-z_]\w*)\1([^\n]*)\n[\s\S]*?\n\s*\2(?=\s|$)/g, "$3\n");
+  if (/(^|[\s;&|(`])eval\s|\$\{IFS\b/.test(body)) add(ctx, "unclear", BUILT);
+  const segments: string[][] = [[]];
+  const redirects: { op: string; target: string }[] = [];
+  for (const word of tokens(body)) {
+    if (word === ";") segments.push([]);
+    else segments.at(-1)!.push(word);
+  }
+  for (const segment of segments) {
+    const words: string[] = [];
+    for (let i = 0; i < segment.length; i++) {
+      const word = segment[i]!;
+      if (/^\d*[<>]/.test(word) && /^[\d<>&|]+$/.test(word)) {
+        const target = segment[++i] ?? "";
+        if (word.includes(">") && !(word.endsWith("&") && /^(\d+|-)$/.test(target))) redirects.push({ op: word.replace(/^\d+/, ""), target });
+        continue;
+      }
+      words.push(word);
+    }
+    for (const { op, target } of redirects.splice(0)) change(ctx, op.includes(">>") ? "edit" : "overwrite", fuzzy(target, ctx));
+    let at = 0;
+    while (at < words.length && /^[A-Za-z_]\w*=/.test(words[at]!)) at++;
+    if (at >= words.length) continue;
+    if (/[`$]/.test(words[at]!)) { add(ctx, "unclear", NAMED); continue; }
+    const args = words.slice(at).map((word) => fuzzy(word, ctx));
+    // Anything fed on stdin was dropped with the heredocs, so a program reading a script from it can't be judged.
+    const reads = /^(bash|sh|zsh|python3?|node|psql|mysql|sqlite3|redis-cli)$/.test(base(words[at]!)) && !words.slice(at + 1).some((word) => /^-[a-zA-Z]*[ce]$|^--(command|execute|eval)$/.test(word) || !word.startsWith("-"));
+    run(args, reads ? { kind: "pipe" } : { kind: "none" }, ctx);
+    if (/^(cd|pushd|popd)$/.test(base(words[at]!))) ctx.cwds = null;
+  }
+}
+
+function fuzzy(word: string, ctx: Ctx): Arg {
+  if (/[`]|\$\(/.test(word)) return unknown(word);
+  if (/\$/.test(word)) return { value: word, texts: expandVariables(word, ctx), glob: /[*?[]/.test(word) };
+  return { value: word, texts: [word.replace(/^~(?=\/|$)/, ctx.ws.home ?? "~")], glob: /[*?[]/.test(word) };
+}
+
+/** Words outside quotes, with separators and redirects as words of their own. */
+function tokens(text: string): string[] {
+  const out: string[] = [];
+  let word = "";
+  let started = false;
+  const flush = () => { if (started) out.push(word); word = ""; started = false; };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\" && i + 1 < text.length) { word += text[++i]!; started = true; continue; }
+    if (ch === "'" || ch === '"') {
+      const end = text.indexOf(ch, i + 1);
+      word += text.slice(i + 1, end < 0 ? undefined : end);
+      started = true;
+      if (end < 0) break;
+      i = end;
+      continue;
+    }
+    if (ch === ">" || ch === "<") {
+      const digits = /^\d*$/.test(word) ? word : "";
+      if (!digits) flush(); else { word = ""; started = false; }
+      let op = digits + ch;
+      while (text[i + 1] === ch || text[i + 1] === "|" || text[i + 1] === "&") op += text[++i]!;
+      out.push(op);
+      continue;
+    }
+    if (/[|;&\n()]/.test(ch)) { flush(); if (out.at(-1) !== ";") out.push(";"); continue; }
+    if (/\s/.test(ch)) { flush(); continue; }
+    word += ch;
+    started = true;
+  }
+  flush();
+  return out;
+}

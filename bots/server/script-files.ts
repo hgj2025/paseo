@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
+import type { PathProbe } from "../shared/effects";
 
-// Local scripts a command feeds to a shell on stdin (`ssh host 'bash -s' <
-// /abs/audit.sh`). The read-only check reads the script and judges what's in
-// it. The agent runs the command after the answer and reads the file again,
-// so the file could change in between; only the agent's own files qualify
-// (owned by this user, writable by no one else), and the approval log keeps
-// the sha256 of what was judged.
+// Local scripts a command runs: fed to a shell on stdin (`ssh host 'bash -s'
+// < /abs/audit.sh`, `bash -s < x.sh`) or named (`bash /abs/x.sh`, `python3
+// x.py`). The checks read the script and judge what's in it. The agent runs
+// the command after the answer and reads the file again, so the file could
+// change in between; only the agent's own files qualify (owned by this user,
+// writable by no one else), and the approval log keeps the sha256 of what was
+// judged.
 
 const MAX_BYTES = 256 * 1024;
 const REMEMBERED = 200;
@@ -18,8 +20,10 @@ export interface ScriptRead {
   bytes: number;
 }
 
-/** What was last read for each path, for the approval log. */
-const reads = new Map<string, ScriptRead>();
+/** What was last read for each path, and when, for the approval log. */
+const reads = new Map<string, ScriptRead & { at: number }>();
+/** A read this long before the log line belongs to an earlier request. */
+const FRESH_MS = 10_000;
 
 /** A script's text, or null for a file that's missing, too large, binary, or that someone else could change. */
 export function readLocalScript(path: string): string | null {
@@ -43,7 +47,7 @@ export function readLocalScript(path: string): string | null {
     if (bytes.includes(0)) return null;
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     reads.delete(path);
-    reads.set(path, { path, sha256: createHash("sha256").update(bytes).digest("hex"), bytes: offset });
+    reads.set(path, { path, sha256: createHash("sha256").update(bytes).digest("hex"), bytes: offset, at: Date.now() });
     if (reads.size > REMEMBERED) reads.delete(reads.keys().next().value!);
     return text;
   } catch {
@@ -53,7 +57,37 @@ export function readLocalScript(path: string): string | null {
   }
 }
 
-/** The scripts a command redirects in that were read for its check. */
-export function scriptsReadFor(command: string): ScriptRead[] {
-  return [...reads.values()].filter((read) => new RegExp(`<\\s*['"]?${read.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(['"\\s;|&)]|$)`).test(command));
+/** The scripts read for a command's check: every word of it that, from `cwd`, names one just read. */
+export function scriptsReadFor(command: string, cwd: string): ScriptRead[] {
+  const now = Date.now();
+  const named = new Set<string>();
+  for (const word of command.split(/[\s'"`;|&()<>=]+/)) {
+    if (!word || word.startsWith("-")) continue;
+    named.add(word.startsWith("/") ? word : join(cwd, word));
+  }
+  return [...reads.values()].filter((read) => now - read.at < FRESH_MS && named.has(read.path)).map(({ path, sha256, bytes }) => ({ path, sha256, bytes }));
 }
+
+/** The file system as the command checks see it: symlinks resolved, folders listed. */
+export const fileProbe: PathProbe = {
+  real(path) {
+    try { return realpathSync(path); } catch {
+      // A path that doesn't exist yet lands where its nearest existing folder really is.
+      const parent = dirname(path);
+      if (parent === path) return path;
+      const real = fileProbe.real(parent);
+      return join(real, path.slice(parent.length + 1));
+    }
+  },
+  kind(path) {
+    try {
+      const stat = lstatSync(path);
+      return stat.isDirectory() ? "dir" : "file";
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : null;
+    }
+  },
+  list(dir) {
+    try { return readdirSync(dir); } catch { return null; }
+  },
+};

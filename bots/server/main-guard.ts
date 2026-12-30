@@ -4,10 +4,11 @@ import { dirname, join } from "node:path";
 import type { Bot } from "../shared/bot";
 import { CHANNEL_LABEL } from "../shared/channels";
 import { MAIN_CHAT_LABEL, ROUTINE_LABEL } from "../shared/chat";
-import { coordinates, EDIT_REFUSED, editedFile, editsOutside, explainsRefusals, isDirectEditRequest, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, workerMayRun } from "../shared/coordination";
+import { approvalPolicy } from "../shared/approval-policy";
+import { coordinates, EDIT_REFUSED, editedFile, editsOutside, explainsRefusals, isDirectEditRequest, isMemoryPath, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, toolEditEffect, workerReason } from "../shared/coordination";
 import { drivesSignedInBrowser, personOnly } from "../shared/person-only";
 import { ASKED_BY_LABEL } from "../shared/handoff";
-import { irreversibleReason, isSafeReadOnlyCommand, withinFolder, type PermissionSubject } from "../shared/rules";
+import { type Effect, irreversibleReason, isSafeReadOnlyCommand, withinFolder, type PermissionSubject, type Workspace } from "../shared/rules";
 import { controlsPaseo } from "../shared/runaway";
 import type { WorkerOrigin } from "../shared/workers";
 import { pluginDataPath } from "./bot-home";
@@ -69,8 +70,25 @@ export class MainGuard {
 
   /** Workers ask too (see workerMode); the person agreed to have these answered for them. */
   approvesWorker(origin: WorkerOrigin, worker: { id: string; cwd: string }, request: GuardRequest, subject: PermissionSubject): boolean {
-    if (!workerMayRun(request, subject, worker.cwd === origin.repo ? null : worker.cwd, { scratch: SCRATCH, home: this.paths.home() })) return false;
+    if (this.workerReason(origin, worker, request, subject)) return false;
     return !this.needsPerson(worker.id, request, subject);
+  }
+
+  /** Why a worker's request needs the person, judged against its worktree; for approving and for the log. */
+  workerReason(origin: WorkerOrigin, worker: { cwd: string }, request: GuardRequest, subject: PermissionSubject): Effect | null {
+    return workerReason(request, subject, worker.cwd === origin.repo ? null : worker.cwd, { scratch: SCRATCH, home: this.paths.home(), repo: origin.repo });
+  }
+
+  /**
+   * A main chat's workspace: its folder, the bot's working folder and repositories,
+   * and scratch. The plugin's data and the worktrees can be written there, not deleted.
+   */
+  mainWorkspace(bot: Bot, cwd: string): Workspace {
+    const data = this.paths.data();
+    const home = this.paths.home();
+    const worktrees = join(dirname(dirname(data)), "worktrees");
+    const roots = [cwd, bot.cwd ?? "", ...bot.repos.map((repo) => repo.path.trim()), ...SCRATCH].filter(Boolean);
+    return { roots, home, editable: (path) => withinFolder(data, path) || withinFolder(worktrees, path) || isMemoryPath(path, home) || (withinFolder(home, path) && /\/projects\/[^/]+\/memory\//.test(path)) };
   }
 
   /**
@@ -102,7 +120,11 @@ export class MainGuard {
       const target = projectEdit(request, subject, { roots, own: [data, ...SCRATCH], home });
       if (target && inRepository(target)) return { type: "deny", message: EDIT_REFUSED };
     }
-    if (editsOutside(request, subject, [chat.cwd, data, ...SCRATCH, ...roots], home) || this.needsPerson(chat.id, request, subject)) return { type: "ask" };
+    // Writing outside the bot's folders is the person's while ASK_OUTSIDE_WRITES is on; a Write over a file
+    // outside, like a command deleting there (shouldAutoApproveMainChat), asks either way.
+    const edit = toolEditEffect(request, subject, this.mainWorkspace(bot, chat.cwd), home);
+    const outside = (edit !== null && edit.kind !== "write") || (approvalPolicy.askOutsideWrites && editsOutside(request, subject, [chat.cwd, data, ...SCRATCH, ...roots], home));
+    if (outside || this.needsPerson(chat.id, request, subject)) return { type: "ask" };
     if (project && !this.editing.has(chat.id) && subject.kind === "command" && explainsRefusals(chat.provider)) {
       const count = (this.lookups.get(chat.id) ?? 0) + 1;
       this.lookups.set(chat.id, count);

@@ -32,8 +32,10 @@ export interface ApprovalEntry {
   decided_by: string;
   reason: string | null;
   requestId?: string;
-  /** Local scripts the command feeds to a shell, as they were when judged; the agent reads them again when it runs. */
+  /** Local scripts the command runs, as they were when judged; the agent reads them again when it runs. */
   scripts?: ScriptRead[];
+  /** For a request left to the person: deleting outside the workspace, writing outside it (ASK_OUTSIDE_WRITES), a release, or a command that hides what it runs. */
+  category?: "delete" | "write" | "release" | "unclear";
 }
 
 export function sessionKind(labels: Record<string, string> | null): SessionKind {
@@ -101,11 +103,11 @@ export function describeRequest(request: { name?: string }, subject: PermissionS
 /** The scripts a command was judged by, for its log line. */
 export function scriptsField(subject: PermissionSubject | null): { scripts?: ScriptRead[] } {
   if (subject?.kind !== "command") return {};
-  const scripts = scriptsReadFor(subject.command);
+  const scripts = scriptsReadFor(subject.command, subject.cwd);
   return scripts.length ? { scripts } : {};
 }
 
-type Pending = Omit<ApprovalEntry, "time" | "decision" | "decided_by" | "reason">;
+type Pending = Omit<ApprovalEntry, "time" | "decision" | "decided_by" | "reason" | "category">;
 
 export class ApprovalLog {
   private readonly pending = new Map<string, Pending>();
@@ -125,7 +127,7 @@ export class ApprovalLog {
       const line = `${JSON.stringify({ time, ...entry })}\n`;
       const dir = this.dir();
       if (entry.decision === "ask" && entry.requestId) {
-        const { decision: _decision, decided_by: _by, reason: _reason, ...pending } = entry;
+        const { decision: _decision, decided_by: _by, reason: _reason, category: _category, ...pending } = entry;
         this.pending.set(entry.requestId, pending);
         if (this.pending.size > PENDING_MAX) this.pending.delete(this.pending.keys().next().value!);
       }
