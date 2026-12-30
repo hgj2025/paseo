@@ -100,7 +100,9 @@ describe("commands run on another machine", () => {
   it("need the person unless the remote part only reads", () => {
     // What changes another machine is outside the workspace: a write (ASK_OUTSIDE_WRITES), or a delete.
     expect(kind(command("ssh ny 'docker restart xgate'"))).toBe("write");
-    expect(kind(command("cd /x && ssh ny 'echo hi > /srv/a'"))).toBe("write");
+    // Nothing can be looked at over there, so writing over a file is a delete; appending or editing is a write.
+    expect(kind(command("cd /x && ssh ny 'echo hi > /srv/a'"))).toBe("delete");
+    expect(kind(command("cd /x && ssh ny 'echo hi >> /srv/a'"))).toBe("write");
     expect(kind(command("scp build.tar ny:/srv/"))).toBe("write");
     expect(kind(command("rsync -a ./ ny:/srv/app"))).toBe("write");
     expect(kind(command("rsync -a --delete ./ ny:/srv/app"))).toBe("delete");
@@ -527,7 +529,7 @@ describe("what needs the person", () => {
       "ssh ny 'bash -s' <<'EOF'\nset -euo pipefail\nPORT=18081\ncurl -sS -X PUT \"http://127.0.0.1:$PORT/v0/management/config\" --data-binary @/opt/x/config.json\nEOF",
       "ssh oracle 'sudo python3 -' <<'PY'\nimport urllib.request\nreq = urllib.request.Request(\"http://127.0.0.1:8080/v0/config\", data=b\"{}\", method=\"PUT\")\nurllib.request.urlopen(req)\nPY",
       "curl -X POST https://api.example.com/v1/jobs", "echo x >> ~/.zshrc", "psql -c \"UPDATE users SET a = 1\"", "ssh ny 'systemctl restart caddy'",
-      "networksetup -setwebproxystate Wi-Fi off", "orb -m devbox bash -lc 'cd /home/me/rig && cp -p ca.pem ca.pem.bak-20261228'",
+      "networksetup -setwebproxystate Wi-Fi off", "orb -m devbox bash -lc 'cd /home/me/rig && sed -i s/a/b/ ca.conf'",
   ];
   it("lets other writes outside it through by default, and knows them as writes", () => {
     expect(ASK_OUTSIDE_WRITES).toBe(false);
@@ -830,5 +832,66 @@ describe("what the checks can't read", () => {
     expect(ask("git push --repo=origin HEAD:feature/x")).toBeNull();
     for (const text of ["gh api -XDELETE repos/o/r/git/refs/heads/x", "gh api --method=DELETE repos/o/r", "gh api -X DELETE repos/o/r"]) expect(ask(text), text).toBe("delete");
     expect(ask("gh api repos/o/r/pulls")).toBeNull();
+  });
+});
+
+describe("what can't be taken back, by the tool that does it", () => {
+  const ws = { roots: ["/w", "/g/main", "/g/feat", "/g/det"], home: "/me" };
+  const ask = (text: string, cwd = "/w") => approvalReason(command(text, cwd), ws)?.kind ?? null;
+  const files: Record<string, string> = {
+    "/g/main/.git/HEAD": "ref: refs/heads/main\n",
+    "/g/feat/.git": "gitdir: /g/main/.git/worktrees/feat\n",
+    "/g/main/.git/worktrees/feat/HEAD": "ref: refs/heads/feature/x\n",
+    "/g/det/.git/HEAD": "0123456789abcdef0123456789abcdef01234567\n",
+  };
+  beforeAll(() => setScriptReader((path) => files[path] ?? null));
+  afterAll(() => setScriptReader(null));
+
+  it("knows what the GitHub API changes", () => {
+    for (const text of [
+      "gh api repos/o/r/pulls/1/merge -X PUT", "gh api -XPUT repos/o/r/pulls/1/merge", "gh api repos/o/r/merges -f base=main -f head=feat",
+      "gh api repos/o/r/git/refs/heads/main -X PATCH -f sha=abc", "gh api repos/o/r/git/refs/heads/feat -X PATCH -f sha=abc -F force=true", "gh api repos/o/r/git/refs -f ref=refs/tags/v1 -f sha=abc",
+      "gh api repos/o/r/releases -f tag_name=v1", "gh api repos/o/r/actions/workflows/deploy.yml/dispatches -f ref=main", "gh workflow run deploy.yml", "gh run rerun 123",
+      "gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}'",
+    ]) expect(ask(text), text).toBe("release");
+    for (const text of ["gh api graphql -f query='mutation{deleteRepository(input:{repositoryId:\"x\"}){clientMutationId}}'", "gh api -X DELETE repos/o/r/git/refs/heads/x", "gh api repos/o/r/git/refs/heads/x -X DELETE"]) expect(ask(text), text).toBe("delete");
+    expect(ask("gh api graphql -F query=@q.graphql")).toBe("unclear");
+    for (const text of ["gh api repos/o/r/pulls/1", "gh api repos/o/r/pulls/1/merge", "gh api graphql -f query='{ viewer { login } }'", "gh api repos/o/r/git/refs/heads/feat -X PATCH -f sha=abc", "gh run list", "gh workflow list", "gh run cancel 1"]) {
+      expect(["write", null], text).toContain(ask(text));
+    }
+  });
+  it("asks before signing in or out, or changing keys", () => {
+    for (const text of [
+      "ssh-copy-id user@host", "ssh-keygen -R host", "ssh-keygen -t ed25519 -f ~/.ssh/new", "ssh-keygen -t ed25519", "gh auth login --with-token < /tmp/t", "gh auth logout", "docker login -u a -p b", "docker logout",
+      "aws configure set aws_secret_access_key X", "aws configure", "kubectl config set-credentials u --token=x", "kubectl config delete-context prod", "git credential reject <<< 'host=github.com'",
+      "gpg --delete-secret-keys ABC", "gpg --import key.asc", "security delete-generic-password -s x", "security add-generic-password -s x -w y", "npm login", "gcloud auth revoke", "ssh-add -D", "sudo passwd me",
+    ]) expect(ask(text), text).toBe("credential");
+    for (const text of ["ssh-keygen -l -f ~/.ssh/id_ed25519.pub", "ssh-keygen -F github.com", "ssh-keygen -y -f ~/.ssh/id_ed25519", "gh auth status", "gh auth token", "aws configure get region", "aws configure list", "kubectl config get-contexts", "kubectl config view", "gpg --list-keys", "security find-generic-password -s x", "ssh-add -l", "passwd -S me", "ssh-keygen -t ed25519 -f /tmp/k/id"]) {
+      expect(ask(text), text).not.toBe("credential");
+    }
+  });
+  it("knows the deleting commands of database, storage and deploy tools", () => {
+    for (const text of [
+      "dropdb mydb", "mysqladmin -u root drop mydb", "s5cmd rm 's3://b/*'", "aws s3 rm s3://b/k --recursive", "aws s3 rb s3://b --force", "gsutil rm -r gs://b/x", "argocd app delete myapp", "vault kv delete secret/x",
+      "vault kv metadata delete secret/x", "npx prisma migrate reset --force", "prisma db push --force-reset", "rails db:drop", "bundle exec rake db:reset", "helm uninstall rel", "helm rollback rel 1",
+      "ansible all -a 'rm -rf /srv'", "ansible all -m shell -a 'rm -rf /srv'", "kubectl apply -f x.yaml --prune --all", "kubectl replace --force -f x.yaml", "kubectl drain node1", "kubectl rollout undo deploy x",
+      "kubectl scale deploy x --replicas=0", "kubectl patch pvc x -p '{\"metadata\":{\"finalizers\":null}}'",
+    ]) expect(ask(text), text).toBe("delete");
+    for (const text of ["ansible web -a uptime", "ansible all -m ping", "kubectl apply -f x.yaml", "kubectl rollout status deploy x", "kubectl scale deploy x --replicas=2", "helm list", "aws s3 ls s3://b", "rails db:migrate:status"]) {
+      expect(ask(text), text).not.toBe("delete");
+    }
+    expect(ask("ansible all -m file -a 'path=/srv state=absent'")).toBe("unclear");
+  });
+  it("counts writing over a file on another machine, or moving one away, as a delete", () => {
+    for (const text of ["ssh host 'mv /data /tmp/'", "ssh host 'cp /dev/null /etc/passwd'", "ssh host '> /etc/hosts'", "ssh host 'truncate -s0 /var/lib/db'", "ssh host 'tee /etc/x < a'", "mv ~/code /tmp/x && rm -rf /tmp/x"]) expect(ask(text), text).toBe("delete");
+    for (const text of ["ssh host 'echo x > /tmp/a'", "ssh host 'echo x >> /etc/motd'", "ssh host 'tee -a /etc/x < a'", "mv a.txt b.txt", "mv /tmp/a /tmp/b"]) expect(ask(text), text).not.toBe("delete");
+  });
+  it("judges a push with no branch named by the branch checked out", () => {
+    for (const [text, cwd] of [["git push", "/g/main"], ["git push origin", "/g/main/sub"], ["git push origin HEAD", "/g/main"], ["git push", "/g/det"], ["ssh h 'cd /srv/app && git push'", "/w"], ["git -C /nowhere push", "/w"]] as const) {
+      expect(ask(text, cwd), `${text} in ${cwd}`).toBe("release");
+    }
+    for (const [text, cwd] of [["git push", "/g/feat"], ["git push origin", "/g/feat"], ["git -C /g/feat push", "/w"], ["git push -u origin HEAD", "/g/feat"]] as const) {
+      expect(ask(text, cwd), `${text} in ${cwd}`).toBeNull();
+    }
   });
 });

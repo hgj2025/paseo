@@ -604,7 +604,7 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = ""): void {
     return add(ctx, "delete", `${label} ${arg.value}, through a "..", which goes wherever the folder before it links to`);
   }
   if (!paths) {
-    add(ctx, how === "remove" || how === "overwrite" || how === "replace" ? "delete" : "write", `${label} a path it can't pin down (${arg.value})`);
+    add(ctx, how === "edit" ? "write" : "delete", `${label} a path it can't pin down (${arg.value})`);
     return;
   }
   for (const path of paths) {
@@ -612,11 +612,12 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = ""): void {
     if (inside(path, ctx, how === "remove" ? "remove" : how === "replace" || how === "move" ? "replace" : "write")) continue;
     // A write that would go through still asks in a checkout this chat leaves alone.
     const write = (reason: string) => (!ctx.remote && ctx.ws.guarded?.some((folder) => withinFolder(physical(folder, true), path)) ? add(ctx, "unclear", `${reason}, in the project's own checkout, which workers leave to their worktrees`) : add(ctx, "write", reason));
-    if (how === "remove") add(ctx, "delete", `${label} ${path}`);
+    // Moving something away takes it from where it was: `mv ~/code /tmp/x && rm -rf /tmp/x`.
+    if (how === "remove" || how === "move") add(ctx, "delete", `${label} ${path}`);
     else if (how === "overwrite" || how === "replace") {
-      // Over there nothing can be looked at; a file changed on another machine is a write.
-      const kind = ctx.remote ? "write" : (probe?.kind(path) ?? null);
-      if (kind === "missing" || kind === "write") write(`writes ${path}`);
+      // Over there nothing can be looked at, so the file may be there: overwriting it is a delete.
+      const kind = ctx.remote ? null : (probe?.kind(path) ?? null);
+      if (kind === "missing") write(`writes ${path}`);
       else if (kind === "dir") write(`writes into ${path}`);
       else add(ctx, "delete", `${label} ${path}`);
     } else write(`${label} ${path}`);
@@ -882,6 +883,11 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
     return;
   }
 
+  const credential = credentialCommand(program, rest);
+  if (credential) return add(ctx, "credential", credential);
+  const destroys = destructiveCommand(program, rest);
+  if (destroys) return add(ctx, "delete", destroys);
+
   switch (program) {
     case "cd": case "pushd": case "popd": case "true": case "false": case ":": case "echo": case "printf": case "test": case "[": case "[[":
       return;
@@ -1144,6 +1150,8 @@ function other(head: Arg, rest: readonly Arg[], ctx: Ctx): void {
   const words = operands(rest).slice(0, 3).map((arg) => arg.value);
   if (RELEASE_WORD.test(program.replace(/\.\w+$/, "")) || words.some(releaseWord)) return add(ctx, "release", `deploys or releases (${[program, ...words].join(" ")})`);
   if (program === "alias" && rest.some((arg) => arg.value.includes("="))) return add(ctx, "unclear", "defines an alias");
+  if (program === "bundle" && rest[0]?.value === "exec") return run(rest.slice(1), { kind: "none" }, ctx);
+  if (program === "ansible") return ansible(rest, ctx);
   const mode = programModes(program, rest);
   if (mode === "read") return;
   if (mode) return add(ctx, mode.kind, mode.reason);
@@ -1154,6 +1162,18 @@ function other(head: Arg, rest: readonly Arg[], ctx: Ctx): void {
   if (/^(ego-browser|agent-browser|browser-use)$/.test(program)) return;
   // Anything else could do anything: fail closed.
   add(ctx, "unclear", `runs ${program}, which this can't judge`);
+}
+
+/** `ansible web -a 'uptime'`: the command module's text is run on each host, and judged there. Other modules ask. */
+function ansible(rest: readonly Arg[], ctx: Ctx): void {
+  const hosts = operands(rest, /^-(m|a|i|u|e|f|l|c|t|B|P|M|T)$|^--(module-name|args|inventory|user|extra-vars|forks|limit|become-user|become-method|connection|tree|background|poll|module-path|timeout|private-key|vault-id|vault-password-file|ssh-common-args|ssh-extra-args|scp-extra-args|sftp-extra-args)$/)[0]?.value ?? "hosts";
+  const module = option(rest, /^(-m|--module-name)$/);
+  const name = module === undefined ? "command" : module?.texts?.length === 1 ? module.texts[0]! : null;
+  if (name && /^(ansible\.builtin\.)?(ping|setup|gather_facts|debug)$/.test(name)) return;
+  if (!name || !/^(ansible\.builtin\.)?(command|shell|raw)$/.test(name)) return add(ctx, "unclear", `runs the ansible module ${name ?? "it can't name"}`);
+  const args = option(rest, /^(-a|--args)$/);
+  if (!args?.texts || args.texts.length !== 1) return add(ctx, "unclear", "runs an ansible command it can't read");
+  walkRemote(args.texts[0]!, ctx, `the ansible hosts ${hosts}`);
 }
 
 /** Programs that only look in one mode and change something in another. Undefined for programs not listed. */
@@ -1756,7 +1776,7 @@ function git(args: readonly Arg[], ctx: Ctx): void {
   for (const dir of dirs) repo = dir.texts && repo.texts ? { value: dir.value, glob: dir.glob, texts: dir.texts.flatMap((text) => repo.texts!.map((at) => (text.startsWith("/") ? text : `${at}/${text}`))) } : unknown();
 
   switch (sub) {
-    case "push": return push(rest, ctx);
+    case "push": return push(rest, ctx, repo);
     case "tag": {
       if (has(rest, /^(-d|--delete)$/)) return add(ctx, "delete", "deletes a git tag");
       const listing = has(rest, /^(-l|--list|-n\d*|--contains|--no-contains|--merged|--no-merged|--points-at|--sort|--format|--column)/) || !operands(rest, /^(-m|-F|-u|--message|--file|--local-user|--sort|--format|--contains|--merged|--points-at)$/).length;
@@ -1814,7 +1834,7 @@ function git(args: readonly Arg[], ctx: Ctx): void {
   change(ctx, discards ? "remove" : "edit", mapPaths(repo, (text) => (discards ? `${text}/x` : text)), discards ? "throws away changes in" : `changes the repository (git ${sub}) in`);
 }
 
-function push(args: readonly Arg[], ctx: Ctx): void {
+function push(args: readonly Arg[], ctx: Ctx, repo: Arg = literal(".")): void {
   const values = args.map((arg) => arg.value).filter((value) => !value.startsWith("--"));
   if (has(args, /^(-d|--delete|--prune|--mirror)$/)) return add(ctx, "delete", "deletes branches on the remote");
   if (has(args, /^(--force|--force-with-lease(=\S*)?|--force-if-includes)$/) || values.some((value) => /^-[a-zA-Z]*f[a-zA-Z]*$/.test(value))) return add(ctx, "delete", "force-pushes, which overwrites history on the remote");
@@ -1822,15 +1842,39 @@ function push(args: readonly Arg[], ctx: Ctx): void {
   // The first word is the remote, unless `--repo` named it.
   const named = has(args, /^--repo(=|$)/);
   const refs = operands(args, /^-o$|^--(push-option|repo|receive-pack|exec|signed)$/).slice(named ? 0 : 1);
+  // `git push` and `git push origin` push the current branch, to the branch of the same name.
+  const current = () => {
+    const at = ctx.remote ? null : locate(repo, ctx, "follow");
+    const branch = at?.length === 1 ? currentBranch(at[0]!) : null;
+    if (!branch) add(ctx, "release", "pushes the current branch, which it can't tell");
+    else if (PROTECTED_BRANCH.test(branch)) add(ctx, "release", `pushes the current branch, ${branch}`);
+  };
+  if (!refs.length) return current();
   for (const ref of refs) {
     const text = ref.texts?.[0] ?? "";
     if (!ref.texts) return add(ctx, "release", "pushes a ref it can't read");
     if (text.startsWith("+")) return add(ctx, "delete", "force-pushes, which overwrites history on the remote");
     if (text.startsWith(":")) return add(ctx, "delete", "deletes a branch on the remote");
     const destination = text.includes(":") ? text.slice(text.indexOf(":") + 1) : text;
+    if (destination === "HEAD" || destination === "@") { current(); continue; }
     if (PROTECTED_BRANCH.test(destination)) return add(ctx, "release", `pushes to ${destination}`);
     if (/^refs\/tags\//.test(destination) || /^v\d+(\.\d+)*/.test(destination)) return add(ctx, "release", `pushes the tag ${destination}`);
   }
+}
+
+/** The branch checked out where the command runs, from git's HEAD file; null when it can't be read or HEAD is detached. */
+function currentBranch(folder: string): string | null {
+  let dir = normalize(folder);
+  for (let depth = 0; depth < 64; depth++) {
+    // A worktree's `.git` is a file naming its git folder.
+    const pointer = readScript(`${dir === "/" ? "" : dir}/.git`);
+    const gitdir = pointer === null ? `${dir === "/" ? "" : dir}/.git` : /^gitdir:\s*(\S+)/.exec(pointer)?.[1];
+    const head = gitdir ? readScript(`${gitdir.startsWith("/") ? gitdir : `${dir}/${gitdir}`}/HEAD`) : null;
+    if (head !== null || pointer !== null) return /^ref:\s*refs\/heads\/(\S+)/.exec(head ?? "")?.[1] ?? null;
+    if (dir === "/") return null;
+    dir = dir.slice(0, dir.lastIndexOf("/")) || "/";
+  }
+  return null;
 }
 
 function forge(program: string, args: readonly Arg[], ctx: Ctx): void {
@@ -1841,7 +1885,23 @@ function forge(program: string, args: readonly Arg[], ctx: Ctx): void {
     const joined = args.map((arg) => /^(-X|--method=)(.+)$/.exec(arg.texts?.[0] ?? arg.value)?.[2]).find(Boolean);
     const method = (joined ?? option(args, /^(-X|--method)$/)?.texts?.[0] ?? (has(args, /^(-f|-F|--field|--raw-field|--input)(=|$)/) ? "POST" : "GET")).toUpperCase();
     const graphql = /^\/?graphql$/.test(action);
-    if (graphql) { if (args.some((arg) => /\bmutation\b/.test(arg.value))) add(ctx, "write", "changes something through the GitHub API"); return; }
+    if (graphql) return graphqlMutation(args, ctx);
+    const endpoint = action.replace(/^\/+/, "").replace(/\?.*$/, "");
+    if (method !== "GET" && method !== "HEAD") {
+      const fields = args.map((arg) => arg.texts?.[0] ?? arg.value);
+      if (/\/pulls\/[^/]+\/merge$/.test(endpoint) || /^repos\/[^/]+\/[^/]+\/merges$/.test(endpoint)) return add(ctx, "release", `merges through the GitHub API (${endpoint})`);
+      if (/\/releases(\/|$)/.test(endpoint) && method !== "DELETE") return add(ctx, "release", `changes a release through the GitHub API (${endpoint})`);
+      if (/\/actions\/workflows\/[^/]+\/dispatches$|\/dispatches$|\/actions\/runs\/[^/]+\/(rerun|rerun-failed-jobs)$/.test(endpoint)) return add(ctx, "release", `runs a workflow through the GitHub API, which can deploy (${endpoint})`);
+      const ref = /\/git\/refs(?:\/(.*))?$/.exec(endpoint);
+      if (ref) {
+        // A tag, a protected branch, a forced update, or a ref named only in the fields.
+        const name = ref[1] ?? fields.find((field) => /^ref=/.test(field))?.slice(4) ?? "";
+        if (method === "DELETE") return add(ctx, "delete", `deletes a ref through the GitHub API (${endpoint})`);
+        if (!name || /^(refs\/)?tags\//.test(name) || PROTECTED_BRANCH.test(name.replace(/^(refs\/)?heads\//, "")) || fields.some((field) => /^force=(true|1)$/.test(field))) return add(ctx, "release", `moves ${name || "a ref"} through the GitHub API`);
+      }
+      if (/\/git\/tags$/.test(endpoint)) return add(ctx, "release", "creates a tag through the GitHub API");
+      if (/\/branches\/[^/]+\/(protection|rename)(\/|$)/.test(endpoint)) return add(ctx, method === "DELETE" ? "delete" : "release", `changes a branch's protection or name through the GitHub API (${endpoint})`);
+    }
     return web(ctx, method, `${program} api`);
   }
   if (/^(pr|mr)$/.test(group) && action === "merge") return add(ctx, "release", `merges a pull request (${name})`);
@@ -1851,7 +1911,101 @@ function forge(program: string, args: readonly Arg[], ctx: Ctx): void {
   if (group === "repo" && /^(create|edit|rename|archive|unarchive|deploy-key|set-default)$/.test(action)) return add(ctx, "write", `changes a repository (${name})`);
   if (/^(issue|pr|mr)$/.test(group) && /^(close|reopen|comment|review|lock|unlock|transfer|pin|unpin|note|approve|revoke)$/.test(action)) return add(ctx, "write", `writes on the forge (${name})`);
   if (/^(secret|variable|label|gist|ssh-key|gpg-key|ruleset|cache|codespace)$/.test(group) && /^(set|create|edit|add|clone|import)$/.test(action)) return add(ctx, "write", `writes on the forge (${name})`);
-  if (/^(workflow|run|ci|pipeline)$/.test(group) && /^(run|rerun|cancel|enable|disable|retry|trigger)$/.test(action)) return add(ctx, "write", `runs or stops CI (${name})`);
+  // A workflow can deploy or publish; which one does isn't in the command.
+  if (/^(workflow|run|ci|pipeline)$/.test(group) && /^(run|rerun|retry|trigger)$/.test(action)) return add(ctx, "release", `runs a workflow, which can deploy (${name})`);
+  if (/^(workflow|run|ci|pipeline)$/.test(group) && /^(cancel|enable|disable)$/.test(action)) return add(ctx, "write", `runs or stops CI (${name})`);
+}
+
+/**
+ * Commands that sign in or out, or add, change or remove keys and stored
+ * credentials, whatever files they keep them in. Null for anything else.
+ */
+function credentialCommand(program: string, rest: readonly Arg[]): string | null {
+  const values = rest.map((arg) => (arg.texts?.length === 1 ? arg.texts[0]! : arg.value));
+  const words = operands(rest).map((arg) => arg.value);
+  const [first = "", second = ""] = words;
+  const says = (what: string) => `${what} (${[program, ...values].join(" ").slice(0, 80)})`;
+  switch (program) {
+    case "ssh-copy-id":
+      return says("adds a key to another machine's authorized keys");
+    case "ssh-keygen": {
+      if (values.some((value) => /^-[a-zA-Z]*R/.test(value))) return says("removes a host's key from known_hosts");
+      const reads = values.some((value) => /^-[a-zA-Z]*[lyFLDQ]/.test(value)) && !values.some((value) => /^-[a-zA-Z]*[pcNtR]/.test(value));
+      if (reads) return null;
+      const file = option(rest, /^-f$/)?.texts?.[0] ?? values.find((value) => /^-f./.test(value))?.slice(2);
+      // Without -f it writes ~/.ssh/id_*; a key made elsewhere is judged as a file.
+      return !file || /(^|\/)\.ssh(\/|$)|^\/etc\/ssh\/|^~/.test(file) ? says("makes or changes ssh keys") : null;
+    }
+    case "ssh-add":
+      return values.some((value) => /^-[a-zA-Z]*[dDxX]/.test(value)) ? says("removes keys from the ssh agent or locks it") : null;
+    case "passwd":
+      return values.some((value) => /^-[a-zA-Z]*S/.test(value)) ? null : says("changes a password");
+    case "chpasswd": case "htpasswd":
+      return says("changes a password");
+    case "gh": case "glab":
+      return first === "auth" && /^(login|logout|refresh|setup-git|switch)$/.test(second) ? says("signs in or out of the forge") : /^(ssh-key|gpg-key)$/.test(first) && /^(add|delete|rm)$/.test(second) ? says("changes the account's keys") : null;
+    case "docker": case "podman": case "nerdctl":
+      return /^(login|logout)$/.test(first) ? says("signs in or out of a registry") : null;
+    case "npm": case "pnpm": case "yarn":
+      return /^(login|logout|adduser)$/.test(first) || (first === "token" && /^(create|revoke)$/.test(second)) ? says("signs in or out of the registry") : null;
+    case "aws":
+      if (first === "configure" && !/^(get|list|list-profiles|export-credentials)$/.test(second)) return says("changes AWS credentials or settings");
+      return first === "sso" && /^(login|logout)$/.test(second) ? says("signs in or out of AWS") : null;
+    case "gcloud":
+      return first === "auth" && !/^(list|print-access-token|print-identity-token|describe)$/.test(second) ? says("changes gcloud credentials") : null;
+    case "az": case "vercel": case "netlify": case "wrangler": case "firebase": case "heroku": case "railway": case "supabase": case "fly": case "flyctl": case "doctl":
+      return /^(login|logout)$/.test(first) || (first === "auth" && /^(login|logout|init|remove|switch|token)$/.test(second)) ? says("signs in or out") : null;
+    case "kubectl":
+      return first === "config" && /^(set-credentials|set-cluster|set-context|set|unset|rename-context|delete-\w+)$/.test(second) ? says("changes kubeconfig credentials or clusters") : null;
+    case "git":
+      return /^(credential|credential-store|credential-cache|credential-osxkeychain|credential-manager)$/.test(first) && /^(reject|erase|approve|store|exit)$/.test(second) ? says("changes stored git credentials") : null;
+    case "gpg": case "gpg2":
+      return values.some((value) => /^--(delete-(secret-and-public-)?keys?|delete-secret-keys?|import|import-ownertrust|gen-key|full-gen(erate)?-key|quick-gen(erate)?-key|quick-add-key|quick-add-uid|quick-revoke-uid|edit-key|passwd|change-passphrase|gen-revoke|sign-key|lsign-key|quick-sign-key|update-trustdb|send-keys)$/.test(value)) ? says("changes gpg keys") : null;
+    case "security":
+      return /^(delete-|add-|set-|import$|create-keychain$|unlock-keychain$|default-keychain$|login-keychain$|authorizationdb$|trust-settings-import$|change-keychain-password$)/.test(first) ? says("changes the macOS keychain") : null;
+    default:
+      return null;
+  }
+}
+
+/** Database, storage and deploy tools' deleting commands, by name. Null for anything else. */
+function destructiveCommand(program: string, rest: readonly Arg[]): string | null {
+  const values = rest.map((arg) => (arg.texts?.length === 1 ? arg.texts[0]! : arg.value));
+  const words = operands(rest).map((arg) => arg.value);
+  const [first = "", second = "", third = ""] = words;
+  const says = (what: string) => `${what} (${[program, ...values].join(" ").slice(0, 80)})`;
+  switch (program) {
+    case "dropdb": case "dropuser": case "dropuserdb":
+      return says("drops a database");
+    case "mysqladmin":
+      return words.some((word) => /^drop$/i.test(word)) ? says("drops a database") : null;
+    case "s5cmd":
+      return /^(rm|rb|mv)$/.test(first) ? says("deletes from object storage") : null;
+    case "argocd":
+      return first === "app" && /^(delete|rollback|terminate-op)$/.test(second) ? says("deletes or rolls back an application") : null;
+    case "vault":
+      return /^(delete|destroy)$/.test(first) || (first === "kv" && (/^(delete|destroy)$/.test(second) || (second === "metadata" && third === "delete"))) || (/^(secrets|auth|audit)$/.test(first) && second === "disable") || (/^(token|lease)$/.test(first) && second === "revoke") ? says("deletes secrets or revokes access in Vault") : null;
+    case "prisma":
+      return (first === "migrate" && second === "reset") || (first === "db" && second === "push" && values.some((value) => /^--(force-reset|accept-data-loss)$/.test(value))) ? says("resets or drops database data") : null;
+    case "rails": case "rake":
+      return words.some((word) => /^db:(drop|reset|purge|truncate_all|schema:load|structure:load|rollback|migrate:reset|seed:replant|setup)(:|$)/.test(word)) ? says("drops or resets a database") : null;
+    case "helm":
+      return /^(uninstall|delete|del|un)$/.test(first) || first === "rollback" ? says("uninstalls or rolls back a release") : null;
+    default:
+      return null;
+  }
+}
+
+/** `gh api graphql -f query='mutation { … }'`: judged by the mutations it names; a query read from a file asks. */
+function graphqlMutation(args: readonly Arg[], ctx: Ctx): void {
+  const texts = args.map((arg) => arg.texts?.length === 1 ? arg.texts[0]! : null);
+  if (texts.some((text) => text === null || /^query=@/.test(text))) return add(ctx, "unclear", "sends a GraphQL request it can't read");
+  const body = texts.join(" ");
+  if (!/\bmutation\b/.test(body)) return;
+  const names = [...body.matchAll(/\b([a-z][A-Za-z]*)\s*\(/g)].map((match) => match[1]!);
+  if (names.some((name) => /^(delete|remove)/.test(name))) return add(ctx, "delete", `deletes something through the GitHub API (${names.join(", ")})`);
+  if (names.some((name) => /merge|^(createRef|updateRef|updateRefs|createTag|publish|createRelease|updateRelease|enablePullRequestAutoMerge|createCommitOnBranch|pushTo|transfer|updateBranchProtectionRule|createDeployment)/i.test(name))) return add(ctx, "release", `merges, moves a branch or releases through the GitHub API (${names.join(", ")})`);
+  add(ctx, "write", "changes something through the GitHub API");
 }
 
 // Containers and clusters ------------------------------------------------------
@@ -1875,7 +2029,7 @@ const DOCKER_DELETES: Record<string, RegExp> = {
   compose: /^(down|rm)$/,
   machine: /^rm$/,
 };
-const DOCKER_READS = /^(ps|logs|inspect|stats|images|version|info|top|port|history|events|diff|search|ls|list|df|show|config|login|logout|build|pull|buildx|wait|export|save)$/;
+const DOCKER_READS = /^(ps|logs|inspect|stats|images|version|info|top|port|history|events|diff|search|ls|list|df|show|config|build|pull|buildx|wait|export|save)$/;
 
 const DOCKER_RUN_VALUED = /^(-v|--volume|--mount|-e|--env|--env-file|-p|--publish|--name|-w|--workdir|-u|--user|--network|--net|--entrypoint|-h|--hostname|--label|-l|--platform|--pull|--restart|--memory|-m|--cpus|--add-host|--dns|--cap-add|--cap-drop|--device|--pid|--ipc|--uts|--userns|--security-opt|--tmpfs|--ulimit|--log-driver|--log-opt|--gpus|--runtime|--shm-size|--stop-signal|--stop-timeout|--volumes-from|--link|--cgroupns|--init-path|--isolation|--cidfile|--health-cmd|--expose)$/;
 
@@ -1976,6 +2130,10 @@ function kubectl(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
     return walkRemote(inner.map((word) => quote(word.value)).join(" "), ctx, "a container");
   }
   if (verb === "delete") return add(ctx, "delete", `deletes from a cluster (${plain.slice(0, 3).join(" ")})`);
+  // Each removes or replaces what's running: `apply --prune` deletes what the files leave out.
+  if ((verb === "apply" && has(args, /^--prune(=|$)/)) || (verb === "replace" && has(args, /^--force(=true)?$/)) || verb === "drain" || (verb === "rollout" && plain[1] === "undo") || (verb === "scale" && has(args, /^--replicas=0$/)) || (verb === "patch" && args.some((arg) => /finalizers/.test(arg.value)))) {
+    return add(ctx, "delete", `removes or replaces what runs in a cluster (kubectl ${plain.slice(0, 2).join(" ")})`);
+  }
   if (/^(get|describe|logs|top|explain|api-resources|api-versions|version|cluster-info|events|wait|port-forward|completion|diff|auth|kustomize|plugin|options|help)$/.test(verb)) return;
   if (verb === "config" && /^(view|get-contexts|current-context|get-clusters|get-users)$/.test(plain[1] ?? "")) return;
   if (verb === "rollout" && /^(status|history)$/.test(plain[1] ?? "")) return;
