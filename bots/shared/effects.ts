@@ -12,6 +12,8 @@ import {
   parse,
   readScript,
   readsOnly,
+  SETS_VARIABLES,
+  type Chain,
   sedEffects,
   sedScripts,
   sshCommandWords,
@@ -23,6 +25,8 @@ import {
 // anything goes; outside it, deleting asks, and so do releases. Writing outside
 // without deleting is its own kind, which ASK_OUTSIDE_WRITES (approval-policy.ts)
 // turns into a question or not. A command that hides what it runs is "unclear".
+// Changing credentials or login settings (CREDENTIAL_IN_HOME, CREDENTIAL_SYSTEM), here or anywhere,
+// is "credential" and always asks.
 //
 // The command is parsed the way bash parses it (shell-read-only.ts) and each
 // program's arguments are read for the paths and services they touch. Paths
@@ -31,7 +35,7 @@ import {
 // down counts as outside. Heredoc bodies are only read when something runs
 // them, by whatever runs them: a shell, Python, Node or an SQL client.
 
-export type EffectKind = "delete" | "write" | "release" | "unclear";
+export type EffectKind = "delete" | "write" | "release" | "unclear" | "credential";
 
 export interface Effect {
   kind: EffectKind;
@@ -124,12 +128,16 @@ interface Ctx {
   vars: Map<string, string[] | null>;
   /** Variables set to a value with a made-up number in it (`d=/tmp/x-$$`): Arg.temp's values. */
   temps: Map<string, string[]>;
+  /** What the script's if/case blocks assign, arm by arm, so a variable every arm sets is known after. */
+  arms: Map<number, { values: Map<string, string[] | null>[]; tainted: Set<string> }>;
+  /** The `&&`/`||` list running now and what its assignments leave behind once it's over. */
+  chain: { current: Chain | null; after: Map<string, { before: string[] | null | undefined; after: string[] | null }> };
   out: Effect[];
 }
 
 /** What a shell command changes outside the workspace, run in `cwd`. */
 export function commandEffects(command: string, ws: Workspace, cwd: string | null): Effect[] {
-  const ctx: Ctx = { ws, remote: null, cwds: cwd ? [cwd] : null, depth: 0, files: new Map(), vars: new Map(), temps: new Map(), out: [] };
+  const ctx: Ctx = { ws, remote: null, cwds: cwd ? [cwd] : null, depth: 0, files: new Map(), vars: new Map(), temps: new Map(), arms: new Map(), chain: { current: null, after: new Map() }, out: [] };
   walk(command, ctx);
   return ctx.out;
 }
@@ -137,7 +145,7 @@ export function commandEffects(command: string, ws: Workspace, cwd: string | nul
 /** Whether an absolute path, as written, may be written to inside the workspace (symlinks followed). */
 /** What writing a file does, as an editing tool would: "overwrite" replaces it (Write), "edit" changes it in place. */
 export function fileEdit(path: string, how: "overwrite" | "edit", ws: Workspace): Effect[] {
-  const ctx: Ctx = { ws, remote: null, cwds: ["/"], depth: 0, files: new Map(), vars: new Map(), temps: new Map(), out: [] };
+  const ctx: Ctx = { ws, remote: null, cwds: ["/"], depth: 0, files: new Map(), vars: new Map(), temps: new Map(), arms: new Map(), chain: { current: null, after: new Map() }, out: [] };
   change(ctx, how, literal(path), how === "overwrite" ? "writes over" : "edits");
   return ctx.out;
 }
@@ -151,14 +159,75 @@ function add(ctx: Ctx, kind: EffectKind, reason: string): void {
 }
 
 function child(ctx: Ctx, patch: Partial<Ctx> = {}): Ctx {
-  return { ...ctx, depth: ctx.depth + 1, ...patch };
+  // A nested parse numbers its own blocks and lists, so it keeps its own record of them.
+  return { ...ctx, depth: ctx.depth + 1, arms: new Map(), chain: { current: null, after: new Map() }, ...patch };
 }
 
 function walk(text: string, ctx: Ctx): void {
   if (ctx.depth > MAX_DEPTH) return add(ctx, "unclear", "runs commands nested too deep to read");
   const commands = parse(text);
   if (!commands) return fallback(text, ctx);
-  for (const command of commands) simple(command, ctx);
+  for (const command of commands) {
+    if (command.chain !== ctx.chain.current) settleChain(ctx);
+    ctx.chain.current = command.chain ?? null;
+    // Past an `||`, what the list assigned may not have happened.
+    if (command.orBefore) for (const [name, { after }] of ctx.chain.after) ctx.vars.set(name, after);
+    if (command.closes) closeBlock(command, ctx);
+    else simple(command, ctx);
+  }
+  settleChain(ctx);
+}
+
+/**
+ * Once an `a && X=1 && b` list is over, X is 1 or, when a command before it
+ * failed, what it was before (a variable the script never set is unset). In
+ * the background the list ran in a subshell, so X is as it was.
+ */
+function settleChain(ctx: Ctx): void {
+  const chain = ctx.chain.current;
+  if (!chain) return;
+  for (const [name, { before, after }] of ctx.chain.after) {
+    const value = chain.background ? before : after;
+    if (value === undefined) ctx.vars.delete(name);
+    else ctx.vars.set(name, value);
+  }
+  ctx.chain.after.clear();
+  ctx.chain.current = null;
+}
+
+/** After an if/case: a variable every arm set (one of them always runs) has one of those values. */
+function closeBlock(command: Command, ctx: Ctx): void {
+  const { block, arms, exhaustive } = command.closes!;
+  const record = ctx.arms.get(block);
+  ctx.arms.delete(block);
+  for (const outer of command.blocks ?? []) for (const name of record?.values.flatMap((values) => [...values.keys()]) ?? []) taint(ctx, outer, name);
+  if (!record || !exhaustive || !command.unconditional || record.values.length !== arms) return;
+  const names = new Set(record.values.flatMap((values) => [...values.keys()]));
+  for (const name of names) {
+    if (record.tainted.has(name)) continue;
+    const values = record.values.map((values) => values.get(name));
+    if (values.some((value) => !value)) continue;
+    ctx.vars.set(name, unique(values.flatMap((value) => value!)));
+    ctx.temps.delete(name);
+  }
+}
+
+function armRecord(ctx: Ctx, block: number) {
+  let record = ctx.arms.get(block);
+  if (!record) ctx.arms.set(block, (record = { values: [], tainted: new Set() }));
+  return record;
+}
+
+function taint(ctx: Ctx, block: number, name: string): void {
+  armRecord(ctx, block).tainted.add(name);
+}
+
+/** A variable set by something other than a plain assignment (`read X`, `export X=…`, a loop): no longer known. */
+function forget(ctx: Ctx, command: Command, name: string): void {
+  ctx.vars.set(name, null);
+  ctx.temps.delete(name);
+  ctx.chain.after.delete(name);
+  for (const block of command.blocks ?? []) taint(ctx, block, name);
 }
 
 /** Commands on another machine or in a container: whatever they change is outside the workspace. */
@@ -445,6 +514,30 @@ function locateTemp(texts: readonly string[], ctx: Ctx): string[] | null {
   return out;
 }
 
+/** Credentials and login settings below a home folder: changing them is never a plain write. */
+const CREDENTIAL_IN_HOME = /^(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh)(\/|$)|^\.docker\/config\.json$|^\.netrc$|^\.paseo\/config\.json$/;
+/** The system's ssh and sudo settings. */
+const CREDENTIAL_SYSTEM = /^(\/private)?\/etc\/(ssh(\/|$)|sudoers[^/]*(\/|$))/;
+
+function credentialPlace(path: string, ctx: Ctx): boolean {
+  if (CREDENTIAL_SYSTEM.test(path)) return true;
+  const homes = [...(ctx.ws.home && !ctx.remote ? [ctx.ws.home.replace(/\/+$/, "")] : []), "/root"];
+  const other = /^\/home\/[^/]+(?=\/)/.exec(path)?.[0];
+  if (other) homes.push(other);
+  return homes.some((home) => path.startsWith(`${home}/`) && CREDENTIAL_IN_HOME.test(path.slice(home.length + 1)));
+}
+
+/** The credential or login setting a change reaches, by where it lands and by the word as written; null when none. */
+function credentialPath(arg: Arg, paths: readonly string[] | null, ctx: Ctx): string | null {
+  for (const path of [...(paths ?? []), ...(arg.texts ?? []).filter((text) => text.startsWith("/")).map(normalize)]) {
+    if (credentialPlace(path, ctx)) return path;
+  }
+  // `~/.ssh/authorized_keys` on another machine, or `.ssh/x` where the folder isn't known (a remote shell starts at home).
+  const written = arg.value.replace(/^(~|\$\{?HOME\}?)\//, "").replace(/^(\.\/)+/, "");
+  if (!written.startsWith("/") && CREDENTIAL_IN_HOME.test(written) && (written !== arg.value || !paths)) return arg.value;
+  return null;
+}
+
 /** The same path words with something added to each, known values and made-up-number values alike. */
 function mapPaths(arg: Arg, to: (text: string) => string): Arg {
   return { ...arg, texts: arg.texts?.map(to) ?? null, ...(arg.temp ? { temp: arg.temp.map(to) } : {}) };
@@ -478,6 +571,8 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = ""): void {
   if (arg.texts?.every((text) => DEV.test(text))) return;
   const paths = locate(arg, ctx, how === "remove" || how === "move" ? "entry" : "follow");
   const label = what || { remove: "deletes", overwrite: "overwrites", replace: "copies over", edit: "changes", move: "moves" }[how];
+  const credential = credentialPath(arg, paths, ctx);
+  if (credential) return add(ctx, "credential", `${label} ${credential}, which holds credentials or login settings`);
   if (!paths) {
     add(ctx, how === "remove" || how === "overwrite" || how === "replace" ? "delete" : "write", `${label} a path it can't pin down (${arg.value})`);
     return;
@@ -511,9 +606,35 @@ function simple(command: Command, ctx: Ctx): void {
     if (command.words.length) continue;
     const arg = exact(assign) && operator === "=" ? null : argOf(assign, ctx);
     const known = arg ? (arg.texts?.map((text) => text.slice(text.indexOf("=") + 1)) ?? null) : [value!];
+    const plain = known && operator === "=" ? known : null;
     ctx.temps.delete(name);
+    // In an if/case: what this arm leaves the variable as, unless it's set some other way in the block.
+    for (const block of command.blocks ?? []) {
+      if (command.arm?.block !== block) { taint(ctx, block, name); continue; }
+      const record = armRecord(ctx, block);
+      while (record.values.length <= command.arm.arm) record.values.push(new Map());
+      record.values[command.arm.arm]!.set(name, plain);
+    }
     // `d=/tmp/run-$$`: kept for paths only, and only when it's set the same way every time.
     if (!known && operator === "=" && command.unconditional && arg?.temp && !arg.glob) ctx.temps.set(name, arg.temp.map((text) => text.slice(text.indexOf("=") + 1)));
+    const chain = command.chain;
+    if (chain && command.orBefore) {
+      // `a || X=1 && b`: X may or may not be set from here on.
+      const pending = ctx.chain.after.get(name);
+      const before = pending ? pending.before : ctx.vars.get(name);
+      forget(ctx, command, name);
+      ctx.chain.after.set(name, { before, after: null });
+      continue;
+    }
+    if (chain && !command.unconditional && !command.piped && !command.pipes) {
+      // `cd x && T=/a/tsx && $T …`: known for the rest of the list; after it, see settleChain.
+      const before = ctx.vars.get(name);
+      const pending = ctx.chain.after.get(name);
+      const prior = pending ? pending.after : chain.base ? (before === undefined ? [""] : before) : before === undefined ? null : before;
+      ctx.chain.after.set(name, { before: pending ? pending.before : before, after: plain && prior ? unique([...prior, ...plain]) : null });
+      ctx.vars.set(name, plain);
+      continue;
+    }
     if (!known || operator === "+=") ctx.vars.set(name, null);
     else if (command.unconditional) ctx.vars.set(name, known);
     else {
@@ -540,8 +661,17 @@ function simple(command: Command, ctx: Ctx): void {
     const name = rest[0]?.value ?? "";
     const items = rest[1]?.value === "in" ? rest.slice(2) : [];
     ctx.temps.delete(name);
+    ctx.chain.after.delete(name);
+    for (const block of command.blocks ?? []) taint(ctx, block, name);
     if (/^[A-Za-z_]\w*$/.test(name)) ctx.vars.set(name, items.length && items.every((item) => item.texts && !item.glob) ? [...new Set(items.flatMap((item) => item.texts!))] : null);
     return;
+  }
+  // `read X`, `export X=…`, `unset X`: X is no longer what the script last gave it.
+  if (exact(head) && (SETS_VARIABLES.test(head.value) || head.value === "unset")) {
+    for (const word of command.words.slice(1)) {
+      const name = /^([A-Za-z_]\w*)(=|$)/.exec(word.value)?.[1];
+      if (name) forget(ctx, command, name);
+    }
   }
   // `cat > /tmp/run.py <<'EOF'` keeps the script, for when it's run.
   if (exact(head) && base(head.value) === "cat" && !rest.length) {
@@ -556,6 +686,15 @@ function simple(command: Command, ctx: Ctx): void {
       for (const value of values) {
         const words = value.split(" ").filter(Boolean).map(literal);
         if (words.length + rest.length) run([...words, ...rest], stdin, ctx);
+      }
+      return;
+    }
+    // `$W/node_modules/.bin/tsx`: a folder the script set, with the program's path after it.
+    const named = !head.subs.length && /^\$\{?[A-Za-z_]\w*\}?\/[^$]*$/.test(head.value) ? argOf(head, ctx) : null;
+    // Unquoted, a value with `*` or a space in it is globbed or split, so only plain paths count.
+    if (named?.texts && !named.glob && named.texts.every((text) => !/[*?[\]{}]/.test(text) && (!head.splits || !/\s/.test(text)))) {
+      for (const text of named.texts) {
+        if (text || rest.length) run([...(text ? [literal(text)] : []), ...rest], stdin, ctx);
       }
       return;
     }
@@ -1310,6 +1449,7 @@ function ssh(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
     for (const text of args[several]!.texts!) ssh(args.map((arg, i) => (i === several ? literal(text) : arg)), stdin, ctx);
     return;
   }
+  if (sshControlOnly(args)) return;
   const words = args.map((arg) => (arg.texts?.length === 1 && !arg.glob ? wordOf(arg.texts[0]!) : wordOf(arg.value, false)));
   const parsed = sshCommandWords(words);
   if (!parsed) return add(ctx, "unclear", "opens a connection it can't read the purpose of");
@@ -1329,6 +1469,42 @@ function ssh(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
   if (script === undefined) return add(ctx, "unclear", `opens a shell on ${host}`);
   if (script === null) return add(ctx, "unclear", `runs a script on ${host} it can't read`);
   walkRemote(script, ctx, host);
+}
+
+/** ssh options that take a value, as `-oValue` or `-o Value`. */
+const SSH_VALUED = new Set("BbcDEeFIiJLlmOopQRSWw");
+/** `-o` settings that forward, run something here, or read settings from elsewhere. */
+const SSH_ACTIVE_OPTION = /^(localforward|remoteforward|dynamicforward|tunnel|tunneldevice|localcommand|permitlocalcommand|proxycommand|knownhostscommand|remotecommand|include|forwardagent|forwardx11|forwardx11trusted|stdinnull|sessiontype|requesttty)$/i;
+
+/**
+ * `ssh -fN -o ControlMaster=yes host` and `ssh -O check|exit host`: only opens,
+ * checks or closes a shared connection. Nothing runs and nothing is forwarded.
+ */
+function sshControlOnly(args: readonly Arg[]): boolean {
+  const flags = new Set<string>();
+  const values: [string, string][] = [];
+  let host: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!arg.texts || arg.texts.length !== 1 || arg.glob) return false;
+    const text = arg.texts[0]!;
+    if (host !== null) return false;
+    if (!text.startsWith("-") || text === "-") { host = text; continue; }
+    for (let at = 1; at < text.length; at++) {
+      const flag = text[at]!;
+      if (!SSH_VALUED.has(flag)) { flags.add(flag); continue; }
+      const value = at + 1 < text.length ? text.slice(at + 1) : args[++i]?.texts?.length === 1 ? args[i]!.texts![0]! : null;
+      if (value === null) return false;
+      values.push([flag, value]);
+      break;
+    }
+  }
+  if (!host) return false;
+  const control = values.filter(([flag]) => flag === "O").map(([, value]) => value);
+  if (control.some((value) => !/^(check|exit|stop)$/.test(value))) return false;
+  if (!flags.has("N") && !control.length) return false;
+  if (values.some(([flag]) => /^[LRDWwEF]$/.test(flag)) || flags.has("A") || flags.has("X") || flags.has("Y") || flags.has("t")) return false;
+  return values.every(([flag, value]) => flag !== "o" || /^[A-Za-z]+(=|\s)/.test(value) && !SSH_ACTIVE_OPTION.test(value.split(/[=\s]/)[0]!));
 }
 
 function wordOf(value: string, isLiteral = true): Word {

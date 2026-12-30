@@ -7,6 +7,7 @@ import { MAIN_CHAT_LABEL } from "../shared/chat";
 import { ASK_OUTSIDE_WRITES, approvalPolicy, REMOTE_TMP_IS_SCRATCH } from "../shared/approval-policy";
 import { setPathProbe } from "../shared/effects";
 import { setScriptReader } from "../shared/shell-read-only";
+import { workerReason } from "../shared/coordination";
 import { approvalCategory, approvalReason, approvedByRules, commandPrefix, irreversibleReason, isSafeReadOnlyCommand, permissionSubject, READ_ONLY_BASH_TOOL, ruleMatches, shouldAutoApproveMainChat, type PermissionRule } from "../shared/rules";
 
 const command = (text: string, cwd = "/work/app") => ({ kind: "command" as const, command: text, cwd });
@@ -453,6 +454,62 @@ describe("what needs the person", () => {
     } finally {
       approvalPolicy.remoteTmpIsScratch = REMOTE_TMP_IS_SCRATCH;
     }
+  });
+  it("knows a variable every arm of an if or case sets, and checks each value", () => {
+    for (const text of [
+      "if [ \"$(id -u)\" = 0 ]; then S=\"\"; else S=\"sudo -n\"; fi; $S journalctl -n 5",
+      "if test -d /tmp/a; then D=/tmp/a; else D=/tmp/b; fi; rm -rf $D",
+      "if a; then D=/tmp/a; elif b; then D=/tmp/b; else D=/tmp/c; fi\nrm -rf $D",
+      "case $1 in a|b) D=/tmp/a;; *) D=/tmp/b;; esac; rm -rf $D",
+      "case \"$h\" in\n  ny) D=/tmp/ny ;;\n  *) D=/tmp/other\nesac\nrm -rf \"$D\"",
+      "ssh ny 'sh -s' <<'EOF'\nif [ \"$(id -u)\" = 0 ]; then S=\"\"; else S=\"sudo -n\"; fi\n$S grep -n Include /etc/ssh/sshd_config\nn=$($S journalctl -n 5 | grep -c x)\nEOF",
+    ]) expect(ask(text), text).toBeNull();
+    for (const text of [
+      "if a; then D=/tmp/a; fi; rm -rf $D", "if a; then D=/tmp/a; else D=/srv; fi; rm -rf $D", "case $1 in a) D=/tmp/a;; b) D=/tmp/b;; esac; rm -rf $D",
+      "if a; then D=/tmp/a; else D=/tmp/b; read D; fi; rm -rf $D", "if a; then D=/tmp/a; else D=/tmp/b; fi; export D=/srv; rm -rf $D", "if a; then S=\"\"; else S=\"rm -rf /srv\"; fi; $S",
+      "if a; then D=/tmp/a; else for D in /srv; do :; done; fi; rm -rf $D", "x && if a; then D=/tmp/a; else D=/tmp/b; fi; rm -rf $D", "if a; then D=/tmp/a; else if b; then D=/srv; fi; D=/tmp/b; fi; rm -rf $D",
+      "case $1 in a) D=/tmp/a;& *) D=/tmp/b;; esac; rm -rf $D", "case $(rm -rf /srv) in *) :;; esac", "if a; then D=/tmp/a; else D=$X; fi; rm -rf $D", "if a; then (D=/tmp/a); else D=/tmp/b; fi; rm -rf $D",
+    ]) expect(ask(text), text).toBe("delete");
+  });
+  it("knows what an earlier && step assigned, and not past an ||", () => {
+    for (const text of [
+      "cd /tmp/r && T=/usr/local/bin/mytool; $T --flag", "cd /tmp && D=/tmp/x && mkdir -p $D && rm -rf $D", "true && D=/tmp/x && rm -rf $D",
+      "cd /tmp/r && C=\"/usr/local/bin/mytool --quiet\"; PASEO_HOME=/tmp/h $C ls -a 2>&1 | head -5", "cd /tmp/s && T=/opt/t/tool; for f in a b; do $T run $f | tail -3; done",
+    ]) expect(ask(text), text).toBeNull();
+    for (const text of [
+      "cd /tmp && D=/tmp/x; rm -rf $D/", "cd /tmp && D=/tmp/x; rm -rf $D", "false || D=/tmp/x; rm -rf $D", "a || D=/tmp/x && rm -rf $D", "a && D=/tmp/x || rm -rf $D",
+      "cd /tmp && D=/tmp/x & rm -rf $D", "(cd /tmp && D=/tmp/x); rm -rf $D", "a | D=/tmp/x && rm -rf $D", "D=/srv; a && D=/tmp/x; rm -rf $D", "cd /tmp && T=/usr/bin/rm; $T -rf /srv",
+    ]) expect(ask(text), text).toBe("delete");
+  });
+  it("runs a program at a known folder's path as that program", () => {
+    for (const text of ["W=/opt/tools; $W/bin/mytool --x", "cd /tmp && W=/opt/t; $W/bin/x run", "W=/opt/w; ${W}/node_modules/.bin/mytool a.txt"]) expect(ask(text), text).toBeNull();
+    expect(ask("W=/opt/tools; $W/bin/rm -rf /srv")).toBe("delete");
+    expect(ask("W=/opt; $W/bin/deploy prod")).toBe("release");
+    for (const text of ["$X/bin/tool", "W=$(pick); $W/bin/tool", "W=/opt/*; $W/bin/tool", "W=/opt/a; $W/$X"]) expect(ask(text), text).toBe("unclear");
+  });
+  it("lets ssh open, check and close a shared connection, and nothing more", () => {
+    for (const text of [
+      "ssh -o BatchMode=yes -o ControlMaster=yes -o ControlPath=/tmp/s.sock -o ControlPersist=2h -o ServerAliveInterval=15 -fN ke-2 && ssh -o ControlPath=/tmp/s.sock -O check ke-2",
+      "ssh -O exit ke-2", "ssh -fNMS /tmp/s.sock h", "ssh -N -oControlMaster=auto h",
+    ]) expect(ask(text), text).toBeNull();
+    for (const text of [
+      "ssh -fN -L 8080:localhost:80 ke-2", "ssh -fN -R 9000:x:22 h", "ssh -fN -D 1080 h", "ssh -fN -w 0:0 h", "ssh -fN -o LocalForward='8080 x:80' h", "ssh -fN -oProxyCommand='nc %h %p' h",
+      "ssh -O forward -L 1:x:2 h", "ssh -fN -o PermitLocalCommand=yes -o 'LocalCommand=touch /x' h", "ssh -fN -F /tmp/cfg h", "ssh -fN -E /srv/log h", "ssh -fN -A h", "ssh -fN $H",
+    ]) expect(ask(text), text).toBe("unclear");
+    expect(ask("ssh -N h rm -rf /srv")).not.toBeNull();
+  });
+  it("asks before changing credentials or login settings, here or on another machine, whatever the write switch says", () => {
+    expect(ASK_OUTSIDE_WRITES).toBe(false);
+    for (const text of [
+      "mv ~/.ssh/known_hosts.old /tmp/x", "echo k >> ~/.ssh/authorized_keys", "rm ~/.aws/credentials", "echo x > ~/.netrc", "cp a ~/.docker/config.json", "echo x >> /me/.paseo/config.json",
+      "sed -i '' 's/a/b/' /me/.config/gh/hosts.yml", "ssh-keygen -R h -f ~/.ssh/known_hosts && rm /me/.gnupg/x", "cd ~/.kube && echo x > config", "sudo tee /etc/sudoers.d/me < /tmp/s", "echo x > /etc/ssh/sshd_config",
+      "ssh x 'echo k >> ~/.ssh/authorized_keys'", "ssh x \"sed -i 's/^PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config\"", "ssh x 'echo k > /root/.ssh/authorized_keys'",
+      "ssh x 'echo \"me ALL=(ALL) NOPASSWD:ALL\" | sudo tee /etc/sudoers.d/me'", "ssh x 'cd && echo k >> .ssh/authorized_keys'", "ssh x 'rm /home/u/.ssh/id_rsa'", "ssh x 'rm -rf /tmp/a /etc/sudoers'",
+    ]) expect(ask(text), text).toBe("credential");
+    for (const text of ["cat ~/.ssh/config", "grep Host ~/.ssh/config", "ssh-keygen -lf ~/.ssh/id_ed25519.pub", "cp ~/.ssh/config /tmp/x", "echo x >> /me/.sshx/a", "ssh x 'cat /etc/ssh/sshd_config'", "echo x >> /tmp/.ssh/a"]) expect(ask(text), text).toBeNull();
+    const edit = (filePath: string) => workerReason({ name: "Edit", detail: { type: "edit", filePath } }, { kind: "tool", tool: "Edit", input: { file_path: filePath } } as never, "/w", { scratch: ["/tmp"], home: "/me" })?.kind ?? null;
+    expect(edit("/me/.ssh/config")).toBe("credential");
+    expect(edit("/me/.zshrc")).toBeNull();
   });
   const writes = [
       "curl -sS -X PUT https://api.example.com/v0/management/config -H 'Content-Type: application/json' -d @config.json",

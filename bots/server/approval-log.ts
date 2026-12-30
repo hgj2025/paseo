@@ -35,7 +35,7 @@ export interface ApprovalEntry {
   /** Local scripts the command runs, as they were when judged; the agent reads them again when it runs. */
   scripts?: ScriptRead[];
   /** For a request left to the person: deleting outside the workspace, writing outside it (ASK_OUTSIDE_WRITES), a release, or a command that hides what it runs. */
-  category?: "delete" | "write" | "release" | "unclear";
+  category?: "credential" | "delete" | "write" | "release" | "unclear";
 }
 
 export function sessionKind(labels: Record<string, string> | null): SessionKind {

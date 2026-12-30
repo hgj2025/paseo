@@ -67,7 +67,7 @@ const TOOL_KINDS: readonly [RegExp, EffectKind][] = [
 ];
 
 /** The order a request's effects are reported in: the one that matters most first. */
-const PRIORITY: readonly EffectKind[] = ["delete", "release", "unclear", "write"];
+const PRIORITY: readonly EffectKind[] = ["credential", "delete", "release", "unclear", "write"];
 
 function pick(effects: readonly Effect[], writes = approvalPolicy.askOutsideWrites): Effect | null {
   for (const kind of PRIORITY) {

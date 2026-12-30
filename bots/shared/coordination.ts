@@ -240,7 +240,7 @@ export interface WorkerProject {
   repo?: string;
 }
 
-const SEVERITY: readonly PathEffect["kind"][] = ["delete", "release", "unclear", "write"];
+const SEVERITY: readonly PathEffect["kind"][] = ["credential", "delete", "release", "unclear", "write"];
 
 /**
  * What an editing tool's request does outside the workspace: a Write replaces its

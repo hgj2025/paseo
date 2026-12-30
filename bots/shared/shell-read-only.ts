@@ -76,6 +76,40 @@ interface Command {
   piped: boolean;
   /** Runs every time the script gets here, in this shell: not in an if, loop, group, pipeline or after && / ||. */
   unconditional: boolean;
+  /** Sends its output down a pipe. */
+  pipes?: boolean;
+  /** The if/case blocks it's in, outermost first. */
+  blocks?: number[];
+  /** Straight in one arm of an if/case block, not nested any deeper, chained or piped: the block and which arm. */
+  arm?: { block: number; arm: number };
+  /** Part of an `a && b || c` list in this shell (not a subshell or substitution). */
+  chain?: Chain;
+  /** An `||` comes before it in its list, so it can run though a command before it didn't. */
+  orBefore?: boolean;
+  /** Not a command: marks where an if/case block ends, with its arm count and whether one arm always runs (`else`, `*)`). */
+  closes?: { block: number; arms: number; exhaustive: boolean };
+}
+
+/** One `a && b || c` list. Shared by its commands. */
+export interface Chain {
+  id: number;
+  /** Whether its first command runs every time the script gets there. */
+  base: boolean;
+  /** It ends with `&`, so it runs in the background, in a subshell. */
+  background: boolean;
+}
+
+/** An open if/case block while parsing. */
+interface Branching {
+  id: number;
+  kind: "if" | "case";
+  /** `nest` inside the block. */
+  nest: number;
+  groups: number;
+  arms: number;
+  inArm: boolean;
+  exhaustive: boolean;
+  unconditional: boolean;
 }
 
 const MAX_DEPTH = 4;
@@ -84,6 +118,7 @@ const MAX_LENGTH = 64_000;
 class Parser {
   private pos = 0;
   private pending: Redirect[] = [];
+  private ids = 0;
 
   constructor(private readonly text: string) {}
 
@@ -110,23 +145,102 @@ class Parser {
     let chained = false;
     /** A `(…)` or `{ …; }` just closed, so a `|` pipes its output on. */
     let closed = false;
+    /** The if/case blocks open here, innermost last. */
+    const branches: Branching[] = [];
+    /** The `&&`/`||` list the next command continues, if any. */
+    let chain: Chain | null = null;
+    /** An `||` came earlier in that list. */
+    let orBefore = false;
+    /** Right after `;;`: a case pattern or `esac` comes next. */
+    let patterns = false;
     const empty = () => !current.words.length && !current.assigns.length && !current.redirects.length;
-    const start = () => { if (empty()) current.unconditional = !inSubstitution && !nest && !groups && !chained && !piped; };
-    const finish = (nextPiped: boolean, nextChained = false) => {
+    /** Where the current command started: a `)` or `}` before it finishes doesn't move it out. */
+    let at = { nest, groups, chained, piped };
+    const start = () => {
+      if (!empty()) return;
+      current.unconditional = !inSubstitution && !nest && !groups && !chained && !piped;
+      at = { nest, groups, chained, piped };
+    };
+    const place = (command: Command, where = at) => {
+      if (branches.length) command.blocks = branches.map((branch) => branch.id);
+      const top = branches.at(-1);
+      if (top?.inArm && top.nest === where.nest && top.groups === where.groups && !where.chained && !where.piped && !command.pipes) command.arm = { block: top.id, arm: top.arms - 1 };
+    };
+    const finish = (nextPiped: boolean, link: "&&" | "||" | "&" | null = null) => {
       if (!empty()) {
-        if (nextPiped) current.unconditional = false;
+        if (nextPiped) { current.unconditional = false; current.pipes = true; }
         if (current.words[0]?.literal && current.words[0].value === "for") nest++;
+        place(current);
+        // A list in this shell: its assignments last after it (a subshell's or substitution's don't).
+        if (!inSubstitution && !groups && !at.groups && (chain || link === "&&" || link === "||")) {
+          current.chain = chain ?? { id: this.ids++, base: current.unconditional, background: false };
+          if (orBefore) current.orBefore = true;
+          if (link === "&") current.chain.background = true;
+        }
         commands.push(current);
       } else if (nextPiped && !closed) throw new Unsafe();
       closed = false;
       piped = nextPiped;
-      if (!nextPiped) chained = nextChained;
+      if (!nextPiped) {
+        chained = link !== null;
+        chain = link === "&&" || link === "||" ? (current.chain ?? null) : null;
+        orBefore = chain ? orBefore || link === "||" : false;
+      }
       current = { assigns: [], words: [], redirects: [], piped, unconditional: false };
     };
+    /** `word` as a command that only expands it (`: word`), so its `$(…)` is checked. */
+    const expandOnly = (word: Word) => {
+      const command: Command = { assigns: [], words: [{ value: ":", literal: true, splits: false, first: ":", startVar: null, quoted: false, subs: [] }, word], redirects: [], piped: false, unconditional: false };
+      place(command, { nest, groups, chained: false, piped: false });
+      commands.push(command);
+    };
+    const close = (branch: Branching) => {
+      branches.pop();
+      commands.push({ assigns: [], words: [], redirects: [], piped: false, unconditional: branch.unconditional, closes: { block: branch.id, arms: branch.arms, exhaustive: branch.exhaustive }, ...(branches.length ? { blocks: branches.map((open) => open.id) } : {}) });
+    };
+    const blank = () => {
+      for (;;) {
+        const ch = this.peek();
+        if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") { this.pos++; if (ch === "\n") this.readHeredocs(); continue; }
+        if (ch === "\\" && this.peek(1) === "\n") { this.pos += 2; continue; }
+        if (ch === "#") { while (this.peek() && this.peek() !== "\n") this.pos++; continue; }
+        return;
+      }
+    };
+    /** Patterns up to `)`, or `esac`. */
+    const casePatterns = () => {
+      const branch = branches.at(-1);
+      if (branch?.kind !== "case") throw new Unsafe();
+      blank();
+      const saved = this.pos;
+      const head = this.word();
+      if (head.literal && head.value === "esac") {
+        nest = Math.max(0, nest - 1);
+        close(branch);
+        closed = true;
+        return;
+      }
+      this.pos = saved;
+      if (this.peek() === "(") this.pos++;
+      for (;;) {
+        blank();
+        const pattern = this.word();
+        if (!pattern.value && !pattern.quoted) throw new Unsafe();
+        if (pattern.value === "*" && !pattern.quoted && !pattern.subs.length) branch.exhaustive = true;
+        if (pattern.subs.length || !pattern.literal) expandOnly(pattern);
+        blank();
+        if (this.peek() === "|") { this.pos++; continue; }
+        if (this.peek() === ")") { this.pos++; break; }
+        throw new Unsafe();
+      }
+      branch.arms++;
+      branch.inArm = true;
+    };
     for (;;) {
+      if (patterns) { patterns = false; casePatterns(); continue; }
       const ch = this.peek();
       if (ch === "") {
-        if (inSubstitution || groups) throw new Unsafe();
+        if (inSubstitution || groups || branches.length) throw new Unsafe();
         finish(false);
         return commands;
       }
@@ -135,16 +249,22 @@ class Parser {
       if (ch === "#") { while (this.peek() && this.peek() !== "\n") this.pos++; continue; }
       if (ch === "\n") { this.pos++; finish(false); this.readHeredocs(); continue; }
       if (ch === ";") {
-        if (this.peek(1) === ";" || this.peek(1) === "&") throw new Unsafe();
+        if (this.peek(1) === ";") {
+          // `;;` ends a case arm; `;&` and `;;&` fall through, which this doesn't follow.
+          const branch = branches.at(-1);
+          if (branch?.kind !== "case" || branch.nest !== nest || groups !== branch.groups || this.peek(2) === "&") throw new Unsafe();
+          this.pos += 2; finish(false); branch.inArm = false; patterns = true; continue;
+        }
+        if (this.peek(1) === "&") throw new Unsafe();
         this.pos++; finish(false); continue;
       }
       if (ch === "&") {
-        if (this.peek(1) === "&") { this.pos += 2; finish(false, true); continue; }
+        if (this.peek(1) === "&") { this.pos += 2; finish(false, "&&"); continue; }
         // `a & b`: a runs in the background; both still run, so both are checked.
-        if (this.peek(1) !== ">") { this.pos++; finish(false, true); continue; }
+        if (this.peek(1) !== ">") { this.pos++; finish(false, "&"); continue; }
       }
       if (ch === "|") {
-        if (this.peek(1) === "|") { this.pos += 2; finish(false, true); continue; }
+        if (this.peek(1) === "|") { this.pos += 2; finish(false, "||"); continue; }
         this.pos += this.peek(1) === "&" ? 2 : 1;
         finish(true);
         continue;
@@ -167,13 +287,52 @@ class Parser {
       if (!current.words.length) {
         // Reserved words only matter where a command starts; the commands inside them are checked one by one.
         if (word.literal && /^(if|then|elif|else|fi|do|done|while|until|\{|\}|!|time)$/.test(word.value) && !current.assigns.length) {
+          const top = branches.at(-1);
+          const own = top?.kind === "if" && top.nest === nest && top.groups === groups ? top : null;
           if (/^(if|while|until|\{)$/.test(word.value)) nest++;
-          if (/^(fi|done|\})$/.test(word.value)) { nest = Math.max(0, nest - 1); closed = true; }
+          if (word.value === "if") branches.push({ id: this.ids++, kind: "if", nest, groups, arms: 0, inArm: false, exhaustive: false, unconditional: current.unconditional });
+          if (own && word.value === "then") { own.arms++; own.inArm = true; }
+          if (own && word.value === "elif") own.inArm = false;
+          if (own && word.value === "else") { own.arms++; own.inArm = true; own.exhaustive = true; }
+          if (/^(fi|done|\})$/.test(word.value)) {
+            nest = Math.max(0, nest - 1);
+            closed = true;
+            if (word.value === "fi") {
+              const block = branches.at(-1);
+              if (block?.kind !== "if" || block.nest !== nest + 1) throw new Unsafe();
+              close(block);
+            }
+          }
           // `! x` and the commands after `then`/`do` don't run unconditionally either.
           current.unconditional = false;
           continue;
         }
-        if (word.literal && /^(case|esac|function|select|coproc)$/.test(word.value)) throw new Unsafe();
+        if (word.literal && word.value === "case" && !current.assigns.length) {
+          // `case WORD in pat) …;; esac`: each arm's commands are checked like an if's.
+          const unconditional = current.unconditional;
+          blank();
+          const subject = this.word();
+          if (!subject.value && !subject.quoted) throw new Unsafe();
+          blank();
+          const keyword = this.word();
+          if (!keyword.literal || keyword.value !== "in") throw new Unsafe();
+          expandOnly(subject);
+          nest++;
+          branches.push({ id: this.ids++, kind: "case", nest, groups, arms: 0, inArm: false, exhaustive: false, unconditional });
+          patterns = true;
+          continue;
+        }
+        if (word.literal && word.value === "esac" && !current.assigns.length) {
+          // The last arm may end without `;;`.
+          const block = branches.at(-1);
+          if (block?.kind !== "case" || block.nest !== nest) throw new Unsafe();
+          nest = Math.max(0, nest - 1);
+          close(block);
+          closed = true;
+          current.unconditional = false;
+          continue;
+        }
+        if (word.literal && /^(function|select|coproc)$/.test(word.value)) throw new Unsafe();
         const assign = /^[A-Za-z_][A-Za-z0-9_]*\+?=/.exec(word.value);
         if (assign && !word.value.slice(0, assign[0].length).includes("$")) { current.assigns.push(word); continue; }
       }
@@ -425,7 +584,7 @@ interface Context {
 /** A value `$VAR` can stand for as a program: plain words. */
 const PLAIN_VALUE = /^([\w./:=@%+-]+( [\w./:=@%+-]+)*)?$/;
 /** Builtins that set the variables they name. */
-const SETS_VARIABLES = /^(export|declare|typeset|local|readonly|read|mapfile|readarray|getopts|for|printf)$/;
+export const SETS_VARIABLES = /^(export|declare|typeset|local|readonly|read|mapfile|readarray|getopts|for|printf)$/;
 
 /** What each variable in a script is set to, wherever that happens. */
 function variableValues(commands: readonly Command[], values = new Map<string, Set<string> | null>()): Map<string, Set<string> | null> {
