@@ -50,6 +50,7 @@ import { WorkBoard } from "./server/work-board";
 import { TurnTelemetry } from "./server/telemetry";
 import { restoreBotModes } from "./server/mode-guard";
 import { PermissionWatchdog } from "./server/permission-watchdog";
+import { approvesRoutine } from "./server/routine-approvals";
 import { summarize } from "./shared/telemetry";
 import { workerOrigin } from "./shared/workers";
 import {
@@ -147,7 +148,13 @@ export default function contribute(server: PluginServerContext) {
   const sendDesktopNotice = (title: string, body: string) => {
     void (server as unknown as { notifications?: { send(input: { title: string; body: string }): Promise<unknown> } }).notifications?.send({ title, body }).catch(() => {});
   };
-  const scheduler = new RoutineScheduler(host, relay, { notify: sendDesktopNotice });
+  // The bot's channel (or any enabled one) reaches the owner away from the app; channels are set up below.
+  const notifyOwner = async (botId: string, text: string, key: string) => {
+    const enabled = (await channelStore.list()).filter((ch) => ch.enabled);
+    const target = enabled.find((ch) => ch.botId === botId) ?? enabled[0];
+    if (target) await channels.notifyOwner(target.id, text, key);
+  };
+  const scheduler = new RoutineScheduler(host, relay, { notify: sendDesktopNotice, notifyOwner });
   const journal = new MemoryJournal();
   const commands = new CommandAllowlist();
   const telemetry = new TurnTelemetry();
@@ -177,11 +184,7 @@ export default function contribute(server: PluginServerContext) {
   );
   const watchdog = new PermissionWatchdog(host, {
     desktop: sendDesktopNotice,
-    channel: async (botId, text, key) => {
-      const enabled = (await channelStore.list()).filter((ch) => ch.enabled);
-      const target = enabled.find((ch) => ch.botId === botId) ?? enabled[0];
-      if (target) await channels.notifyOwner(target.id, text, key);
-    },
+    channel: notifyOwner,
   });
   const flushSteward = () => { void steward.flushAll().catch((error: unknown) => console.error("paseo-bots: couldn't deliver stewardship updates", error)); };
   const detachSteward = host.onAttach(flushSteward);
@@ -496,6 +499,10 @@ export default function contribute(server: PluginServerContext) {
     }
     if (subject && chat && bot && guard.approvesUnattended(bot, chat, request, subject)) {
       note("allow", "unattended");
+      return { type: "allow" } as unknown as void;
+    }
+    if (subject && chat && bot && approvesRoutine(bot, { cwd: agent.cwd, labels: chat.labels }, request, subject)) {
+      note("allow", "routine");
       return { type: "allow" } as unknown as void;
     }
     const origin = subject ? worker : null;

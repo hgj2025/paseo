@@ -396,13 +396,70 @@ describe("the routine scheduler", () => {
     } finally { await writeFile(path, before); await f.close(); }
   });
 
-  it("reaps a timed-out permission-stuck run so future runs are not skipped-busy forever", async () => {
+  it("skips a step nobody approves without stopping the run, then records a partial result", async () => {
+    const { Relay } = await import("../server/relay");
+    const { RoutineScheduler, APPROVAL_SKIPPED } = await import("../server/scheduler");
+    const { MAIN_CHAT_LABEL } = await import("../shared/chat");
+    const { BOT_LABEL } = await import("../shared/bot");
+    const agent = { status: "running", archivedAt: null as string | null, pendingPermissions: [{ id: "perm-write", name: "Write" }] as { id: string; name: string }[] };
+    const respondToPermission = vi.fn(async () => { agent.pendingPermissions = []; });
+    const reload = vi.fn(async () => ({ agent }));
+    const cards: { agentId: string; data: { status: string; waitingFor?: string; skipped?: string[]; output: string | null; error: string | null } }[] = [];
+    const host = fakeHost([makeBot({ id: "bot-r", routines: [routine({ id: "rt-wait", resultsChatId: null, createdAt: new Date().toISOString() })] })]);
+    host.attach({
+      agents: {
+        list: async () => ({ entries: [{ agent: { id: "main-chat", updatedAt: "2026-12-29T10:00:00Z", labels: { [BOT_LABEL]: "bot-r", [MAIN_CHAT_LABEL]: "true" } } }] }),
+        ref: (agentId: string) => ({
+          refresh: async () => ({ agent }),
+          respondToPermission,
+          reload,
+          timeline: { append: async (item: { data: never }) => void cards.push({ agentId, data: item.data }) },
+        }),
+      },
+    } as never);
+    const relay = new Relay(host, []);
+    const owner: string[] = [];
+    const scheduler = new RoutineScheduler(host, relay, { autoStart: false, approvalWaitMs: 50, notifyOwner: async (botId, text) => void owner.push(`${botId}|${text}`) });
+    (scheduler as unknown as { newChat: (_b: unknown, _r: unknown, _p: string, agentId: string) => Promise<string> }).newChat = async (_b, _r, _p, agentId) => agentId;
+    try {
+      const { run } = await scheduler.runNow("bot-r", "rt-wait");
+      // First sight: the owner hears about it, and the card (in the main chat, since the routine reports nowhere) says what it waits for.
+      await scheduler.watchApprovals();
+      expect(owner).toEqual([expect.stringContaining("bot-r|定时任务「Inbox check」在等你审批：Write")]);
+      expect(cards.at(-1)).toMatchObject({ agentId: "main-chat", data: { status: "running", waitingFor: "Write" } });
+      expect(respondToPermission).not.toHaveBeenCalled();
+
+      // Unanswered past the wait: refused without interrupting the turn.
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      await scheduler.watchApprovals();
+      expect(respondToPermission).toHaveBeenCalledWith({ requestId: "perm-write", response: { behavior: "deny", interrupt: false, message: APPROVAL_SKIPPED } });
+      expect(owner).toHaveLength(1);
+      let saved = (await scheduler.status()).routines["rt-wait"]!.runs[0]!;
+      expect(saved).toMatchObject({ status: "running", waitingFor: null, skipped: ["Write"] });
+
+      // The model carries on and finishes: the run is partly done, with its answer and what it left out.
+      agent.status = "idle";
+      await scheduler.finished("rt-wait", run.agentId!, { kind: "completed" }, "复盘：3 个会话正常；没写日报文件。");
+      saved = (await scheduler.status()).routines["rt-wait"]!.runs[0]!;
+      expect(saved.status).toBe("partial");
+      expect(saved.output).toBe("复盘：3 个会话正常；没写日报文件。");
+      expect(saved.error).toContain("Write");
+      expect(cards.at(-1)).toMatchObject({ agentId: "main-chat", data: { status: "partial", skipped: ["Write"], output: "复盘：3 个会话正常；没写日报文件。" } });
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      await scheduler.stop();
+      relay.stop();
+    }
+  });
+
+  it("skips a step still waiting at the run's time limit instead of failing the run", async () => {
     const { Relay } = await import("../server/relay");
     const { RoutineScheduler } = await import("../server/scheduler");
     const agent = { status: "running", archivedAt: null as string | null, labels: { "paseo-bots.bot": "bot-r", "paseo-bots.routine": "rt-timeout" }, pendingPermissions: [{ id: "perm-stuck", name: "Bash" }] };
-    const respondToPermission = vi.fn(async () => { agent.pendingPermissions = []; agent.status = "idle"; });
+    const respondToPermission = vi.fn(async () => { agent.pendingPermissions = []; });
+    const reload = vi.fn(async () => ({ agent }));
     const host = fakeHost([makeBot({ id: "bot-r", routines: [routine({ id: "rt-timeout", createdAt: new Date().toISOString() })] })]);
-    host.attach({ agents: { ref: () => ({ refresh: async () => ({ agent }), respondToPermission, reload: async () => ({ agent }) }) } } as never);
+    host.attach({ agents: { ref: () => ({ refresh: async () => ({ agent }), respondToPermission, reload }) } } as never);
     const relay = new Relay(host, []);
     const notices: string[] = [];
     const scheduler = new RoutineScheduler(host, relay, { autoStart: false, maxRunMs: 1_000, notify: (t, b) => notices.push(`${t}|${b}`) });
@@ -417,16 +474,47 @@ describe("the routine scheduler", () => {
       records["rt-timeout"].runs[0].startedAt = new Date(Date.now() - 10_000).toISOString();
       await writeFile(path, JSON.stringify(records));
 
-      // Next run must reap the stuck run instead of recording skipped-busy.
+      await scheduler.reapTimedOut();
+      expect(respondToPermission).toHaveBeenCalledWith(expect.objectContaining({ response: expect.objectContaining({ behavior: "deny", interrupt: false }) }));
+      // The turn gets time to wrap up rather than being stopped right away.
+      expect(reload).not.toHaveBeenCalled();
+      expect(notices).toHaveLength(0);
+      let history = (await scheduler.status()).routines["rt-timeout"]!.runs;
+      expect(history[0]).toMatchObject({ status: "running", skipped: ["Bash"] });
+
+      await scheduler.finished("rt-timeout", first.run.agentId!, { kind: "completed" }, "Partial review.");
+      agent.status = "idle";
       const second = await scheduler.runNow("bot-r", "rt-timeout");
-      expect(respondToPermission).toHaveBeenCalledOnce();
       expect(second.run.status).toBe("running");
-      expect(notices).toHaveLength(1);
+      history = (await scheduler.status()).routines["rt-timeout"]!.runs;
+      expect(history[0]!.status).toBe("partial");
+    } finally {
+      await scheduler.stop();
+      relay.stop();
+    }
+  });
+
+  it("still stops a run that keeps working past its time limit", async () => {
+    const { Relay } = await import("../server/relay");
+    const { RoutineScheduler } = await import("../server/scheduler");
+    const agent = { status: "running", archivedAt: null as string | null, pendingPermissions: [] };
+    const reload = vi.fn(async () => ({ agent }));
+    const host = fakeHost([makeBot({ id: "bot-r", routines: [routine({ id: "rt-long", createdAt: new Date().toISOString() })] })]);
+    host.attach({ agents: { ref: () => ({ refresh: async () => ({ agent }), respondToPermission: vi.fn(), reload }) } } as never);
+    const relay = new Relay(host, []);
+    const notices: string[] = [];
+    const scheduler = new RoutineScheduler(host, relay, { autoStart: false, maxRunMs: 1_000, notify: (t) => notices.push(t) });
+    (scheduler as unknown as { newChat: (_b: unknown, _r: unknown, _p: string, agentId: string) => Promise<string> }).newChat = async (_b, _r, _p, agentId) => agentId;
+    try {
+      await scheduler.runNow("bot-r", "rt-long");
+      const path = join(home, "plugin-data", "paseo-bots", "routines.json");
+      const records = JSON.parse(await readFile(path, "utf8"));
+      records["rt-long"].runs[0].startedAt = new Date(Date.now() - 10_000).toISOString();
+      await writeFile(path, JSON.stringify(records));
+      await scheduler.reapTimedOut();
+      expect(reload).toHaveBeenCalledOnce();
       expect(notices[0]).toContain("定时任务超时");
-      const history = (await scheduler.status()).routines["rt-timeout"]!.runs;
-      expect(history[0]!.status).toBe("failed");
-      expect(history[0]!.error).toContain("waiting for approval");
-      expect(history[1]!.status).toBe("running");
+      expect((await scheduler.status()).routines["rt-long"]!.runs[0]).toMatchObject({ status: "failed", error: expect.stringContaining("while still running") });
     } finally {
       await scheduler.stop();
       relay.stop();
@@ -462,5 +550,58 @@ describe("the routine scheduler", () => {
       await scheduler.stop();
       relay.stop();
     }
+  });
+});
+
+describe("routine run approvals", () => {
+  const own = "/data/shared/Bots/bot-1";
+  const paths = { data: () => "/data", home: () => "/me" };
+  const shell = (command: string) => ({ kind: "tool", name: "Bash", detail: { type: "shell", command } });
+  const edit = (filePath: string) => ({ kind: "tool", name: "Write", detail: { type: "write", filePath } });
+  const tool = (name: string) => ({ kind: "tool", name });
+  const daily = routine({ id: "r" });
+  const hook = routine({ id: "h", schedule: { kind: "webhook" } });
+  const bot = makeBot({ id: "bot-1", cwd: "/work/app", routines: [daily, hook] });
+  const may = async (request: { kind: string; name: string; detail?: unknown }, labels: Record<string, string> = { "paseo-bots.routine": "r" }, cwd = own) => {
+    const { approvesRoutine } = await import("../server/routine-approvals");
+    const { permissionSubject } = await import("../shared/rules");
+    return approvesRoutine(bot, { cwd, labels }, request, permissionSubject(request, cwd)!, paths);
+  };
+
+  it("reads and looks things up without asking", async () => {
+    for (const name of ["Read", "Grep", "Glob", "mcp__paseo__list_agents", "mcp__paseo__get_agent_status", "mcp__paseo__subscribe_change_request", "mcp__bots__search_chats", "mcp__bots__list_workers"]) expect(await may(tool(name)), name).toBe(true);
+    expect(await may(shell("git -C /work/app tag --sort=-creatordate --list 'v1.7*'"))).toBe(true);
+  });
+
+  it("changes its workspace, its notes and /tmp, and asks before deleting outside it or publishing", async () => {
+    for (const path of [`${own}/MEMORY.md`, `${own}/memory/log/2026-12-29.md`, `${own}/reports/daily.md`, "/tmp/review.md", "/work/app/notes.md"]) expect(await may(edit(path)), path).toBe(true);
+    expect(await may(shell("rm /work/app/old.log"))).toBe(true);
+    for (const command of ["rm /other/repo/a.ts", "git push origin main", "git push --force origin topic"]) expect(await may(shell(command)), command).toBe(false);
+  });
+
+  it("decides exactly as a worker in the same workspace would", async () => {
+    const { routineWorkspace } = await import("../server/routine-approvals");
+    const { workerMayRun } = await import("../shared/coordination");
+    const { permissionSubject } = await import("../shared/rules");
+    const requests = [
+      edit("/me/.zshrc"), edit("/other/repo/a.ts"), edit(`${own}/skills/x/SKILL.md`), edit("/work/app/a.ts"),
+      shell("mv /me/notes.md /tmp/"), shell("curl -X PUT https://prod.example.com/config"), shell("ssh ny 'docker restart xgate'"),
+      shell("git tag v1.8.0"), shell("rm -rf /work/app"), shell("python3 /tmp/a.py"), tool("mcp__paseo__create_agent"),
+    ];
+    const scratch = routineWorkspace(bot, own, paths);
+    for (const request of requests) {
+      const subject = permissionSubject(request, own)!;
+      expect(await may(request), JSON.stringify(request)).toBe(workerMayRun(request, subject, null, { scratch, home: "/me" }));
+    }
+  });
+
+  it("leaves approvals, webhook runs, channels and other chats to the person", async () => {
+    expect(await may(tool("mcp__paseo__respond_to_permission"))).toBe(false);
+    expect(await may(tool("mcp__paseo__set_agent_mode"))).toBe(false);
+    expect(await may(edit("/tmp/a.md"), { "paseo-bots.routine": "h" })).toBe(false);
+    expect(await may(edit("/tmp/a.md"), { "paseo-bots.routine": "r", "paseo-bots.channel": "c" })).toBe(false);
+    expect(await may(edit("/tmp/a.md"), {})).toBe(false);
+    // A run started in the home folder doesn't get all of it as its workspace.
+    expect(await may(shell("rm /me/notes.md"), { "paseo-bots.routine": "r" }, "/me")).toBe(false);
   });
 });

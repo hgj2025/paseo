@@ -157,16 +157,21 @@ export const RoutineRunSchema = z.object({
   scheduledFor: z.string(),
   startedAt: z.string(),
   endedAt: z.string().nullable(),
-  status: z.enum(["running", "succeeded", "failed", "canceled", "skipped-busy", "skipped-missed"]),
+  /** "partial": the run finished, but left out steps nobody approved in time (see `skipped`). */
+  status: z.enum(["running", "succeeded", "partial", "failed", "canceled", "skipped-busy", "skipped-missed"]),
   agentId: z.string().nullable(),
   /** The start of the bot's reply once the run finished. */
   output: z.string().nullable(),
   error: z.string().nullable(),
+  /** What a running run is waiting for the person to approve. */
+  waitingFor: z.string().nullable().optional(),
+  /** Steps refused because nobody approved them in time; the run carried on without them. */
+  skipped: z.array(z.string()).optional(),
 });
 export type RoutineRun = z.infer<typeof RoutineRunSchema>;
 
 /** A run's card in the routine's results chat: a plugin timeline item that's replaced (same id) when the run finishes. */
-export const RoutineRunCardSchema = RoutineRunSchema.pick({ trigger: true, scheduledFor: true, status: true, agentId: true, output: true, error: true }).extend({ routineName: z.string() });
+export const RoutineRunCardSchema = RoutineRunSchema.pick({ trigger: true, scheduledFor: true, status: true, agentId: true, output: true, error: true, waitingFor: true, skipped: true }).extend({ routineName: z.string() });
 export type RoutineRunCard = z.infer<typeof RoutineRunCardSchema>;
 export const ROUTINE_RUN_CARD = { kind: "routine-run", version: 1 } as const;
 

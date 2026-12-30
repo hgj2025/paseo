@@ -19,8 +19,14 @@ const TICK_MS = 30_000;
 const KEEP_RUNS = 30;
 /** A run the app never saw finish (Paseo restarted mid-run) stops counting as running after this. */
 const STALE_RUN_MS = 12 * 3_600_000;
-/** A single scheduled/manual run stuck longer than this (e.g. waiting on approval) is timed out so future schedules aren't blocked. */
+/** A run still working after this long is stopped so future schedules aren't blocked; a step waiting for approval is skipped instead (APPROVAL_WAIT_MS). */
 export const MAX_RUN_MS = 60 * 60_000;
+/** A routine's request nobody answers in this long is refused, and the run carries on without that step. */
+export const APPROVAL_WAIT_MS = 15 * 60_000;
+/** After such a refusal the run gets this long to wrap up before the run's own time limit stops it. */
+const WRAP_UP_MS = 10 * 60_000;
+/** What the model reads when a step it asked for was refused for want of an answer. */
+export const APPROVAL_SKIPPED = "Not refused by the user: nobody was there to approve this step in time, so it was skipped. Don't ask for it again in this run. Carry on with what you can do without it, and list it in your answer under what you left out.";
 const WEBHOOK_BODY_MAX = 256 * 1024;
 const WEBHOOK_TEXT_MAX = 48_000;
 /** OpenMausBot's webhook limits: 10 calls a minute, and at most 3 runs still working. */
@@ -40,6 +46,10 @@ interface LegacyState {
   lastStatus?: string | null;
   lastError?: string | null;
   lastAgentId?: string | null;
+}
+
+function skippedSummary(skipped: readonly string[]): string {
+  return `Skipped ${skipped.length} step(s) nobody approved in time: ${skipped.join(", ")}.`;
 }
 
 const recordsPath = () => join(pluginDataPath(), "routines.json");
@@ -90,7 +100,7 @@ export interface WebhookEvent {
 }
 
 /** Without this a run plans steps that need an approval, then waits for one until it times out. */
-const UNATTENDED = "[From Paseo: nobody is watching this run, and a step that needs an approval can end it. Reading, your own notes and files under /tmp need none; scripts and most other commands may. Work with your tools' results directly instead of writing scripts, leave out what would need an approval, and list what you left out in your answer.]";
+const UNATTENDED = "[From Paseo: nobody is watching this run. Most steps need no approval; deleting outside your workspace and publishing (pushing to main, tagging, releasing) do. A step waiting for approval is skipped after 15 minutes; then carry on without it, and list what you left out in your answer.]";
 
 /** The prompt a run sends; a webhook's event follows the instructions as marked, untrusted data (OpenMausBot's eventPrompt). */
 export function runPrompt(routine: Routine, event?: WebhookEvent): string {
@@ -131,15 +141,25 @@ export class RoutineScheduler {
   private readonly projections = new Map<string, Promise<void>>();
 
   private readonly notify: (title: string, body: string) => void;
+  private readonly notifyOwner: (botId: string, text: string, key: string) => Promise<void>;
   private readonly maxRunMs: number;
+  private readonly approvalWaitMs: number;
+  /** Pending requests in routine runs: request id to when this process first saw it. */
+  private readonly asking = new Map<string, number>();
+  /** Runs that had a step refused for want of an answer: run id to when. */
+  private readonly refusedAt = new Map<string, number>();
+  /** Runs whose card went to the bot's main chat because they waited for the person there. */
+  private readonly surfaced = new Set<string>();
 
   constructor(
     private readonly host: BotsHost,
     private readonly relay: Relay,
-    options: { autoStart?: boolean; notify?: (title: string, body: string) => void; maxRunMs?: number } = {},
+    options: { autoStart?: boolean; notify?: (title: string, body: string) => void; notifyOwner?: (botId: string, text: string, key: string) => Promise<void>; maxRunMs?: number; approvalWaitMs?: number } = {},
   ) {
     this.notify = options.notify ?? (() => {});
+    this.notifyOwner = options.notifyOwner ?? (async () => {});
     this.maxRunMs = options.maxRunMs ?? MAX_RUN_MS;
+    this.approvalWaitMs = options.approvalWaitMs ?? APPROVAL_WAIT_MS;
     this.detachRoutines = host.attachRoutines(this);
     this.detach = host.onAttach(() => {
       if (this.stopped || options.autoStart === false) return;
@@ -286,16 +306,100 @@ export class RoutineScheduler {
     const run = await this.update((records) => {
       const found = waiting(records[routineId]);
       if (!found) return null;
+      const skipped = found.skipped ?? [];
+      const partial = outcome.kind === "completed" && skipped.length > 0;
       Object.assign(found, {
         endedAt: new Date().toISOString(),
-        status: outcome.kind === "completed" ? "succeeded" : outcome.kind === "canceled" ? "canceled" : "failed",
+        status: outcome.kind === "completed" ? (partial ? "partial" : "succeeded") : outcome.kind === "canceled" ? "canceled" : "failed",
         output: reply.trim() ? foldText(reply, 400) : null,
-        error: outcome.kind === "failed" ? outcome.error.message : outcome.kind === "canceled" ? "Stopped before it finished." : null,
+        error: outcome.kind === "failed" ? outcome.error.message : outcome.kind === "canceled" ? "Stopped before it finished." : partial ? skippedSummary(skipped) : null,
+        waitingFor: null,
       });
       return { ...found };
     });
     const routine = (await this.host.bots()).flatMap((bot) => bot.routines).find((entry) => entry.id === routineId);
     if (run && routine) await this.postCard(routine, run);
+    if (run) this.forgetRun(run.id);
+  }
+
+  private forgetRun(runId: string): void {
+    this.refusedAt.delete(runId);
+    this.surfaced.delete(runId);
+  }
+
+  /** Changes a still-running run's record and its card; null when it isn't running any more. */
+  private async patchRun(routine: Routine, runId: string, patch: (run: RoutineRun) => void): Promise<RoutineRun | null> {
+    const updated = await this.update((records) => {
+      const found = records[routine.id]?.runs.find((entry) => entry.id === runId);
+      if (!found || found.status !== "running") return null;
+      patch(found);
+      return { ...found };
+    });
+    if (updated) await this.postCard(routine, updated);
+    return updated;
+  }
+
+  /**
+   * Routine runs waiting for the person: the first time, the run's card says
+   * what it waits for (in the bot's main chat when the routine reports nowhere)
+   * and the bot's channel tells the owner. Unanswered after the wait, the step
+   * is refused without stopping the turn, so the run finishes with what it has.
+   */
+  async watchApprovals(): Promise<void> {
+    const paseo = this.paseo;
+    if (!paseo || this.stopped) return;
+    const owners = new Map<string, { bot: Bot; routine: Routine }>();
+    for (const bot of await this.host.bots()) {
+      if (bot.archived || bot.hostId) continue;
+      for (const routine of bot.routines) owners.set(routine.id, { bot, routine });
+    }
+    const { routines } = await this.status();
+    const pending = new Set<string>();
+    for (const [routineId, record] of Object.entries(routines)) {
+      const owner = owners.get(routineId);
+      if (!owner) continue;
+      for (const run of record.runs) {
+        if (this.stopped) return;
+        if (run.status !== "running" || !run.agentId || this.launching.has(run.id)) continue;
+        const ref = paseo.agents.ref(run.agentId);
+        const agent = (await ref.refresh().catch(() => null))?.agent;
+        if (!agent || agent.archivedAt) continue;
+        const permission = agent.pendingPermissions?.[0];
+        if (!permission) {
+          if (run.waitingFor) await this.patchRun(owner.routine, run.id, (found) => { found.waitingFor = null; });
+          continue;
+        }
+        pending.add(permission.id);
+        const what = permission.title || permission.name || "a tool";
+        const now = Date.now();
+        const since = this.asking.get(permission.id);
+        if (since === undefined) {
+          this.asking.set(permission.id, now);
+          const minutes = Math.max(1, Math.round(this.approvalWaitMs / 60_000));
+          if (!owner.routine.resultsChatId) this.surfaced.add(run.id);
+          await this.patchRun(owner.routine, run.id, (found) => { found.waitingFor = what; });
+          await this.notifyOwner(owner.bot.id, `定时任务「${owner.routine.name}」在等你审批：${what}。${minutes} 分钟内没人处理就跳过这一步，任务继续并交出已有结果。`, `routine-approval:${permission.id}`)
+            .catch((error: unknown) => console.error("paseo-bots: couldn't tell the owner a routine is waiting", error));
+        }
+        const overdue = now - (since ?? now) >= this.approvalWaitMs || now - Date.parse(run.startedAt) >= this.maxRunMs;
+        if (!overdue) continue;
+        try {
+          await ref.respondToPermission({ requestId: permission.id, response: { behavior: "deny", interrupt: false, message: APPROVAL_SKIPPED } });
+        } catch (error) {
+          console.error(`paseo-bots: couldn't skip an unanswered step in routine "${owner.routine.name}"`, error);
+          continue;
+        }
+        this.asking.delete(permission.id);
+        pending.delete(permission.id);
+        this.refusedAt.set(run.id, now);
+        await this.patchRun(owner.routine, run.id, (found) => {
+          found.waitingFor = null;
+          found.skipped = [...(found.skipped ?? []), what];
+        });
+        console.error(`paseo-bots: routine "${owner.routine.name}" skipped an unanswered step: ${what}`);
+      }
+    }
+    for (const id of [...this.asking.keys()]) if (!pending.has(id)) this.asking.delete(id);
   }
 
   private async find(botId: string, routineId: string, needsPrompt = true): Promise<{ bot: Bot; routine: Routine }> {
@@ -330,18 +434,16 @@ export class RoutineScheduler {
     return pending;
   }
 
-  private async interruptTimedOut(agentId: string | null): Promise<string | null> {
+  private async interruptTimedOut(runId: string, agentId: string | null): Promise<string | null> {
     if (!agentId || !this.paseo) return null;
     try {
       const ref = this.paseo.agents.ref(agentId);
       const agent = (await ref.refresh())?.agent;
       if (!agent || agent.archivedAt) return null;
-      const permission = agent.pendingPermissions?.[0];
-      if (permission) {
-        const what = permission.title || permission.name || "a tool";
-        await ref.respondToPermission({ requestId: permission.id, response: { behavior: "deny", interrupt: true, message: "Routine run timed out waiting for approval." } }).catch(() => {});
-        return `Timed out after ${Math.round(this.maxRunMs / 60_000)}m waiting for approval (${what}).`;
-      }
+      // A step waiting for approval is skipped (see watchApprovals), not the whole run.
+      if (agent.pendingPermissions?.length) return null;
+      const refused = this.refusedAt.get(runId);
+      if (refused !== undefined && Date.now() - refused < WRAP_UP_MS) return null;
       if (agent.status === "running" || agent.status === "initializing") {
         await ref.reload().catch(() => {});
         return `Timed out after ${Math.round(this.maxRunMs / 60_000)}m while still running.`;
@@ -370,18 +472,20 @@ export class RoutineScheduler {
       }
     }
     if (!expired.length) return [];
+    await this.watchApprovals().catch((error: unknown) => console.error("paseo-bots: couldn't check routine approvals", error));
     const reaped: RoutineRun[] = [];
     for (const item of expired) {
-      const reason = await this.interruptTimedOut(item.agentId);
+      const reason = await this.interruptTimedOut(item.runId, item.agentId);
       if (!reason) continue;
       const updated = await this.update((records) => {
         const found = records[item.routine.id]?.runs.find((entry) => entry.id === item.runId);
         if (!found || found.status !== "running") return null;
-        Object.assign(found, { status: "failed" as const, endedAt: new Date().toISOString(), error: reason });
+        Object.assign(found, { status: "failed" as const, endedAt: new Date().toISOString(), error: found.skipped?.length ? `${reason} ${skippedSummary(found.skipped)}` : reason, waitingFor: null });
         return { ...found };
       });
       if (!updated) continue;
       reaped.push(updated);
+      this.forgetRun(updated.id);
       console.error(`paseo-bots: routine "${item.routine.name}" timed out: ${reason}`);
       await this.postCard(item.routine, updated);
       this.notify(`定时任务超时 · ${item.routine.name}`, reason);
@@ -486,8 +590,12 @@ export class RoutineScheduler {
 
   /** Puts (or updates) the run's card in the routine's results chat. */
   private async postCard(routine: Routine, run: RoutineRun): Promise<void> {
-    if (!routine.resultsChatId || !this.paseo || run.status === "skipped-busy") return;
-    const chatId = await this.resolveResultsChatId(routine);
+    const surfaced = this.surfaced.has(run.id);
+    if ((!routine.resultsChatId && !surfaced) || !this.paseo || run.status === "skipped-busy") return;
+    const chatId = await this.resolveResultsChatId(surfaced && !routine.resultsChatId ? { ...routine, resultsChatId: "main" } : routine).catch((error: unknown) => {
+      console.error("paseo-bots: couldn't find where a routine reports", error);
+      return null;
+    });
     if (!chatId) return;
     const paseo = this.paseo;
     const key = `${chatId}\0${run.id}`;
@@ -496,7 +604,7 @@ export class RoutineScheduler {
       // durable state and serialize append calls so a slow "running" write
       // cannot arrive after the final result and leave the card stuck.
       const current = (await this.status()).routines[routine.id]?.runs.find((entry) => entry.id === run.id) ?? run;
-      const data: RoutineRunCard = { routineName: routine.name, trigger: current.trigger, scheduledFor: current.scheduledFor, status: current.status, agentId: current.agentId, output: current.output, error: current.error };
+      const data: RoutineRunCard = { routineName: routine.name, trigger: current.trigger, scheduledFor: current.scheduledFor, status: current.status, agentId: current.agentId, output: current.output, error: current.error, ...(current.waitingFor ? { waitingFor: current.waitingFor } : {}), ...(current.skipped?.length ? { skipped: current.skipped } : {}) };
       await paseo.agents.ref(chatId).timeline.append({ type: "plugin", id: current.id, ...ROUTINE_RUN_CARD, data: { ...data } });
     }).catch((error: unknown) => console.error("paseo-bots: couldn't post a routine result", error));
     this.projections.set(key, task);
@@ -508,6 +616,7 @@ export class RoutineScheduler {
     if (this.stopped || this.ticking || !this.paseo) return;
     this.ticking = true;
     try {
+      await this.watchApprovals().catch((error: unknown) => console.error("paseo-bots: couldn't check routine approvals", error));
       await this.reapTimedOut().catch((error: unknown) => console.error("paseo-bots: couldn't reap timed-out routine runs", error));
       const values = await this.host.values();
       if (!values) return;
