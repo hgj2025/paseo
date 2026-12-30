@@ -224,6 +224,7 @@ export async function listWorkers(paseo: PaseoApi, botId: string, includeArchive
 }
 
 function managedPriority(session: ManagedSessionSummary): number {
+  if (session.archived) return 4;
   if (session.waitingForPermission) return 0;
   if (session.status === "error") return 1;
   if (session.status === "running" || session.status === "initializing") return 2;
@@ -244,6 +245,7 @@ function cleanWorkerTitle(title: string | null | undefined, botName: string): st
  * Aggregates every active child session managed by a bot:
  * workers (start_worker), continued sessions (continue_session), /bot handoffs,
  * and delegated bot chats (ask_bot). Ordered by urgency then recent activity.
+ * With recentArchived, that many of the latest archived workers follow, marked archived.
  */
 export async function listManagedSessions(
   paseo: PaseoApi,
@@ -251,18 +253,25 @@ export async function listManagedSessions(
   bots: readonly Pick<Bot, "id" | "name">[],
   stewardships: readonly Stewardship[],
   reports: WorkerReports,
+  recentArchived = 0,
 ): Promise<ManagedSessionSummary[]> {
   const botNames = new Map(bots.map((entry) => [entry.id, entry.name]));
-  const [workerPage, delegatedPage, watches] = await Promise.all([
-    paseo.agents.list({ filter: { labels: { [WORKER_LABEL]: bot.id }, includeArchived: false }, sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 30 } }).catch(() => ({ entries: [] })),
-    paseo.agents.list({ filter: { labels: { [ASKED_BY_LABEL]: bot.id }, includeArchived: false, includeBackground: true }, sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 20 } }).catch(() => ({ entries: [] })),
+  const newestFirst = [{ key: "updated_at", direction: "desc" }] as const;
+  const [workerPage, archivedPage, delegatedPage, watches] = await Promise.all([
+    paseo.agents.list({ filter: { labels: { [WORKER_LABEL]: bot.id }, includeArchived: false }, sort: [...newestFirst], page: { limit: 30 } }).catch(() => ({ entries: [] })),
+    // A separate page, so archived workers can't push idle open ones out of the first one.
+    recentArchived > 0
+      ? paseo.agents.list({ filter: { labels: { [WORKER_LABEL]: bot.id }, includeArchived: true }, sort: [...newestFirst], page: { limit: 30 } }).catch(() => ({ entries: [] }))
+      : { entries: [] },
+    paseo.agents.list({ filter: { labels: { [ASKED_BY_LABEL]: bot.id }, includeArchived: false, includeBackground: true }, sort: [...newestFirst], page: { limit: 20 } }).catch(() => ({ entries: [] })),
     reports.listWatches(bot.id).catch(() => []),
   ]);
 
   const byId = new Map<string, ManagedSessionSummary>();
+  const archivedWorkers = archivedPage.entries.filter(({ agent }) => agent.archivedAt).slice(0, recentArchived);
 
-  for (const { agent } of workerPage.entries) {
-    if (agent.archivedAt) continue;
+  for (const { agent } of [...workerPage.entries.filter(({ agent }) => !agent.archivedAt), ...archivedWorkers]) {
+    if (byId.has(agent.id)) continue;
     const origin = workerOrigin(agent.metadata);
     const folder = basename(origin?.repo || agent.cwd || "") || null;
     const branch = origin?.branch && !isInPlaceWorker(origin) ? origin.branch : null;
@@ -272,13 +281,13 @@ export async function listManagedSessions(
       title: cleanWorkerTitle(agent.title, bot.name),
       subtitle: branch ? `${folder ? `${folder} · ` : ""}${branch}` : folder,
       status: agent.status,
-      waitingForPermission: Boolean(agent.pendingPermissions?.length),
-      permissionSummary: permissionHint(agent.pendingPermissions),
+      waitingForPermission: !agent.archivedAt && Boolean(agent.pendingPermissions?.length),
+      permissionSummary: agent.archivedAt ? null : permissionHint(agent.pendingPermissions),
       targetBotId: null,
       stewardshipId: null,
       cwd: agent.cwd,
       updatedAt: agent.updatedAt,
-      archived: false,
+      archived: Boolean(agent.archivedAt),
     });
   }
 
@@ -357,21 +366,27 @@ export async function listManagedSessions(
   );
 }
 
+/** Archived workers the sidebar keeps under a bot, behind its "hide older" fold. */
+export const SIDEBAR_RECENT_ARCHIVED = 10;
+
 /**
  * Aggregates managed sessions (workers, handoffs, watched sessions, delegated bot chats)
- * across all active local bots in parallel for the sidebar cockpit.
+ * across all active local bots in parallel for the sidebar cockpit, with recent archived workers.
  */
 export async function listAllManagedSessions(
   paseo: PaseoApi,
   bots: readonly Pick<Bot, "id" | "name" | "archived" | "hostId">[],
   stewardships: readonly Stewardship[],
   reports: WorkerReports,
+  recentArchived = SIDEBAR_RECENT_ARCHIVED,
+  selfHostId?: string,
 ): Promise<Record<string, ManagedSessionSummary[]>> {
-  const activeLocal = bots.filter((bot) => !bot.archived && !bot.hostId);
+  // A bot set to run on this very host is local, even though its hostId is filled in.
+  const activeLocal = bots.filter((bot) => !bot.archived && (!bot.hostId || bot.hostId === selfHostId));
   const pairs = await Promise.all(
     activeLocal.map(async (bot) => [
       bot.id,
-      await listManagedSessions(paseo, bot, bots, stewardships, reports),
+      await listManagedSessions(paseo, bot, bots, stewardships, reports, recentArchived),
     ] as const),
   );
   return Object.fromEntries(pairs);

@@ -379,8 +379,51 @@ describe("worker reports", () => {
       expect(Object.keys(all).sort()).toEqual(["mock", "scout"]);
       expect(all.scout!.map((s) => s.id)).toEqual(["w1", "b1"]);
       expect(all.mock).toEqual([]);
+      // A bot set to run on the very host that answers counts as local.
+      const pinnedHere = makeBot({ id: "here", name: "Here", hostId: "srv_self" });
+      const withSelf = await listAllManagedSessions(paseo, [scout, pinnedHere, remote], [], reports, undefined, "srv_self");
+      expect(Object.keys(withSelf).sort()).toEqual(["here", "scout"]);
     } finally {
       setWorkerReports(null);
+      await reports.stop();
+    }
+  });
+
+  it("adds the latest archived workers after open ones only when asked, marked archived", async () => {
+    const scout = makeBot({ id: "scout", name: "Scout" });
+    const host = fakeHost([scout]);
+    const agents = [
+      { id: "open", title: "Scout: open", status: "idle", updatedAt: "2026-12-25T01:00:00Z", archivedAt: null },
+      { id: "gone1", title: "Scout: gone 1", status: "idle", updatedAt: "2026-12-25T05:00:00Z", archivedAt: "2026-12-25T05:00:00Z", pendingPermissions: [{ name: "Bash" }] },
+      { id: "gone2", title: "Scout: gone 2", status: "error", updatedAt: "2026-12-25T04:00:00Z", archivedAt: "2026-12-25T04:00:00Z" },
+      { id: "gone3", title: "Scout: gone 3", status: "idle", updatedAt: "2026-12-25T03:00:00Z", archivedAt: "2026-12-25T03:00:00Z" },
+    ];
+    const lists: { includeArchived?: boolean }[] = [];
+    const paseo = {
+      agents: {
+        list: async ({ filter }: { filter: { labels: Record<string, string>; includeArchived?: boolean } }) => {
+          lists.push({ includeArchived: filter.includeArchived });
+          if (filter.labels[WORKER_LABEL] !== "scout") return { entries: [] };
+          return { entries: agents.filter((agent) => filter.includeArchived || !agent.archivedAt).map((agent) => ({ agent: { cwd: "/w", pendingPermissions: [], metadata: {}, labels: { [WORKER_LABEL]: "scout" }, ...agent } })) };
+        },
+        ref: () => ({ refresh: async () => null }),
+      },
+    } as never;
+    host.attach(paseo);
+    const reports = new WorkerReports(host, join(temporary, "archived-workers"));
+    try {
+      const plain = await listManagedSessions(paseo, scout, [scout], [], reports);
+      expect(plain.map((s) => s.id)).toEqual(["open"]);
+      expect(lists.some((entry) => entry.includeArchived)).toBe(false);
+
+      const withArchived = await listManagedSessions(paseo, scout, [scout], [], reports, 2);
+      expect(withArchived.map((s) => [s.id, s.archived])).toEqual([["open", false], ["gone1", true], ["gone2", true]]);
+      // An archived worker isn't waiting on anyone any more.
+      expect(withArchived[1]).toMatchObject({ waitingForPermission: false, permissionSummary: null });
+
+      const all = await listAllManagedSessions(paseo, [scout], [], reports);
+      expect(all.scout!.map((s) => s.id)).toEqual(["open", "gone1", "gone2", "gone3"]);
+    } finally {
       await reports.stop();
     }
   });

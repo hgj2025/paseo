@@ -388,7 +388,7 @@ export function RowText({ colors, label, hint, error, hintLines }: { colors: Col
  * and surface3 while pressed, like Paseo's schedule rows. Render it as a direct card child
  * so the card draws the divider.
  */
-export function PressableRow({ colors, onPress, accessibilityLabel, children }: { colors: Colors; onPress(): void; accessibilityLabel: string; children: (state: { hovered: boolean }) => ReactNode }) {
+export function PressableRow({ colors, onPress, accessibilityLabel, dense, children }: { colors: Colors; onPress(): void; accessibilityLabel: string; /** Sidebar-list density (12/12) for narrow panels. */ dense?: boolean; children: (state: { hovered: boolean }) => ReactNode }) {
   const tokens = nativeTokens(colors);
   const { hovered, hoverProps } = useHover();
   return (
@@ -400,9 +400,9 @@ export function PressableRow({ colors, onPress, accessibilityLabel, children }: 
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
-        gap: 12,
-        paddingVertical: 16,
-        paddingHorizontal: 16,
+        gap: dense ? 8 : 12,
+        paddingVertical: dense ? 12 : 16,
+        paddingHorizontal: dense ? 12 : 16,
         backgroundColor: pressed ? tokens.surface3 : hovered && isWeb ? colors.surface2 : "transparent",
       })}
     >

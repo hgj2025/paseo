@@ -13,6 +13,7 @@ import { relativeTime } from "../shared/sidebar";
 import { Avatar } from "./Avatar";
 import { Composer } from "./chat/Composer";
 import { ChatStream } from "./chat/Stream";
+import { chatSeenKey } from "./chat/seen";
 import { BookmarksSheet, useMessageBookmarks } from "./chat/Bookmarks";
 import { pendingBookmarkReveal, requestBookmarkReveal, takeBookmarkReveal } from "./chat/bookmark-reveal";
 import { insertDraftText, useDraftStore } from "./chat/composer/drafts";
@@ -148,7 +149,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
           ) : null}
         </View>
       ) : (
-        <ChatStream key={chatId ?? "new"} colors={colors} chat={chat} pending={pending} api={host.api} agentId={chatId} compact={layout.compact} platform={layout.platform} typeVersion={typeVersion} onOpenChat={onOpenChat} onOpenBotChat={onOpenBotChat} onOpenAgent={onOpenAgent} voice={bot.voice} findOpen={findOpen} onCloseFind={() => setFindOpen(false)} onUseDraft={(text) => void useDraft(text)}
+        <ChatStream key={chatId ?? "new"} colors={colors} chat={chat} pending={pending} api={host.api} agentId={chatId} seenKey={chatId ? chatSeenKey(host.key, chatId) : null} compact={layout.compact} platform={layout.platform} typeVersion={typeVersion} onOpenChat={onOpenChat} onOpenBotChat={onOpenBotChat} onOpenAgent={onOpenAgent} voice={bot.voice} findOpen={findOpen} onCloseFind={() => setFindOpen(false)} onUseDraft={(text) => void useDraft(text)}
           onQuote={(row) => { try { void useDraft(quoteMessage(row.text, row.kind)); } catch (error) { toast.error(errorText(error)); } }}
           bookmarkedRows={saved.savedRows}
           onBookmark={saved.ready && chatId ? (row, keep) => void saved.change({ botId: bot.id, hostId: host.key, chatId, rowKey: row.key, role: row.kind, chatTitle: title.slice(0, 200), messageAt: row.timestamp, createdAt: new Date().toISOString() }, keep) : undefined}

@@ -76,6 +76,8 @@ export type StreamRow =
   | ThoughtStreamRow
   | ToolStreamRow
   | (RowBase & { kind: "tool-group"; tools: ActivityStepRow[] })
+  /** A finished turn's steps and interim replies, folded above its final reply. */
+  | (RowBase & { kind: "turn-work"; rows: StreamRow[]; durationMs: number | null })
   | (RowBase & { kind: "speak"; text: string })
   | (RowBase & { kind: "todo"; items: TaskEntry[]; activity: TaskActivity })
   | (RowBase & { kind: "notification"; level: "info" | "warning" | "error"; message: string })
@@ -353,6 +355,90 @@ export function groupToolRows(rows: readonly StreamRow[]): StreamRow[] {
   return grouped;
 }
 
+// ---------------------------------------------------------------- turn folds
+
+/** Steps a finished turn folds away. Proposals, sign-ins and plans ask something of the person, so they stay. */
+function foldsAway(row: StreamRow): boolean {
+  switch (row.kind) {
+    case "tool":
+      return row.detail.type !== "plan" && !proposalIdOf(row) && !appSignIns(row).length;
+    case "tool-group":
+    case "thought":
+    case "todo":
+    case "assistant":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function foldTurn(turn: StreamRow[]): StreamRow[] {
+  let last = -1;
+  for (let i = turn.length - 1; i >= 0; i--) if (turn[i]!.kind === "assistant") { last = i; break; }
+  const head = turn[0]?.kind === "user" || turn[0]?.kind === "worker-update" ? 1 : 0;
+  if (last <= head) return turn;
+  const folded: StreamRow[] = [];
+  const kept: StreamRow[] = [];
+  for (const row of turn.slice(head, last)) (foldsAway(row) ? folded : kept).push(row);
+  // Interim replies alone aren't work worth folding.
+  if (!folded.some((row) => row.kind !== "assistant")) return turn;
+  const first = folded[0]!;
+  const fold: StreamRow = {
+    key: `work:${first.key}`,
+    ...(first.turnId !== undefined ? { turnId: first.turnId } : {}),
+    timestamp: folded[folded.length - 1]!.timestamp,
+    kind: "turn-work",
+    rows: folded,
+    durationMs: head ? Math.max(0, turn[last]!.timestamp - turn[0]!.timestamp) : null,
+  };
+  return [...turn.slice(0, head), fold, ...kept, ...turn.slice(last)];
+}
+
+/**
+ * Orca's turn fold: once a turn has finished, its tool calls, reasoning and interim replies
+ * fold into one "worked for" row above the final reply. The running turn stays open.
+ */
+export function foldTurns(rows: readonly StreamRow[], running: boolean): StreamRow[] {
+  const out: StreamRow[] = [];
+  let start = 0;
+  for (let i = 1; i <= rows.length; i++) {
+    if (i < rows.length && continuesTurn(rows[i - 1]!, rows[i]!)) continue;
+    const turn = rows.slice(start, i);
+    out.push(...(running && i === rows.length ? turn : foldTurn(turn)));
+    start = i;
+  }
+  return out;
+}
+
+/** "工作了 12 秒"; a turn with no prompt to time from just says it worked. */
+export function workedForLabel(durationMs: number | null): string {
+  if (durationMs === null || !Number.isFinite(durationMs)) return "工作过程";
+  const seconds = Math.floor(Math.max(0, durationMs) / 1000);
+  if (seconds < 60) return `工作了 ${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return seconds % 60 ? `工作了 ${minutes} 分 ${seconds % 60} 秒` : `工作了 ${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  return minutes % 60 ? `工作了 ${hours} 小时 ${minutes % 60} 分` : `工作了 ${hours} 小时`;
+}
+
+/**
+ * Where the "new messages" line goes: above the first row that arrived after the chat was last
+ * seen and before it was opened this time. Rows arriving while it's open aren't new to the reader.
+ * Both times are timeline timestamps, so a host clock that differs from this device's doesn't matter.
+ */
+export function newMessagesKey(rows: readonly StreamRow[], seenAt: number | null, openedAt: number | null): string | null {
+  if (seenAt === null || openedAt === null || openedAt <= seenAt) return null;
+  const first = rows.find((row) => !(row.kind === "user" && row.pending) && row.timestamp > seenAt && row.timestamp <= openedAt);
+  return first?.key ?? null;
+}
+
+/** The newest timestamp in the timeline, which is what "seen" records. */
+export function latestTimestamp(rows: readonly StreamRow[]): number | null {
+  let latest: number | null = null;
+  for (const row of rows) if (!(row.kind === "user" && row.pending) && row.timestamp > 0 && (latest === null || row.timestamp > latest)) latest = row.timestamp;
+  return latest;
+}
+
 // ---------------------------------------------------------------- turns
 
 type Category = "user" | "assistant" | "tool" | "other";
@@ -367,6 +453,7 @@ function category(row: StreamRow | null | undefined): Category | null {
       return "assistant";
     case "tool":
     case "tool-group":
+    case "turn-work":
     case "thought":
     case "todo":
     case "speak":
@@ -466,10 +553,23 @@ function responseText(rows: readonly StreamRow[], index: number): string {
   return messages.reverse().join("\n\n");
 }
 
+/** Whether the response ending at `index` has a folded work row, which already says how long it took. */
+function responseFolded(rows: readonly StreamRow[], index: number): boolean {
+  let later: StreamRow | null = null;
+  for (let i = index; i >= 0; i--) {
+    const row = rows[i]!;
+    if (later && !continuesResponse(row, later)) return false;
+    if (row.kind === "turn-work") return true;
+    later = row;
+  }
+  return false;
+}
+
 function footerFor(rows: readonly StreamRow[], assistantIndex: number, timing: Map<string, TurnTiming>): TurnFooterInfo {
   const row = rows[assistantIndex]!;
   const time = timing.get(row.key);
-  return { key: row.key, copy: responseText(rows, assistantIndex), completedAt: time?.completedAt ?? null, durationMs: time?.durationMs ?? null };
+  const durationMs = responseFolded(rows, assistantIndex) ? null : (time?.durationMs ?? null);
+  return { key: row.key, copy: responseText(rows, assistantIndex), completedAt: time?.completedAt ?? null, durationMs };
 }
 
 /** layout.ts layoutStream for a forward (oldest-first) list. */
@@ -573,21 +673,37 @@ function sameEntry(a: MergeableEntry, b: MergeableEntry): boolean {
   return JSON.stringify(a.sourceSeqRanges ?? null) === JSON.stringify(b.sourceSeqRanges ?? null);
 }
 
+function searchText(row: StreamRow): string {
+  switch (row.kind) {
+    case "user":
+      return `${row.text}\n${row.cardReply ?? ""}`;
+    case "worker-update":
+      return `${row.update.title}\n${row.update.detail ?? ""}\n${row.update.reply ?? ""}`;
+    case "assistant":
+    case "speak":
+      return row.text;
+    case "interaction":
+      return interactionSearchText(row.card);
+    case "handoff":
+      return handoffSearchText(row.card);
+    case "turn-work":
+      return row.rows.map(searchText).join("\n");
+    default:
+      return "";
+  }
+}
+
+/** Rows whose text contains `needle` (lower-case), by index. A match inside a folded turn finds the fold. */
+export function findRows(items: readonly StreamLayoutItem[], needle: string): number[] {
+  if (!needle) return [];
+  return items.flatMap((item, index) => (searchText(item.row).toLowerCase().includes(needle) ? [index] : []));
+}
+
 /**
  * Merges a fetched page into the entries we hold, by the projected entry's
  * first seq: a re-sent entry (a message still streaming, a tool that finished)
  * replaces the old one, unchanged ones keep their identity.
  */
-/** Rows whose text contains `needle` (lower-case), by index: what the user and the bot wrote. */
-export function findRows(items: readonly StreamLayoutItem[], needle: string): number[] {
-  if (!needle) return [];
-  return items.flatMap((item, index) => {
-    const row = item.row;
-    const text = row.kind === "user" ? `${row.text}\n${row.cardReply ?? ""}` : row.kind === "worker-update" ? `${row.update.title}\n${row.update.detail ?? ""}\n${row.update.reply ?? ""}` : row.kind === "assistant" || row.kind === "speak" ? row.text : row.kind === "interaction" ? interactionSearchText(row.card) : row.kind === "handoff" ? handoffSearchText(row.card) : "";
-    return text.toLowerCase().includes(needle) ? [index] : [];
-  });
-}
-
 export function mergeEntries<T extends MergeableEntry>(current: readonly T[], incoming: readonly T[]): T[] {
   if (incoming.length === 0) return current as T[];
   const bySeq = new Map<number, T>();

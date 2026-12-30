@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { BOT_LABEL } from "../shared/bot";
 import { paseoToolsState, type PaseoToolsConfig } from "../shared/paseo-tools";
-import { allManagedSessionsRpc, managedSessionsRpc, type ManagedSessionSummary } from "../shared/rpc";
+import { allManagedSessionsRpc, managedSessionsRpc, type BotSummary, type ManagedSessionSummary } from "../shared/rpc";
 import { listBotChats, type BotChat } from "./chat-directory";
 import { observeChatActivity } from "./chat-activity";
 
@@ -156,14 +156,17 @@ export function useManagedSessions(host: BotHost, botId: string) {
   });
 }
 
-/** Child sessions across all active local bots for the embedded sidebar cockpit. */
-export function useAllManagedSessions(enabled = true) {
+/** Child sessions and one-line summaries across all active local bots for the embedded sidebar cockpit. */
+export function useAllManagedSessions(enabled = true, selfHostId?: string) {
   const listAll = useRpc(allManagedSessionsRpc);
   return useQuery({
-    queryKey: ["paseo-bots", "all-managed-sessions"],
+    queryKey: ["paseo-bots", "all-managed-sessions", selfHostId ?? ""],
     enabled,
     refetchInterval: 5_000,
-    queryFn: async (): Promise<Record<string, ManagedSessionSummary[]>> => (await listAll({})).byBotId,
+    queryFn: async (): Promise<{ byBotId: Record<string, ManagedSessionSummary[]>; summaryByBotId: Record<string, BotSummary> }> => {
+      const result = await listAll(selfHostId ? { selfHostId } : {});
+      return { byBotId: result.byBotId, summaryByBotId: result.summaryByBotId ?? {} };
+    },
   });
 }
 

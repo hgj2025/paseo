@@ -8,12 +8,12 @@ import { remoteBotNote, type Bot, type BotGroup, type HistoryEntry, type Library
 import { displayTitle } from "../shared/chat";
 import { chatBucket, chatKind, relativeTime, SECTION_LABELS, sidebarTitle, type ChatSection } from "../shared/sidebar";
 import { duration } from "../shared/telemetry";
-import { isOpenWork, type WorkItem, type WorkStatus } from "../shared/work";
-import { channelListRpc, draftListRpc, statsTodayRpc, stewardListRpc, stewardRemoveRpc, workersListRpc, workListRpc } from "../shared/rpc";
+import { statsTodayRpc, stewardListRpc, stewardRemoveRpc } from "../shared/rpc";
 import { Avatar } from "./Avatar";
 import { KebabButton } from "./BotSidebar";
 import type { BotChat } from "./chat-directory";
-import { useBotChats, useBotHost, type LocalHost } from "./data";
+import type { LocalHost } from "./data";
+import { AutomationsSection, NeedsYouSection, useHomeBoard, WorkBoardSection } from "./HomeBoard";
 import { errorText, nativeTokens } from "./native";
 import { AccessSection, ModelSection, PermissionsSection } from "./panel/AgentSections";
 import type { PanelProps } from "./panel/BotPanel";
@@ -70,28 +70,12 @@ function tokens(value: number): string {
   return value >= 1_000_000 ? `${(value / 1_000_000).toFixed(1)}M` : value >= 1_000 ? `${Math.round(value / 1_000)}k` : String(value);
 }
 
-/** Why a chat needs the person, in one line. */
-function needReason(chat: BotChat): string {
-  const permission = chat.pendingPermissions?.[0];
-  if (permission) return `等你批准：${permission.title || permission.name || "一个操作"}`;
-  return chat.lastError ? `出错：${chat.lastError.slice(0, 120)}` : "出错停下";
-}
-
 function workerBadge(status: string, waiting: boolean): { label: string; variant: BadgeVariant } {
   if (waiting) return { label: "需要你", variant: "warning" };
   if (status === "running" || status === "initializing") return { label: "进行中", variant: "muted" };
   if (status === "error") return { label: "出错", variant: "error" };
   return { label: "完成", variant: "success" };
 }
-
-const WORK_BADGES: Record<WorkStatus, { label: string; variant: BadgeVariant }> = {
-  waiting_user: { label: "等你决定", variant: "warning" },
-  review: { label: "验收中", variant: "muted" },
-  doing: { label: "进行中", variant: "muted" },
-  todo: { label: "待开始", variant: "muted" },
-  done: { label: "完成", variant: "success" },
-  dropped: { label: "已放弃", variant: "muted" },
-};
 
 /**
  * A bot's home, after Orca's: what needs the person first, then what's in
@@ -115,18 +99,9 @@ export function BotHome({
   onChatMenu,
   onOpenAgent,
 }: BotHomeProps) {
-  const host = useBotHost(bot.hostId, localHost);
-  const chats = useBotChats(host, bot.id);
-  const listWorkers = useRpc(workersListRpc);
-  const listWork = useRpc(workListRpc);
-  const listDrafts = useRpc(draftListRpc);
-  const listChannels = useRpc(channelListRpc);
+  const board = useHomeBoard(bot, localHost);
+  const { host, local, chats, all, workerList, needCount, pendingDrafts } = board;
   const today = useRpc(statsTodayRpc);
-  const local = host.isLocal;
-  const workers = useQuery({ queryKey: ["paseo-bots", "workers", bot.id], enabled: local, queryFn: () => listWorkers({ botId: bot.id }), refetchInterval: 15_000 });
-  const work = useQuery({ queryKey: ["paseo-bots", "work", bot.id], enabled: local, queryFn: () => listWork({ botId: bot.id }), refetchInterval: 15_000 });
-  const channels = useQuery({ queryKey: ["paseo-bots", "channels", bot.id], enabled: local, queryFn: () => listChannels({ botId: bot.id }) });
-  const drafts = useQuery({ queryKey: ["paseo-bots", "drafts"], enabled: local, queryFn: () => listDrafts({}), refetchInterval: 10_000 });
   const stats = useQuery({ queryKey: ["paseo-bots", "stats-today"], enabled: local, queryFn: () => today({}), refetchInterval: 60_000 });
   const listSteward = useRpc(stewardListRpc);
   const removeSteward = useRpc(stewardRemoveRpc);
@@ -146,18 +121,10 @@ export function BotHome({
     },
   });
 
-  const all = chats.data ?? [];
   const since = startOfToday();
-  const needs = all.filter((chat) => { const bucket = chatBucket(chat); return bucket === "needs_input" || bucket === "failed"; });
   const running = all.filter((chat) => chatBucket(chat) === "running");
-  const done = all.filter((chat) => chatBucket(chat) === "done" && Date.parse(chat.activityAt ?? chat.updatedAt) >= since && !needs.includes(chat));
-  const myChannels = new Set((channels.data?.channels ?? []).map((channel) => channel.id));
-  const pendingDrafts = (drafts.data?.drafts ?? []).filter((draft) => myChannels.has(draft.channelId) && (draft.state === "pending" || draft.state === "failed"));
-  const workerList = workers.data?.workers ?? [];
+  const done = all.filter((chat) => chatBucket(chat) === "done" && Date.parse(chat.activityAt ?? chat.updatedAt) >= since && !board.needs.includes(chat));
   const activeWorkers = workerList.filter((worker) => !worker.archived && (worker.status === "running" || worker.status === "initializing" || worker.waitingForPermission));
-  const openWork = (work.data?.items ?? []).filter(isOpenWork);
-  const waitingWork = openWork.filter((item) => item.status === "waiting_user");
-  const needCount = needs.length + waitingWork.length + pendingDrafts.length + workerList.filter((worker) => worker.waitingForPermission).length;
   const followed = handoffs.data ?? [];
 
   const chatRow = (chat: BotChat, hint: string, badge?: { label: string; variant: BadgeVariant }) => (
@@ -166,27 +133,6 @@ export function BotHome({
         <>
           <RowText colors={colors} label={sidebarTitle(displayTitle(chat.title))} hint={hint} hintLines={2} />
           {badge ? <StatusBadge colors={colors} label={badge.label} variant={badge.variant} /> : null}
-        </>
-      )}
-    </PressableRow>
-  );
-  // An item opens its latest worker, except a question for the person, which is answered in the main chat.
-  const openWorkItem = (item: WorkItem) => {
-    const worker = item.workers.at(-1);
-    if (item.status !== "waiting_user" && worker && onOpenAgent) onOpenAgent(worker);
-    else onOpenMainChat?.();
-  };
-  const workRow = (item: WorkItem) => (
-    <PressableRow key={item.id} colors={colors} accessibilityLabel={`打开 ${item.title}`} onPress={() => openWorkItem(item)}>
-      {() => (
-        <>
-          <RowText
-            colors={colors}
-            label={item.title}
-            hint={[item.note || item.goal, item.links.at(-1), relativeTime(item.updatedAt)].filter(Boolean).join(" · ")}
-            hintLines={2}
-          />
-          <StatusBadge colors={colors} label={WORK_BADGES[item.status].label} variant={WORK_BADGES[item.status].variant} />
         </>
       )}
     </PressableRow>
@@ -365,35 +311,10 @@ export function BotHome({
       {local ? null : <CardNote colors={colors} text={remoteBotNote(localHost.label, host.label)} />}
       {chats.isError ? <CardNote colors={colors} text={errorText(chats.error)} /> : null}
 
-      <SettingsSection title={`需要你${needCount ? ` · ${needCount}` : ""}`} info="等你批的权限、出错的对话、等你确认的回复，按时间先后。">
-        <SettingsCard>
-          {needs.length === 0 && waitingWork.length === 0 && pendingDrafts.length === 0 && !workerList.some((worker) => worker.waitingForPermission) ? (
-            <CardNote colors={colors} text={chats.isLoading ? "加载中…" : "都处理完了"} />
-          ) : null}
-          {waitingWork.map(workRow)}
-          {needs.map((chat) => chatRow(chat, needReason(chat), chat.pendingPermissions?.length ? { label: "需要你", variant: "warning" } : { label: "出错", variant: "error" }))}
-          {workerList.filter((worker) => worker.waitingForPermission).map((worker) => (
-            <PressableRow key={worker.id} colors={colors} accessibilityLabel={`打开工人 ${worker.title}`} onPress={() => onOpenAgent?.(worker.id)}>
-              {() => (
-                <>
-                  <RowText colors={colors} label={`工人：${worker.title}`} hint="在 Paseo 里等你批准" />
-                  <StatusBadge colors={colors} label="需要你" variant="warning" />
-                </>
-              )}
-            </PressableRow>
-          ))}
-        </SettingsCard>
-      </SettingsSection>
+      <NeedsYouSection colors={colors} data={board} onOpenChat={onOpenChat} onOpenAgent={onOpenAgent} onOpenMainChat={onOpenMainChat} />
       {local && pendingDrafts.length ? <DraftsSection colors={colors} /> : null}
 
-      {local && (work.isError || openWork.length > waitingWork.length) ? (
-        <SettingsSection title={`工作看板 · ${openWork.length - waitingWork.length}`} info="主对话正在统筹的事。换新的主对话也不会丢。">
-          <SettingsCard>
-            {work.isError ? <CardNote colors={colors} text={errorText(work.error)} /> : null}
-            {openWork.filter((item) => item.status !== "waiting_user").map(workRow)}
-          </SettingsCard>
-        </SettingsSection>
-      ) : null}
+      <WorkBoardSection colors={colors} data={board} onOpenChat={onOpenChat} onOpenAgent={onOpenAgent} onOpenMainChat={onOpenMainChat} />
 
       <SettingsSection title={`进行中 · ${running.length + activeWorkers.length}`}>
         <SettingsCard>
@@ -486,6 +407,8 @@ export function BotHome({
           </SettingsCard>
         </SettingsSection>
       ) : null}
+
+      <AutomationsSection colors={colors} data={board} onOpenRoutines={() => setTab("routines")} />
     </ScrollView>
   );
 }

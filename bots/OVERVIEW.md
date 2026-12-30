@@ -9,9 +9,9 @@ Personal bots for Paseo. Each bot has its own standing instructions, provider an
 - Skills and tools: one library of skills and MCP servers, switched on per bot. Skills can be imported from GitHub and MCP servers from Claude Code, Claude Desktop or Cursor. Send /learn after a task and the bot writes up what worked as a skill.
 - Connected apps: Gmail, Slack, Notion and other apps from Composio's catalog, with several named accounts per app and per-bot limits on which tools a bot may use.
 - Paseo tools: bots can start other agents, open workspaces and terminals, set up schedules and use the browser.
-- Interactive chat: editable drafts, confirmation cards, choices and forms return answers to the original chat. Completed tool steps collapse together, search results show source cards, and handoff cards show another bot's progress with a link to its conversation. Quote messages into a reply or save them for later.
+- Interactive chat: editable drafts, confirmation cards, choices and forms return answers to the original chat. Each finished turn folds into one "worked for" line above its reply, and a "new messages" line marks what arrived since you last opened the chat. Search results show source cards, and handoff cards show another bot's progress with a link to its conversation. Quote messages into a reply or save them for later.
 - Avatars: choose a built-in pixel, modern or orbital generator and customize its seed, palette and shape, use an image URL, or upload a picture on web clients. No image service or API key is needed.
-- Navigation: one Bots entry in Paseo's sidebar, with search and pinned bots inside the Bots list. Bot list options includes Manage routines. New bot contains defaults and preset management; Team map offers Team file import/export; Skills & Tools holds the shared library and apps.
+- Navigation: one Bots entry in Paseo's sidebar, with search and pinned bots inside the Bots list. A chat's side panel opens on the bot's home (what needs you, the work board and routines) with settings in a second tab. Bot list options includes Manage routines. New bot contains defaults and preset management; Team map offers Team file import/export; Skills & Tools holds the shared library and apps.
 
 ## Setup
 

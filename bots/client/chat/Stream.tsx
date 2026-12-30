@@ -26,8 +26,9 @@ import type { ChatState } from "../useChat";
 import { PermissionCard } from "./Permission";
 import { FindBar } from "./FindBar";
 import type { PendingMessage } from "./pending-messages";
-import { buildRows, chatKeyboardDismissMode, findRows, groupToolRows, layoutStream, retainLayout, withPendingRows, type StreamEntry, type StreamLayout, type StreamLayoutItem, type StreamRow } from "./stream/model";
-import { CompletedTurnFooter, RowContent, RowFrame, WorkingIndicator, type RowContext } from "./stream/rows";
+import { buildRows, chatKeyboardDismissMode, findRows, foldTurns, groupToolRows, latestTimestamp, layoutStream, newMessagesKey, retainLayout, withPendingRows, type StreamEntry, type StreamLayout, type StreamLayoutItem, type StreamRow } from "./stream/model";
+import { chatSeenAt, markChatSeen } from "./seen";
+import { CompletedTurnFooter, NewMessagesLine, RowContent, RowFrame, WorkingIndicator, type RowContext } from "./stream/rows";
 import { SecondaryButton } from "./stream/ui";
 import { tooltip } from "../ui/Tooltip";
 import { scrollWebListToEnd, watchWebListSize } from "../web";
@@ -72,6 +73,8 @@ export interface ChatStreamProps {
   bookmarkedRows?: ReadonlySet<string>;
   revealBookmark?: MessageBookmark | null;
   onRevealComplete?(): void;
+  /** Where this chat's last-seen time is kept (chat/seen.ts); without it there's no "new messages" line. */
+  seenKey?: string | null;
 }
 
 /** Whether a turn is running, as the stream shows it. */
@@ -79,7 +82,7 @@ function isTurnRunning(chat: ChatState): boolean {
   return chat.agent?.status === "running" || chat.agent?.status === "initializing";
 }
 
-export function ChatStream({ colors, chat, pending = EMPTY_PENDING, api, agentId, compact, platform, typeVersion, onOpenChat, onOpenBotChat, onOpenAgent, botId, voice, findOpen = false, onCloseFind, onUseDraft, onQuote, onBookmark, bookmarkedRows, revealBookmark, onRevealComplete }: ChatStreamProps) {
+export function ChatStream({ colors, chat, pending = EMPTY_PENDING, api, agentId, compact, platform, typeVersion, onOpenChat, onOpenBotChat, onOpenAgent, botId, voice, findOpen = false, onCloseFind, onUseDraft, onQuote, onBookmark, bookmarkedRows, revealBookmark, onRevealComplete, seenKey = null }: ChatStreamProps) {
   const toast = useToast();
   const running = isTurnRunning(chat);
   const inverted = platform !== "web";
@@ -88,11 +91,24 @@ export function ChatStream({ colors, chat, pending = EMPTY_PENDING, api, agentId
   useEffect(() => () => { if (scrollRetry.current.timer) clearTimeout(scrollRetry.current.timer); }, []);
   const previousLayout = useRef<StreamLayout | null>(null);
   const layout = useMemo(() => {
-    const next = retainLayout(previousLayout.current, layoutStream(groupToolRows(withPendingRows(buildRows(chat.entries as unknown as StreamEntry[], running), pending)), running));
+    const rows = withPendingRows(foldTurns(groupToolRows(buildRows(chat.entries as unknown as StreamEntry[], running)), running), pending);
+    const next = retainLayout(previousLayout.current, layoutStream(rows, running));
     previousLayout.current = next;
     return next;
   }, [chat.entries, running, pending]);
   const data = useMemo(() => (inverted ? [...layout.items].reverse() : layout.items), [layout.items, inverted]);
+
+  // ---------------------------------------------------------------- new messages
+
+  // Fixed when the history first loads: what was seen before, and the newest row then.
+  const [visit, setVisit] = useState<{ seenAt: number | null; openedAt: number | null } | null>(null);
+  const latestShown = useMemo(() => latestTimestamp(layout.items.map((item) => item.row)), [layout.items]);
+  useEffect(() => {
+    if (!seenKey || chat.loading || latestShown === null) return;
+    if (!visit) setVisit({ seenAt: chatSeenAt(seenKey), openedAt: latestShown });
+    markChatSeen(seenKey, latestShown);
+  }, [seenKey, chat.loading, latestShown, visit]);
+  const newMessagesAt = useMemo(() => (visit ? newMessagesKey(layout.items.map((item) => item.row), visit.seenAt, visit.openedAt) : null), [visit, layout.items]);
   const permissions = chat.agent?.pendingPermissions ?? [];
   const cwd = chat.agent?.cwd;
 
@@ -261,9 +277,11 @@ export function ChatStream({ colors, chat, pending = EMPTY_PENDING, api, agentId
   useEffect(() => { setBookmarkPages(0); setBookmarkBudget(25); bookmarkPage.current = null; }, [revealBookmark]);
   useEffect(() => {
     if (!revealBookmark || chat.loading || chat.loadingOlder || (!chat.agent && !chat.error)) return;
-    const index = layout.items.findIndex((item) => item.row.key === revealBookmark.rowKey);
+    const index = layout.items.findIndex((item) => item.row.key === revealBookmark.rowKey || (item.row.kind === "turn-work" && item.row.rows.some((row) => row.key === revealBookmark.rowKey)));
     if (index >= 0) {
-      if (bookmarkMatchesRow(revealBookmark, layout.items[index]!.row)) {
+      const outer = layout.items[index]!.row;
+      const row = outer.kind === "turn-work" ? outer.rows.find((inner) => inner.key === revealBookmark.rowKey)! : outer;
+      if (bookmarkMatchesRow(revealBookmark, row)) {
         setBookmarkHighlight(revealBookmark.rowKey);
         reveal(index);
       } else toast.error("This chat's history has changed and the original saved message is no longer available.");
@@ -320,7 +338,7 @@ export function ChatStream({ colors, chat, pending = EMPTY_PENDING, api, agentId
   }, [running, voice, latestCopy]);
   useEffect(() => () => stopSpeaking(), []);
 
-  const renderItem = useCallback(({ item }: ListRenderItemInfo<StreamLayoutItem>) => <StreamItem item={item} context={context} typeVersion={typeVersion} />, [context, typeVersion]);
+  const renderItem = useCallback(({ item }: ListRenderItemInfo<StreamLayoutItem>) => <StreamItem item={item} context={context} typeVersion={typeVersion} newAbove={item.row.key === newMessagesAt} />, [context, typeVersion, newMessagesAt]);
 
   const auxiliary = (
     <View>
@@ -419,9 +437,10 @@ export function ChatStream({ colors, chat, pending = EMPTY_PENDING, api, agentId
 }
 
 /** A row renders again only when its layout item (or the type scale) changes. */
-const StreamItem = memo(function StreamItem({ item, context, typeVersion }: { item: StreamLayoutItem; context: RowContext; typeVersion: number }) {
+const StreamItem = memo(function StreamItem({ item, context, typeVersion, newAbove }: { item: StreamLayoutItem; context: RowContext; typeVersion: number; newAbove: boolean }) {
   return (
     <>
+      {newAbove ? <NewMessagesLine colors={context.colors} /> : null}
       {/* Rows read Paseo's font sizes while rendering; a size change remounts them. */}
       <RowFrame key={typeVersion} gapBelow={item.gapBelow} highlight={context.highlightKey === item.row.key ? context.colors.surface2 : undefined}>
         <RowContent row={item.row} context={context} compactBottom={item.compactBottom} />
