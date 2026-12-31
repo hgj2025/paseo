@@ -80,7 +80,7 @@ function pick(effects: readonly Effect[], writes = approvalPolicy.askOutsideWrit
 
 /** What in a shell command needs the person, in this workspace; null when nothing does. */
 export function commandReason(command: string, cwd: string, workspace: Workspace, writes = approvalPolicy.askOutsideWrites): Effect | null {
-  if (readsOnly(command, 0, null, cwd)) return null;
+  // The read-only check only clears a command the effects agree with: it reads paths as text, so a link in /tmp fools it.
   return pick(commandEffects(command, workspace, cwd), writes);
 }
 
@@ -156,7 +156,9 @@ export const READ_ONLY_BASH_TOOL = "ReadOnlyBash";
  * over ssh, on another machine. Scratch files in the temp folders count as reads.
  */
 export function isSafeReadOnlyCommand(command: string, cwd: string | null = null): boolean {
-  return readsOnly(command, 0, null, cwd);
+  // Both have to agree: the read-only check doesn't follow links, the effects don't know every read-only form.
+  // What the read-only check can't read it has already refused; here only the paths matter.
+  return readsOnly(command, 0, null, cwd) && commandEffects(command, { roots: [] }, cwd).every((effect) => effect.kind === "unclear");
 }
 
 /** Exact command rules keep their exact folder; prefix and tool rules cover the folder and below. */

@@ -441,6 +441,8 @@ function pythonEffects(script: string, host: ScriptHost): Effect[] {
   }
   variables(scope);
   const names = aliases(code);
+  const indirect = pythonIndirect(code);
+  if (indirect) out.push({ kind: "unclear", reason: `uses ${indirect} without calling it by name, so what it's called on can't be read` });
   const found = calls(source);
   const value = (span: [number, number] | null) => (span ? evaluate(scope, span[0], span[1]) : null);
   const paths = (how: Parameters<ScriptHost["change"]>[0], span: [number, number] | null) => {
@@ -457,6 +459,17 @@ function pythonEffects(script: string, host: ScriptHost): Effect[] {
     const receiver = call.receiver;
     if (PY_REMOVE.test(name) || name === "os.truncate") paths(name === "os.truncate" ? "overwrite" : "remove", first);
     else if (/^\.(unlink|rmdir)$/.test(name) && receiver) paths("remove", receiver);
+    // `p.unlink()` on a variable: wherever the variable can point.
+    else if (/^[A-Za-z_]\w*\.(unlink|rmdir|write_text|write_bytes|rename|replace|touch|mkdir|chmod|symlink_to|hardlink_to)$/.test(name) && !names.has(name.split(".")[0]!) && !/^(os|shutil|str|self)\./.test(name)) {
+      const [variable, method] = name.split(".") as [string, string];
+      const how = /^(unlink|rmdir)$/.test(method) ? "remove" : /^(write_text|write_bytes)$/.test(method) ? "overwrite" : /^(rename|replace)$/.test(method) ? "move" : "edit";
+      // A string's `.replace("a", "b")` isn't a path's.
+      if (method === "replace" && positional(source, call, 1)) continue;
+      const values = scope.vars.get(variable);
+      if (!values) out.push(...host.change(how, null));
+      else for (const path of values) out.push(...host.change(how, path));
+      if (how === "move") paths("replace", first);
+    }
     else if (/^(shutil\.move|os\.(rename|replace|renames))$/.test(name)) { paths("move", first); paths("replace", positional(source, call, 1)); }
     else if (/^\.(rename|replace)$/.test(name) && receiver && /^(Path|pathlib\.Path|PurePath)\s*\(/.test(slice(source, receiver))) { paths("move", receiver); paths("replace", first); }
     else if (/^(open|io\.open|codecs\.open|builtins\.open)$/.test(name) || (name === ".open" && receiver && !/^(webbrowser|tarfile|zipfile|gzip|bz2|lzma|wave|shelve|dbm)$/.test(slice(source, receiver)))) {
@@ -482,6 +495,16 @@ function pythonEffects(script: string, host: ScriptHost): Effect[] {
     else out.push(...webAndData(scope, call, name, ownDatabase));
   }
   return out;
+}
+
+/** Functions that change files, run programs or send requests. */
+const PY_ACTING = "open|Request|urlopen|rmtree|remove|removedirs|unlink|rmdir|system|popen|Popen|rename|renames|truncate|write_text|write_bytes|check_call|check_output|getoutput|getstatusoutput|copyfile|copytree|move|send2trash|delete|execv|execvp|spawnv";
+
+/** `f = open`, `(open)(…)`, `r = u.Request`: an acting function passed around, so its calls can't be read. */
+function pythonIndirect(code: string): string | null {
+  const body = code.replace(/(^|;)[ \t]*(import|from)\s[^;\n]*/gm, "$1");
+  const match = new RegExp(`(?<![\\w])(?<!def\\s+)\\.?(${PY_ACTING})\\b(?!\\s*\\()(?!\\s*=(?!=))`).exec(body);
+  return match ? match[1]! : null;
 }
 
 function pythonProcess(scope: Scope, call: Call): Effect[] {
@@ -630,6 +653,8 @@ function javascriptEffects(script: string, host: ScriptHost): Effect[] {
     out.push({ kind: "unclear", reason: "runs JavaScript or shell built at run time" });
   }
   variables(scope);
+  const indirect = javascriptIndirect(code, source.text);
+  if (indirect) out.push({ kind: "unclear", reason: `uses ${indirect} in a way its calls can't be read` });
   const found = calls(source);
   const value = (span: [number, number] | null) => (span ? evaluate(scope, span[0], span[1]) : null);
   const paths = (how: Parameters<ScriptHost["change"]>[0], span: [number, number] | null) => {
@@ -676,6 +701,20 @@ function javascriptEffects(script: string, host: ScriptHost): Effect[] {
     }
   }
   return out;
+}
+
+const JS_ACTING = "rmSync|rm|rmdir|rmdirSync|unlink|unlinkSync|writeFile|writeFileSync|rename|renameSync|truncate|truncateSync|exec|execSync|spawn|spawnSync|execFile|execFileSync|fork|copyFile|copyFileSync|cp|cpSync|symlink|symlinkSync|createWriteStream|appendFile|appendFileSync";
+
+/**
+ * `fs["rm" + "Sync"](…)`, `const f = fs.rmSync`, `import { rmSync as r }`: a function picked
+ * at run time or renamed, so its calls can't be read.
+ */
+function javascriptIndirect(code: string, text: string): string | null {
+  if (/\]\s*\(/.test(code.replace(/\[\s*\d+\s*\]/g, ""))) return "a method named at run time";
+  const passed = new RegExp(`\\.(${JS_ACTING})\\b(?!\\s*\\()`).exec(code);
+  if (passed) return passed[1]!;
+  const renamed = new RegExp(`\\b(${JS_ACTING})\\s+as\\s+[\\w$]+|[{,]\\s*(${JS_ACTING})\\s*:\\s*[\\w$]+[^}]*\\}\\s*=`).exec(text);
+  return renamed ? (renamed[1] ?? renamed[2])! : null;
 }
 
 function javascriptProcess(scope: Scope, call: Call, name: string): Effect[] {

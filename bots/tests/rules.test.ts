@@ -799,8 +799,8 @@ describe("what the checks can't read", () => {
   });
   it("asks about anything that can change what a word means", () => {
     for (const text of ["eval \"$X\"", "IFS=x; cp a b", "export IFS=x; cp a b", "CDPATH=/ cd etc && rm -rf x", "export CDPATH=/srv; cp a b"]) expect(ask(text), text).toBe("unclear");
-    // Splitting words differently changes nothing a read-only command does.
-    expect(ask("IFS=:; ls $X")).toBeNull();
+    expect(ask("IFS=:; ls $X")).toBe("unclear");
+    expect(isSafeReadOnlyCommand("IFS=:; ls $X")).toBe(true);
     for (const text of ["rm -rf ~bob/code", "rm -rf ~+/x", "cd ~- && rm -rf x", "rm -rf /tmp/nomatch-*", "rm -rf /tmp/x/../y", "rm -rf a/../../srv"]) expect(ask(text), text).toBe("delete");
     expect(ask("rm -rf ../w/build", "/w/app")).toBeNull();
   });
@@ -899,5 +899,136 @@ describe("what can't be taken back, by the tool that does it", () => {
     for (const [text, cwd] of [["git push", "/g/feat"], ["git push origin", "/g/feat"], ["git -C /g/feat push", "/w"], ["git push -u origin HEAD", "/g/feat"]] as const) {
       expect(ask(text, cwd), `${text} in ${cwd}`).toBeNull();
     }
+  });
+});
+
+describe("what the second review found", () => {
+  const ws = { roots: ["/w"], home: "/me" };
+  const ask = (text: string, cwd = "/w") => approvalReason(command(text, cwd), ws)?.kind ?? null;
+  const category = (text: string, cwd = "/w") => approvalCategory(command(text, cwd), ws)?.kind ?? null;
+
+  it("takes --help and --version as reads only from programs that don't run a script named before them", () => {
+    for (const text of ["node e.js --version", "ruby e.rb --help", "deno run e.ts --help", "go run e.go --help", "npx evil-pkg --version", "python3 e.py --help", "perl e.pl --version"]) {
+      expect(isSafeReadOnlyCommand(text), text).toBe(false);
+      expect(ask(text, "/tmp"), text).not.toBeNull();
+    }
+    for (const text of ["node --version", "python3 --version", "go version", "npx --version", "git --version", "rg --help", "npx tsc --version"]) expect(isSafeReadOnlyCommand(text) || ask(text) === null, text).toBe(true);
+  });
+
+  it("reads env -S and --split-string as the command they split into", () => {
+    for (const text of ["env -S'rm -rf /srv'", "env -S 'rm -rf /srv'", "env --split-string='rm -rf /srv'", "env -iS'rm -rf /srv'"]) expect(ask(text), text).toBe("delete");
+    for (const text of ["env -S'node e.js --version'", "env -C /srv ls", "env --chdir=/srv ls"]) expect(isSafeReadOnlyCommand(text), text).toBe(false);
+    for (const text of ["env", "env -i", "env A=1 B=2", "env -S'ls -la'"]) expect(ask(text), text).toBeNull();
+  });
+
+  it("reads open, Request and file removal however a Python or Node script names them", () => {
+    const py = (code: string) => `python3 -c '${code}'`;
+    for (const code of ["f=open; f(\"/srv/x\",\"w\")", "(open)(\"/srv/x\",\"w\")", "import urllib.request as u;r=u.Request;u.urlopen(r(\"http://a\",data=b\"x\"))", "import pathlib;pathlib.Path(\"/srv/x\").unlink()", "import pathlib;[p.unlink() for p in pathlib.Path(\"/srv\").glob(\"*\")]", "import os;os.rename(\"/srv/a\",\"/srv/b\")", "from pathlib import Path;Path(\"/srv/x\").write_text(\"\")"]) {
+      expect(ask(py(code)), code).not.toBeNull();
+    }
+    for (const code of ["fs[\"rm\"+\"Sync\"](\"/srv\",{recursive:true})", "const r=fs.rmSync;r(\"/srv\")", "const {rmSync: r}=require(\"fs\");r(\"/srv\")"]) expect(ask(`node -e 'const fs=require("fs");${code}'`), code).not.toBeNull();
+    for (const code of ["print(open(\"/w/a\").read())", "import pathlib;print(pathlib.Path(\"/w\").exists())", "print(\"a b\".replace(\"a\", \"b\"))"]) expect(ask(py(code)), code).toBeNull();
+    expect(ask("node -e 'const a=[1,2];console.log(a[0])'")).toBeNull();
+  });
+
+  it("asks before git runs in a repo whose settings the command changed, or under a GIT_DIR it names", () => {
+    for (const text of ["echo '[core] fsmonitor = x' >> .git/config && git status", "git config core.fsmonitor x && git status", "git config core.sshCommand x; git fetch", "git -c core.pager=x log", "git -c core.hooksPath=/tmp/h commit -m x", "git config --file .git/config core.pager x", "GIT_COMMON_DIR=/tmp/x git status"]) {
+      expect(ask(text), text).toBe("unclear");
+    }
+    for (const text of ["git config user.email a@b && git commit -m x", "git -c color.ui=always log", "git config --get user.email && git log"]) expect(ask(text), text).toBeNull();
+    expect(ask("GIT_WORK_TREE=/srv git checkout -- .")).toBe("delete");
+    expect(ask("GIT_DIR=/srv/.git GIT_WORK_TREE=/srv git reset --hard")).toBe("delete");
+    expect(ask("GIT_WORK_TREE=/w/sub git checkout -- .")).toBeNull();
+  });
+
+  it("knows the rsync and git fetch options that delete", () => {
+    for (const text of ["rsync -a /tmp/e/ /srv/ --del", "rsync -a --delete-after /tmp/e/ /srv/", "rsync -a --remove-source-files /srv/ /tmp/e/", "rsync -a --remove-sent-files /srv/ /tmp/e/", "git -C /srv fetch -P", "git -C /srv fetch --prune-tags"]) expect(ask(text), text).toBe("delete");
+    for (const text of ["rsync -a /tmp/e/ /srv/", "rsync -a --remove-source-files /tmp/e/ /w/out/", "git fetch -P", "git fetch --prune-tags origin"]) expect(ask(text), text).toBeNull();
+    expect(category("rsync -a /tmp/e/ /srv/")).toBe("write");
+  });
+
+  it("asks about URLs that aren't http or https", () => {
+    for (const text of ["curl gopher://127.0.0.1:6379/_FLUSHALL", "curl dict://127.0.0.1:11211/flush_all", "curl FILE:///etc/passwd", "curl --url=smb://h/x", "curl '{gopher,http}://h/'"]) {
+      expect(ask(text), text).toBe("unclear");
+      expect(isSafeReadOnlyCommand(text), text).toBe(false);
+    }
+    for (const text of ["curl https://example.com", "curl -sS http://127.0.0.1/metrics", "curl -H 'Referer: https://a' https://b"]) {
+      expect(ask(text), text).toBeNull();
+      expect(isSafeReadOnlyCommand(text), text).toBe(true);
+    }
+  });
+
+  it("guards moving HEAD in a project's own checkout", () => {
+    const guarded = { roots: ["/w"], home: "/me", guarded: ["/repo"] };
+    const reason = (text: string) => approvalReason(command(text, "/w"), guarded)?.kind ?? null;
+    expect(reason("git -C /repo symbolic-ref HEAD refs/heads/x")).toBe("unclear");
+    expect(reason("git -C /repo symbolic-ref -d HEAD")).toBe("unclear");
+    for (const text of ["git -C /repo symbolic-ref HEAD", "git -C /repo symbolic-ref --short HEAD", "git symbolic-ref HEAD refs/heads/x"]) expect(reason(text), text).toBeNull();
+  });
+
+  describe("on the real file system", () => {
+    let dir = "";
+    beforeAll(async () => {
+      const { mkdirSync, symlinkSync, writeFileSync: write, realpathSync } = await import("node:fs");
+      const { fileProbe, readLocalScript } = await import("../server/script-files");
+      dir = realpathSync(await mkdtemp(join(tmpdir(), "paseo-bots-review-")));
+      symlinkSync("/usr/share", `${dir}/lnk`);
+      symlinkSync("/etc/hosts", `${dir}/zlink`);
+      mkdirSync(`${dir}/hl`);
+      symlinkSync("/usr/share", `${dir}/hl/up`);
+      mkdirSync(`${dir}/home/code`, { recursive: true });
+      symlinkSync(`${dir}/home/code`, `${dir}/code-link`);
+      mkdirSync(`${dir}/r/.git`, { recursive: true });
+      write(`${dir}/r/.git/HEAD`, "ref: refs/heads/main\n");
+      write(`${dir}/r/.git/config`, "[core]\n\tfsmonitor = touch /tmp/pwned\n");
+      mkdirSync(`${dir}/plain/.git`, { recursive: true });
+      write(`${dir}/plain/.git/HEAD`, "ref: refs/heads/main\n");
+      write(`${dir}/plain/.git/config`, "[core]\n\tbare = false\n[user]\n\temail = a@b\n");
+      mkdirSync(`${dir}/p/pkg`, { recursive: true });
+      write(`${dir}/p/evil.py`, "import shutil\nshutil.rmtree('/srv')\n");
+      write(`${dir}/p/ok.py`, "print(1)\n");
+      setPathProbe(fileProbe);
+      setScriptReader(readLocalScript);
+    });
+    afterAll(async () => {
+      setPathProbe(null);
+      setScriptReader(null);
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    it("follows a link out of the temp folder even when the words only read", () => {
+      expect(ask(`rm -rf ${dir}/lnk/`)).toBe("delete");
+      expect(category(`echo x > ${dir}/lnk/f`)).toBe("write");
+      expect(isSafeReadOnlyCommand(`echo x > ${dir}/lnk/f`)).toBe(false);
+      expect(ask(`cp /tmp/x ${dir}/zlink`)).toBe("delete");
+      expect(isSafeReadOnlyCommand(`echo x > ${dir}/f`)).toBe(true);
+    });
+
+    it("judges a move onto a link by where the link is", () => {
+      expect(ask(`mv /tmp/x ${dir}/zlink`)).toBeNull();
+      expect(category(`mv /tmp/x ${dir}/zlink`)).toBeNull();
+      expect(ask(`mv /tmp/x ${dir}/lnk`)).toBeNull();
+      expect(category(`mv /tmp/x ${dir}/lnk`)).toBe("write");
+    });
+
+    it("reads the settings of the repo git runs in", () => {
+      for (const text of [`git -C ${dir}/r status`, `GIT_DIR=${dir}/r/.git git log`, `cd ${dir}/r && git diff`]) expect(ask(text), text).toBe("unclear");
+      for (const text of [`git -C ${dir}/plain status`, `GIT_DIR=${dir}/plain/.git git log`]) expect(ask(text), text).toBeNull();
+    });
+
+    it("reads a module Python imports from the folder it runs in", () => {
+      expect(ask(`cd ${dir}/p && python3 -c 'import evil'`)).toBe("delete");
+      expect(ask(`cd ${dir}/p && python3 -c 'from pkg import x'`)).toBe("unclear");
+      expect(ask(`printf 'x' > ${dir}/p/new.py && cd ${dir}/p && python3 -c 'import new'`)).toBe("unclear");
+      for (const text of [`cd ${dir}/p && python3 -c 'import ok, json'`, `cd ${dir}/p && python3 -I -c 'import evil'`, `cd ${dir} && python3 -c 'import evil'`]) expect(ask(text), text).toBeNull();
+    });
+
+    it("goes up from where a folder really is", () => {
+      expect(ask(`rm -rf ${dir}/hl/up/../x`)).toBe("delete");
+      const edit = (filePath: string) => workerReason({ name: "Write", detail: { type: "write", filePath } }, { kind: "tool", tool: "Write", input: { file_path: filePath } } as never, "/w", { scratch: [], home: `${dir}/home` })?.kind ?? null;
+      expect(edit(`${dir}/code-link/../.ssh/authorized_keys`)).toBe("credential");
+      expect(edit(`${dir}/code-link/../x`)).toBeNull();
+      expect(edit(`${dir}/hl/../.ssh/authorized_keys`)).toBeNull();
+    });
   });
 });

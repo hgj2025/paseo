@@ -76,7 +76,7 @@ export const fileProbe: PathProbe = {
       const parent = dirname(path);
       if (parent === path) return path;
       const real = fileProbe.real(parent);
-      return join(real, path.slice(parent.length + 1));
+      return join(real, path.slice(parent.length).replace(/^\/+/, ""));
     }
   },
   kind(path) {

@@ -12,7 +12,7 @@ import { isMerged, tidyWork } from "../server/tidy";
 import { WorkBoard } from "../server/work-board";
 import { BOT_LABEL, promptSections } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
-import { handoverText, isMemoryPath, LOOKUPS_PER_TURN, MAIN_CHAT_MAX_TOKENS, mainChatIsFull, workerMayRun, writtenPaths } from "../shared/coordination";
+import { handoverText, isMemoryPath, LOOKUPS_PER_TURN, MAIN_CHAT_MAX_TOKENS, mainChatIsFull, resolvePath, workerMayRun, workerReason, writtenPaths } from "../shared/coordination";
 import { approvalPolicy, ASK_OUTSIDE_WRITES } from "../shared/approval-policy";
 import { askingModeId } from "../shared/model-choice";
 import { controlsPaseo, MAIN_TURN_MAX_REQUESTS, mainChatOptions, TURN_MAX_TOOLS, TurnMeter } from "../shared/runaway";
@@ -477,5 +477,34 @@ describe("the approval log", () => {
     const broken = new ApprovalLog({ dir: () => { throw new Error("no data folder"); }, now });
     expect(() => broken.record({ botId: "b", agentId: "a", session: "chat", tool: "Edit", summary: "/x", decision: "deny", decided_by: "main-guard", reason: null })).not.toThrow();
     error.mockRestore();
+  });
+});
+
+describe("a patch that changes several files", () => {
+  const project = { scratch: ["/tmp"], home: "/me", repo: "/repo" };
+  const patch = (unifiedDiff: string, type = "edit") => {
+    const request = { kind: "tool", name: "CodexFileChange", detail: { type, filePath: "a.ts", unifiedDiff } };
+    return workerReason(request, permissionSubject(request, "/wt")!, "/wt", project)?.kind ?? null;
+  };
+  const section = (from: string, to: string, extra = "") => `diff --git a/${from} b/${to}\n${extra}--- ${from === "/dev/null" ? from : `a/${from}`}\n+++ ${to === "/dev/null" ? to : `b/${to}`}\n@@ -1 +1 @@\n-a\n+b`;
+  it("judges every file in it, a deleted or moved one as a delete", () => {
+    expect(patch(`${section("a.ts", "a.ts")}\n${section("b.ts", "b.ts")}`)).toBeNull();
+    expect(patch(`${section("a.ts", "a.ts")}\ndiff --git a/new.ts b/new.ts\n--- /dev/null\n+++ b/new.ts`)).toBeNull();
+    expect(patch(`${section("a.ts", "a.ts")}\n${section("/me/.ssh/authorized_keys", "/me/.ssh/authorized_keys")}`)).toBe("credential");
+    expect(patch(`${section("a.ts", "a.ts")}\ndiff --git a//repo/x.ts b//repo/x.ts\ndeleted file mode 100644\n--- a//repo/x.ts\n+++ /dev/null`)).toBe("delete");
+    expect(patch(`diff --git a/a.ts b//repo/a.ts\nrename from a.ts\nrename to /repo/a.ts`)).not.toBeNull();
+    expect(patch(`diff --git a//repo/a.ts b/a.ts\nrename from /repo/a.ts\nrename to a.ts`)).toBe("delete");
+  });
+  it("asks when it can't name every file", () => {
+    expect(patch("deleted file ~/.zshrc")).toBe("unclear");
+    expect(patch(`${section("a.ts", "a.ts")}\n...[truncated]`)).toBe("unclear");
+    expect(patch(section("a.ts", "a.ts"), "delete")).toBe("unclear");
+    expect(patch(section("a.ts", "a.ts"), "unknown")).toBe("unclear");
+  });
+  it("leaves a ~user path unresolved", () => {
+    const request = { kind: "tool", name: "Edit", detail: { type: "edit", filePath: "~root/.ssh/authorized_keys" } };
+    expect(workerReason(request, permissionSubject(request, "/wt")!, "/wt", project)?.kind).toBe("unclear");
+    expect(resolvePath("/wt", "~/a", "/me")).toBe("/me/a");
+    expect(resolvePath("/wt", "../repo/a.ts", "/me")).toBe("/repo/a.ts");
   });
 });

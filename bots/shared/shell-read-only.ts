@@ -669,6 +669,11 @@ function literalWord(value: string): Word {
 /** Where the system and Homebrew keep programs, so `/usr/bin/git` is git and `/tmp/x/cat` is whatever that file is. */
 export const SYSTEM_PROGRAM = /^\/(usr\/(local\/)?)?s?bin\/[^/]+$|^\/opt\/homebrew\/(s?bin|opt\/[^/]+\/bin)\/[^/]+$/;
 
+/** env's options that change nothing about what runs. */
+const ENV_FLAG = /^(-[i0v]+|--ignore-environment|--null|--debug|-)$/;
+/** Programs that run a script or package named in their arguments. */
+const RUNS_CODE = /^(node|nodejs|deno|bun|bunx|npx|pnpx|tsx|ts-node|ruby|perl|php|lua|go|java|python[\d.]*|pypy3?|uv|uvx|pipx|Rscript|julia|elixir|erl|swift|dotnet|cargo|make|rake|npm|pnpm|yarn)$/;
+
 export function base(value: string): string {
   return value.slice(value.lastIndexOf("/") + 1);
 }
@@ -1092,7 +1097,8 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
   const allExact = () => { if (!args.every(exact)) throw new Unsafe(); };
   const rest = (from: number) => { if (from >= args.length) throw new Unsafe(); checkProgram(args.slice(from), stdin, context); };
 
-  if (program === "env" && !args.some((arg) => !arg.value.startsWith("-") && !/^[A-Za-z_]\w*=/.test(arg.value))) return;
+  // `env` alone or with plain assignments prints; `-S`, joined or not, runs its value.
+  if (program === "env" && args.every((arg) => ENV_FLAG.test(arg.value) || /^[A-Za-z_]\w*=/.test(arg.value))) return;
   if (program === "hostname" && args.length === 0) return;
   if (ANY_ARGS.has(program)) {
     if (program === "printf" && values[0] === "-v" && args[1] && !/^[A-Za-z_]\w*$/.test(values[1]!)) throw new Unsafe();
@@ -1129,8 +1135,8 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
     case "env": {
       let i = 0;
       while (i < args.length && (values[i]!.startsWith("-") || /^[A-Za-z_]\w*=/.test(values[i]!))) {
-        if (values[i] === "-S" || values[i]!.startsWith("--split-string") || values[i] === "-C" || values[i] === "--chdir") throw new Unsafe();
         if (values[i] === "-u" || values[i] === "--unset") i++;
+        else if (values[i]!.startsWith("-") && !ENV_FLAG.test(values[i]!) && !/^--unset=/.test(values[i]!)) throw new Unsafe();
         const name = /^([A-Za-z_]\w*)=/.exec(values[i] ?? "")?.[1];
         if (name && RUNS_VARIABLE.test(name)) throw new Unsafe();
         i++;
@@ -1281,7 +1287,8 @@ function checkProgram(words: readonly Word[], stdin: Stdin | null, context: Cont
     case "orb": return checkOrb(args, stdin, context);
     default:
       if (/^python(3(\.\d+)?)?$/.test(program)) return checkPython(args, stdin, context);
-      if (/^[A-Za-z0-9._-]+$/.test(program) && args.length > 0 && args.length <= 4 && values.some((value) => value === "--help" || value === "--version") && args.every(exact) && values.every((value) => /^[A-Za-z0-9._-]+$/.test(value))) return;
+      // `tool --version`: only options, so no script or package is named, and an interpreter only on its own.
+      if (/^[A-Za-z0-9._-]+$/.test(program) && args.length > 0 && args.length <= 4 && values.some((value) => value === "--help" || value === "--version") && args.every(exact) && values.every((value) => /^-[A-Za-z0-9._-]+$/.test(value) && value !== "--") && (!RUNS_CODE.test(program) || args.length === 1)) return;
       throw new Unsafe();
   }
 }
@@ -1405,11 +1412,20 @@ export function findRuns(args: readonly Word[]): { words: Word[] | null }[] {
   return runs;
 }
 
+/**
+ * A URL curl sends to something other than a web server: `gopher://` and `dict://` write raw bytes to any port
+ * (a Redis `FLUSHALL`), `file://` reads any file, `smb://` and `ftp://` upload. Only http and https are known.
+ */
+export function otherScheme(value: string): boolean {
+  return [...value.matchAll(/([^\s=:'"]*):\/\//g)].some((match) => !/^https?$/i.test(match[1]!));
+}
+
 const CURL_VALUE_FLAGS = new Set("AbcCdDeEFHKmoQrtTuUwxXyYz");
 
 function checkCurl(args: readonly Word[], context: Context): void {
   if (!args.every((arg) => argSafe(arg, context))) throw new Unsafe();
   const values = args.map((arg) => arg.value);
+  if (values.some(otherScheme)) throw new Unsafe();
   const forbid = (flag: string, value: string | undefined) => {
     if (flag === "X" || flag === "--request") { if (!/^(GET|HEAD)$/i.test(value ?? "")) throw new Unsafe(); return; }
     if (flag === "o" || flag === "--output" || flag === "D" || flag === "--dump-header" || flag === "c" || flag === "--cookie-jar" || flag === "--stderr") {

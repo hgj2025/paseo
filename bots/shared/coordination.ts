@@ -1,7 +1,7 @@
 import { botToolName, supportsToolGrants } from "./bot-tools";
 import type { Bot } from "./bot";
 import { approvalPolicy } from "./approval-policy";
-import { type Effect as PathEffect, fileEdit, type Workspace } from "./effects";
+import { type Effect as PathEffect, fileEdit, realParent, type Workspace } from "./effects";
 import { localCopyDestination } from "./remote";
 import { approvalReason, type Effect, withinFolder, type PermissionSubject } from "./rules";
 import { sedEffects, sedScripts } from "./shell-read-only";
@@ -49,15 +49,56 @@ function editedPath(request: EditRequest): string | null {
   return typeof path === "string" ? path : "";
 }
 
+/** What a patch tool does to each file it names. */
+interface FileChange {
+  path: string;
+  how: "edit" | "overwrite" | "remove";
+}
+
+/**
+ * Every file an editing request changes, and how; null when it isn't an edit, "unknown" when
+ * the files can't all be told. Codex sends the first file and the combined diff; a diff cut
+ * short, or a request with no diff, may hide files.
+ */
+function fileChanges(request: EditRequest): FileChange[] | "unknown" | null {
+  const detail = request.detail as { type?: unknown; filePath?: unknown; unifiedDiff?: unknown } | null | undefined;
+  if (request.name === "CodexFileChange" || /^(apply_patch)$/i.test(request.name ?? "")) {
+    if (detail?.type !== "edit" && detail?.type !== "write") return "unknown";
+    const diff = typeof detail.unifiedDiff === "string" ? detail.unifiedDiff : "";
+    if (/\.\.\.\[(truncated|\d+ more files omitted)\]/.test(diff)) return "unknown";
+    const out: FileChange[] = [];
+    for (const section of diff.split(/^(?=diff --git )/m)) {
+      if (!section.startsWith("diff --git ")) continue;
+      const from = /^--- (?:a\/)?(.+)$/m.exec(section)?.[1] ?? /^rename from (.+)$/m.exec(section)?.[1] ?? /^diff --git a\/(.+?) b\//.exec(section)?.[1];
+      const to = /^\+\+\+ (?:b\/)?(.+)$/m.exec(section)?.[1] ?? /^rename to (.+)$/m.exec(section)?.[1] ?? / b\/(.+)$/m.exec(section.split("\n")[0]!)?.[1];
+      if (!from || !to) return "unknown";
+      if (to === "/dev/null" || /^deleted file mode/m.test(section)) out.push({ path: from, how: "remove" });
+      else if (from === "/dev/null") out.push({ path: to, how: "overwrite" });
+      else if (from !== to) out.push({ path: from, how: "remove" }, { path: to, how: "overwrite" });
+      else out.push({ path: to, how: "edit" });
+    }
+    const first = typeof detail.filePath === "string" ? detail.filePath : null;
+    // The daemon writes every file as a `diff --git` section; anything else isn't a patch this can read.
+    if (!out.length && diff.trim()) return "unknown";
+    if (!out.length) return first ? [{ path: first, how: detail.type === "write" ? "overwrite" : "edit" }] : "unknown";
+    if (first && !out.some((change) => change.path === first)) out.push({ path: first, how: "edit" });
+    return out;
+  }
+  const path = editedPath(request);
+  if (path === null) return null;
+  if (path === "") return "unknown";
+  const replaces = detail?.type === "write" || /^(Write|write_file|create_file)$/.test(request.name ?? "");
+  return [{ path, how: replaces ? "overwrite" : "edit" }];
+}
+
+/**
+ * The absolute path a tool names. `..` goes up from where the folder before it really is,
+ * as the kernel takes it; `~user` isn't expanded, so it stays a folder that can't be known.
+ */
 export function resolvePath(cwd: string, path: string, home: string): string {
   // $TMPDIR is the OS temp folder; "/tmp" stands for it, since both count as scratch.
   const expanded = path.replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, home).replace(/^(\$TMPDIR|\$\{TMPDIR\})(?=\/|$)/, "/tmp");
-  const parts: string[] = [];
-  for (const part of (expanded.startsWith("/") ? expanded : `${cwd}/${expanded}`).split("/")) {
-    if (part === "..") parts.pop();
-    else if (part && part !== ".") parts.push(part);
-  }
-  return `/${parts.join("/")}`;
+  return realParent(expanded.startsWith("/") ? expanded : `${cwd}/${expanded}`);
 }
 
 /** Splits a command into words outside quotes, keeping `>` and separators as words of their own. Heredoc bodies are dropped. */
@@ -183,8 +224,8 @@ function targets(request: EditRequest, subject: PermissionSubject, home: string)
 
 function targetWrites(request: EditRequest, subject: PermissionSubject, home: string): { path: string; kind: WriteKind }[] {
   if (subject.kind === "command") return writes(subject.command, subject.cwd, home);
-  const path = editedPath(request);
-  return path === null ? [] : [{ path: resolvePath(subject.cwd, path, home), kind: "edit" }];
+  const changes = fileChanges(request);
+  return changes === null || changes === "unknown" ? [] : changes.map((change) => ({ path: resolvePath(subject.cwd, change.path, home), kind: "edit" as const }));
 }
 
 /**
@@ -204,7 +245,8 @@ export function isMemoryPath(path: string, home: string): boolean {
 
 /** The one file a request to an editing tool would write; null for commands, other tools and edits that don't say where. */
 export function editedFile(request: EditRequest, subject: PermissionSubject, home: string): string | null {
-  return subject.kind !== "command" && editedPath(request) ? (targets(request, subject, home)[0] ?? null) : null;
+  const changes = subject.kind === "command" ? null : fileChanges(request);
+  return Array.isArray(changes) && changes.length === 1 && changes[0]!.how !== "remove" && !/^~[^/]/.test(changes[0]!.path) ? (targets(request, subject, home)[0] ?? null) : null;
 }
 
 /** Whether a request would write somewhere that's neither the project, the bot's own folders nor scratch space. */
@@ -248,12 +290,15 @@ const SEVERITY: readonly PathEffect["kind"][] = ["credential", "delete", "releas
  */
 export function toolEditEffect(request: EditRequest, subject: PermissionSubject, workspace: Workspace, home: string): Effect | null {
   if (subject.kind === "command") return null;
-  const path = editedPath(request);
-  if (path === null) return null;
-  if (path === "") return { kind: "unclear", reason: "edits a file it doesn't name" };
-  const detail = request.detail as { type?: unknown } | null | undefined;
-  const replaces = detail?.type === "write" || /^(Write|write_file|create_file)$/.test(request.name ?? "");
-  const effects = fileEdit(resolvePath(subject.cwd, path, home), replaces ? "overwrite" : "edit", workspace);
+  const changes = fileChanges(request);
+  if (changes === null) return null;
+  if (changes === "unknown") return { kind: "unclear", reason: "edits files it can't all name" };
+  const effects: PathEffect[] = [];
+  for (const change of changes) {
+    // `~bob/x` is another account's home, or a folder named `~bob` here: it can't be known.
+    if (/^~[^/]/.test(change.path)) return { kind: "unclear", reason: `edits ${change.path}, which it can't place` };
+    effects.push(...fileEdit(resolvePath(subject.cwd, change.path, home), change.how, workspace));
+  }
   for (const kind of SEVERITY) {
     const found = effects.find((effect) => effect.kind === kind);
     if (found) return found;
