@@ -1,6 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { PathProbe } from "../shared/effects";
 
 // Local scripts a command runs: fed to a shell on stdin (`ssh host 'bash -s'
@@ -68,6 +69,56 @@ export function scriptsReadFor(command: string, cwd: string): ScriptRead[] {
   return [...reads.values()].filter((read) => now - read.at < FRESH_MS && named.has(read.path)).map(({ path, sha256, bytes }) => ({ path, sha256, bytes }));
 }
 
+/** Recent answers of committedInGit, by path, with the file's size and change time they were for. */
+const committedCache = new Map<string, { key: string; at: number; result: string | null }>();
+const COMMITTED_MS = 3_000;
+
+/**
+ * The top folder of the git repository a file is committed in, when it's the same
+ * there as at HEAD (`git diff --quiet HEAD -- file`, untracked files not counted);
+ * null otherwise. Only git commands that run nothing the repository's settings
+ * name: rev-parse, ls-tree, and hash-object without filters, under a clean
+ * environment and with the fsmonitor off.
+ */
+export function committedInGit(path: string): string | null {
+  if (!isAbsolute(path)) return null;
+  let key: string;
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile()) return null;
+    key = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
+  } catch {
+    return null;
+  }
+  const cached = committedCache.get(path);
+  if (cached && cached.key === key && Date.now() - cached.at < COMMITTED_MS) return cached.result;
+  const result = compareWithHead(path);
+  committedCache.delete(path);
+  committedCache.set(path, { key, at: Date.now(), result });
+  if (committedCache.size > REMEMBERED) committedCache.delete(committedCache.keys().next().value!);
+  return result;
+}
+
+function compareWithHead(path: string): string | null {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) if (!name.startsWith("GIT_")) env[name] = value;
+  env.GIT_OPTIONAL_LOCKS = "0";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  const git = (cwd: string, args: string[]) => execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...args], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3_000 });
+  try {
+    const real = realpathSync(path);
+    const top = realpathSync(git(dirname(real), ["rev-parse", "--show-toplevel"]).trim());
+    const name = relative(top, real);
+    if (!name || name.startsWith(`..${sep}`) || name === ".." || isAbsolute(name)) return null;
+    // "<mode> blob <sha>\t<path>": a regular file in HEAD's tree, not a link or a submodule.
+    const entry = /^(100644|100755) blob ([0-9a-f]+)\t/.exec(git(top, ["ls-tree", "-z", "HEAD", "--", name]));
+    if (!entry) return null;
+    return git(top, ["hash-object", "--no-filters", "--", name]).trim() === entry[2] ? top : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The file system as the command checks see it: symlinks resolved, folders listed. */
 export const fileProbe: PathProbe = {
   real(path) {
@@ -90,4 +141,5 @@ export const fileProbe: PathProbe = {
   list(dir) {
     try { return readdirSync(dir); } catch { return null; }
   },
+  committed: committedInGit,
 };

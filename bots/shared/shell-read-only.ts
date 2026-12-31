@@ -389,6 +389,8 @@ class Parser {
   }
 
   private redirect(): Redirect | null {
+    // `<(cmd)` is a word (see word()), not a redirect.
+    if (this.peek() === "<" && this.peek(1) === "(") return null;
     const match = /^(\d*)(<<<|<<-|<<|<>|<&|<|>>|>&|>\||>|&>>|&>)/.exec(this.text.slice(this.pos, this.pos + 6));
     if (!match) return null;
     // A digit run is only a file descriptor when the operator follows straight away.
@@ -437,6 +439,16 @@ class Parser {
     };
     while (this.pos < this.text.length) {
       const ch = this.peek();
+      // `<(cmd)`: cmd runs in a subshell and the word becomes a /dev/fd path, unknown here.
+      if (ch === "<" && this.peek(1) === "(" && !started) {
+        this.pos += 2;
+        word.subs.push(this.list(true));
+        word.value += "<(…)";
+        word.literal = false;
+        if (word.first === null) word.first = "/";
+        started = true;
+        continue;
+      }
       if (/[\s;&|()<>]/.test(ch)) break;
       if (ch === "\\") {
         if (this.peek(1) === "\n") { this.pos += 2; continue; }
@@ -1421,11 +1433,39 @@ export function otherScheme(value: string): boolean {
 }
 
 const CURL_VALUE_FLAGS = new Set("AbcCdDeEFHKmoQrtTuUwxXyYz");
+const CURL_PROXY = /^--(proxy|preproxy|socks4|socks4a|socks5|socks5-hostname)$/;
+
+/**
+ * curl's words without its proxy options: `-x socks5://h:1080` names the proxy
+ * the request goes through, whose scheme says how to reach it, not what's fetched.
+ */
+export function withoutCurlProxies(values: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]!;
+    if (value.startsWith("--")) {
+      const [flag, inline] = value.split(/=(.*)/s);
+      if (CURL_PROXY.test(flag!)) { if (inline === undefined) i++; continue; }
+      out.push(value);
+      continue;
+    }
+    if (value.startsWith("-") && value.length > 1) {
+      // The first flag in a cluster that takes a value takes the rest of it, or the next word.
+      const at = [...value.slice(1)].findIndex((flag) => CURL_VALUE_FLAGS.has(flag)) + 1;
+      if (at > 0 && value[at] === "x") {
+        if (at === value.length - 1) i++;
+        continue;
+      }
+    }
+    out.push(value);
+  }
+  return out;
+}
 
 function checkCurl(args: readonly Word[], context: Context): void {
   if (!args.every((arg) => argSafe(arg, context))) throw new Unsafe();
   const values = args.map((arg) => arg.value);
-  if (values.some(otherScheme)) throw new Unsafe();
+  if (withoutCurlProxies(values).some(otherScheme)) throw new Unsafe();
   const forbid = (flag: string, value: string | undefined) => {
     if (flag === "X" || flag === "--request") { if (!/^(GET|HEAD)$/i.test(value ?? "")) throw new Unsafe(); return; }
     if (flag === "o" || flag === "--output" || flag === "D" || flag === "--dump-header" || flag === "c" || flag === "--cookie-jar" || flag === "--stderr") {

@@ -19,6 +19,7 @@ import {
   sedEffects,
   sedScripts,
   sshCommandWords,
+  withoutCurlProxies,
   type Word,
 } from "./shell-read-only";
 
@@ -62,6 +63,8 @@ export interface PathProbe {
   kind(path: string): "file" | "dir" | "missing" | null;
   /** The names in a folder, or null. */
   list(dir: string): string[] | null;
+  /** The top folder of the git repository a file is committed in, unchanged since HEAD; null when it isn't. */
+  committed?(path: string): string | null;
 }
 
 let probe: PathProbe | null = null;
@@ -106,6 +109,9 @@ const TEMP_MARK = "\u0001";
 const TEMP_FOLDER = /^(\/private)?(\/tmp|\/var\/tmp|\/var\/folders\/[\w+-]+\/[\w+-]+\/T)(\/[^/]+)+\/?$/;
 const REMOTE_TEMP_FOLDER = /^\/(tmp|var\/tmp)(\/[^/]+)+\/?$/;
 
+/** Variables that change what a script runs or loads without being in it: set by the command, a project script is no longer only its own code. */
+const SCRIPT_ENVIRONMENT = /^(PATH|HOME|ZDOTDIR|PYTHON\w*|NODE_\w*|npm_config_\w*|NPM_CONFIG_\w*|PERL5\w*|PERLLIB|RUBY\w*|GEM_\w*|BUNDLE_\w*|LD_\w+|DYLD_\w+|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|GIT_\w+)$/;
+
 const KNOWN_PATH = /^\$\{?(HOME|PWD|TMPDIR|VIRTUAL_ENV|PASEO_HOME)\}?\/[^$]*$/;
 
 /** A word as a program gets it: the values it can stand for, or null when they can't be known. */
@@ -143,7 +149,17 @@ interface Ctx {
   links: { at: string[] | null };
   /** What earlier parts of the command did that later ones depend on: changed a git config. Shared with nested shells. */
   /** What earlier parts of the command did that changes how later ones read: git settings written, files written (real paths). */
-  marks: { gitConfig: boolean; written: Set<string> };
+  marks: { gitConfig: boolean; written: Set<string>; env?: boolean };
+  /** The command being judged, for the `&&` list it's in. */
+  command?: Command;
+  /** Full backups made earlier in an `&&` list (see noteBackup): what was copied, and where to. Shared by the whole command. */
+  backups: { chain: Chain; source: string; to: string }[];
+  /**
+   * Reading a script that's committed in the workspace's repository and unchanged (see trustedScript):
+   * the project's own code, so what this can't read in it isn't asked about. Releases, deletes
+   * of paths it can place, and credentials still are.
+   */
+  trusted?: boolean;
   /** `GIT_DIR=… git …`: the variables set for this command only. */
   env?: Map<string, string[] | null>;
   /** The `&&`/`||` list running now and what its assignments leave behind once it's over. */
@@ -153,7 +169,7 @@ interface Ctx {
 
 /** What a shell command changes outside the workspace, run in `cwd`. */
 export function commandEffects(command: string, ws: Workspace, cwd: string | null): Effect[] {
-  const ctx: Ctx = { ws, remote: null, cwds: cwd ? [cwd] : null, depth: 0, files: new Map(), vars: new Map(), temps: new Map(), arms: new Map(), chain: { current: null, after: new Map() }, links: { at: [] }, marks: { gitConfig: false, written: new Set() }, out: [] };
+  const ctx: Ctx = { ws, remote: null, cwds: cwd ? [cwd] : null, depth: 0, files: new Map(), vars: new Map(), temps: new Map(), arms: new Map(), chain: { current: null, after: new Map() }, links: { at: [] }, marks: { gitConfig: false, written: new Set() }, backups: [], out: [] };
   walk(command, ctx);
   return ctx.out;
 }
@@ -161,7 +177,7 @@ export function commandEffects(command: string, ws: Workspace, cwd: string | nul
 /** Whether an absolute path, as written, may be written to inside the workspace (symlinks followed). */
 /** What writing a file does, as an editing tool would: "overwrite" replaces it (Write), "edit" changes it in place. */
 export function fileEdit(path: string, how: "overwrite" | "edit" | "remove", ws: Workspace): Effect[] {
-  const ctx: Ctx = { ws, remote: null, cwds: ["/"], depth: 0, files: new Map(), vars: new Map(), temps: new Map(), arms: new Map(), chain: { current: null, after: new Map() }, links: { at: [] }, marks: { gitConfig: false, written: new Set() }, out: [] };
+  const ctx: Ctx = { ws, remote: null, cwds: ["/"], depth: 0, files: new Map(), vars: new Map(), temps: new Map(), arms: new Map(), chain: { current: null, after: new Map() }, links: { at: [] }, marks: { gitConfig: false, written: new Set() }, backups: [], out: [] };
   change(ctx, how, literal(path), { overwrite: "writes over", edit: "edits", remove: "deletes" }[how]);
   return ctx.out;
 }
@@ -176,6 +192,12 @@ export function writesInside(path: string, ws: Workspace): boolean {
 }
 
 function add(ctx: Ctx, kind: EffectKind, reason: string): void {
+  if (kind === "unclear" && ctx.trusted) return;
+  addAlways(ctx, kind, reason);
+}
+
+/** An effect even in a project script: one about something outside the script, like the repo's settings or another file. */
+function addAlways(ctx: Ctx, kind: EffectKind, reason: string): void {
   ctx.out.push({ kind, reason: ctx.remote && !reason.endsWith(ctx.remote) ? `${reason} on ${ctx.remote}` : reason });
 }
 
@@ -186,8 +208,8 @@ function child(ctx: Ctx, patch: Partial<Ctx> = {}): Ctx {
 }
 
 /** `eval` or `source`: the text runs in this shell, so its assignments and `cd` stay. */
-function sameShell(text: string, ctx: Ctx): void {
-  const inner = child(ctx, { vars: ctx.vars, temps: ctx.temps });
+function sameShell(text: string, ctx: Ctx, trusted = ctx.trusted): void {
+  const inner = child(ctx, { vars: ctx.vars, temps: ctx.temps, trusted });
   walk(text, inner);
   ctx.cwds = inner.cwds;
 }
@@ -337,6 +359,8 @@ function printed(commands: readonly Command[], ctx: Ctx): string[] | null {
     const at = template.lastIndexOf("/") + 1;
     return [template.slice(0, at) + template.slice(at).replace(/X/g, "0")];
   }
+  // `lab=$(pwd)` after `cd "$(dirname "$0")"`: the folder it's in, when that's known.
+  if (head.value === "pwd" && args.every((arg) => /^-[LP]$/.test(arg.value))) return ctx.cwds && !ctx.remote ? ctx.cwds.map((cwd) => (args.some((arg) => arg.value === "-P") ? physical(cwd, true) : normalize(cwd))) : null;
   if (args.some((arg) => !arg.texts || arg.glob || arg.value.startsWith("-"))) return null;
   if (head.value === "date") {
     const format = args.length === 1 && args[0]!.texts!.length === 1 ? args[0]!.texts![0]! : null;
@@ -384,7 +408,8 @@ function expandVariables(value: string, ctx: Ctx, numbers = false): string[] | n
       rest = rest.slice(at + pid[0].length);
       continue;
     }
-    const match = /^\$(?:\{([A-Za-z_]\w*)(?:(%%|%|##|#)([^{}$`/]*))?\}|([A-Za-z_]\w*))/.exec(rest.slice(at));
+    // `$0`, the script's own name, is known while a script file is read (see scriptContext).
+    const match = /^\$(?:\{([A-Za-z_]\w*|0)(?:(%%|%|##|#)([^{}$`/]*))?\}|([A-Za-z_]\w*|0(?!\d)))/.exec(rest.slice(at));
     if (!match) return null;
     const name = (match[1] ?? match[4])!;
     const set = ctx.vars.get(name);
@@ -624,14 +649,23 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false): void
     return add(ctx, "delete", `${label} ${arg.value}, through a "..", which goes wherever the folder before it links to`);
   }
   if (!paths) {
-    add(ctx, how === "edit" ? "write" : "delete", `${label} a path it can't pin down (${arg.value})`);
+    // In a project script a path it can't place is one more thing it can't read.
+    add(ctx, how === "edit" ? "write" : ctx.trusted ? "unclear" : "delete", `${label} a path it can't pin down (${arg.value})`);
     return;
+  }
+  // A backup taken earlier in the list is only one while nothing changes it.
+  for (let i = ctx.backups.length - 1; i >= 0; i--) {
+    const to = ctx.backups[i]!.to;
+    if (paths.some((path) => withinFolder(path, to) || withinFolder(to, path))) ctx.backups.splice(i, 1);
   }
   for (const path of paths) {
     if (DEV.test(path)) continue;
     if (inside(path, ctx, how === "remove" ? "remove" : how === "replace" || how === "move" ? "replace" : "write")) continue;
     // A write that would go through still asks in a checkout this chat leaves alone.
-    const write = (reason: string) => (!ctx.remote && ctx.ws.guarded?.some((folder) => withinFolder(physical(folder, true), path)) ? add(ctx, "unclear", `${reason}, in the project's own checkout, which workers leave to their worktrees`) : add(ctx, "write", reason));
+    const write = (reason: string) => (!ctx.remote && ctx.ws.guarded?.some((folder) => withinFolder(physical(folder, true), path)) ? addAlways(ctx, "unclear", `${reason}, in the project's own checkout, which workers leave to their worktrees`) : add(ctx, "write", reason));
+    // `cp -a $L $L.bak && rsync -a --delete src/ $L/`: what's lost can be put back from the backup.
+    const saved = how === "edit" ? null : backedUp(path, ctx);
+    if (saved) { write(`${label} ${path}, backed up first to ${saved}`); continue; }
     // Moving something away takes it from where it was: `mv ~/code /tmp/x && rm -rf /tmp/x`.
     if (how === "remove" || how === "move") add(ctx, "delete", `${label} ${path}`);
     else if (how === "overwrite" || how === "replace") {
@@ -651,11 +685,14 @@ function simple(command: Command, ctx: Ctx): void {
   const words = [...command.assigns, ...command.words, ...command.redirects.flatMap((redirect) => (redirect.target ? [redirect.target] : []))];
   for (const word of words) for (const sub of word.subs) for (const inner of sub) simple(inner, child(ctx));
   const outer = ctx.env;
+  const previous = ctx.command;
   if (command.words.length && command.assigns.length) ctx.env = new Map(outer);
+  ctx.command = command;
   try {
     simpleCommand(command, ctx);
   } finally {
     ctx.env = outer;
+    ctx.command = previous;
   }
 }
 
@@ -663,6 +700,7 @@ function simpleCommand(command: Command, ctx: Ctx): void {
   for (const assign of command.assigns) {
     const [, name, operator, value] = /^([A-Za-z_]\w*)(\+?=)(.*)$/s.exec(assign.value) ?? [];
     if (!name) continue;
+    if (SCRIPT_ENVIRONMENT.test(name)) ctx.marks.env = true;
     if (EXEC_VARIABLE.test(name) && (/^(LD_|DYLD_)/.test(name) ? Boolean(value) : !(exact(assign) && PLAIN_PROGRAM.test(value!)))) add(ctx, "unclear", CHOSEN);
     // `cd code` with CDPATH set goes wherever CDPATH says.
     if (name === "CDPATH") add(ctx, "unclear", "sets CDPATH, so `cd` can land anywhere");
@@ -742,6 +780,7 @@ function simpleCommand(command: Command, ctx: Ctx): void {
     for (const word of command.words.slice(1)) {
       const name = /^([A-Za-z_]\w*)(=|$)/.exec(word.value)?.[1];
       if (name) forget(ctx, command, name);
+      if (name && SCRIPT_ENVIRONMENT.test(name)) ctx.marks.env = true;
       if (name === "IFS" && head.value !== "read") add(ctx, "unclear", "changes how the shell splits words (IFS)");
       if (name === "CDPATH") add(ctx, "unclear", "sets CDPATH, so `cd` can land anywhere");
     }
@@ -774,10 +813,24 @@ function simpleCommand(command: Command, ctx: Ctx): void {
       return;
     }
     // `"$HOME/.local/bin/tool"`: a path the environment sets, to a program named in full.
-    if (head.splits || head.subs.length || !KNOWN_PATH.test(head.value)) return add(ctx, "unclear", NAMED);
+    if (head.splits || head.subs.length || !KNOWN_PATH.test(head.value)) return unknownProgram(rest, stdin, ctx);
     run([literal(argOf(head, ctx).texts?.[0] ?? head.value), ...rest], stdin, ctx);
   } else run([literal(head.value), ...rest], stdin, ctx);
   if (base(head.value) === "cd" || base(head.value) === "pushd" || base(head.value) === "popd") moveTo(command, rest, ctx);
+}
+
+/**
+ * A program named by a variable or command output. In a project script that isn't asked
+ * about, but the words after it still are, as a command: `$SUDO rm -rf /srv` deletes /srv.
+ */
+function unknownProgram(rest: Arg[], stdin: Stdin, ctx: Ctx): void {
+  add(ctx, "unclear", NAMED);
+  if (!ctx.trusted || !rest.length) return;
+  // `"$PY" "$lab/check.py"`: an interpreter given a file, read in the file's language.
+  const first = rest[0]!.texts?.length === 1 ? rest[0]!.texts[0]! : "";
+  if (/\.py$/.test(first)) return python(rest, stdin, ctx);
+  if (/\.(m|c)?[jt]sx?$/.test(first)) return javascript(rest, stdin, ctx);
+  run(rest, stdin, ctx);
 }
 
 function moveTo(command: Command, args: readonly Arg[], ctx: Ctx): void {
@@ -880,7 +933,7 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
   const [head, ...rest] = args;
   if (!head) return;
   // `timeout 5 $CMD`, `xargs "$TOOL"`: the program itself can't be known.
-  if (!head.texts || head.texts.length !== 1 || head.glob) return add(ctx, "unclear", NAMED);
+  if (!head.texts || head.texts.length !== 1 || head.glob) return unknownProgram(rest, stdin, ctx);
   const program = base(head.value);
   const values = rest.map((arg) => arg.value);
   // `/tmp/x/cat` or `./bin/git` is whatever that file is, not the program it's named after.
@@ -890,7 +943,7 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
   if (head.value.includes("/") && !SYSTEM_PROGRAM.test(head.value) && !projectBin(head, program, ctx)) {
     const script = namedScript(head, ctx);
     if (script !== null) return pathProgram(script, head, rest, ctx);
-    add(ctx, "unclear", `runs ${head.value}, which it can't read`);
+    unreadable(head, `runs ${head.value}, which it can't read`, ctx);
   }
 
   if (program in WRAPPERS) {
@@ -945,6 +998,7 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
         if (value === "-u" || value === "--unset") { i += 2; continue; }
         if (/^[A-Za-z_]\w*=/.test(value)) {
           const [, name, assigned] = /^([A-Za-z_]\w*)=(.*)$/s.exec(value)!;
+          if (SCRIPT_ENVIRONMENT.test(name!)) ctx.marks.env = true;
           if (EXEC_VARIABLE.test(name!) && !(rest[i]!.texts && PLAIN_PROGRAM.test(assigned!))) add(ctx, "unclear", CHOSEN);
           i++;
           continue;
@@ -984,7 +1038,11 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
     case "source": case ".": {
       // Runs the file in this shell: judged by what's in it, or asked about when it can't be read.
       const script = rest[0] ? namedScript(rest[0], ctx) : null;
-      return script === null ? add(ctx, "unclear", `runs ${rest[0]?.value ?? "a file"} in this shell, which it can't read`) : sameShell(script, ctx);
+      if (script === null) return rest[0] ? unreadable(rest[0], `runs ${rest[0].value} in this shell, which it can't read`, ctx) : add(ctx, "unclear", "runs a file in this shell, which it can't read");
+      const file = scriptFile(rest[0], ctx);
+      const trusted = trustedScript(file, ctx);
+      if (trusted) projectRelease(rest[0]!, rest.slice(1), script, ctx);
+      return sameShell(script, ctx, trusted);
     }
     case "bash": case "sh": case "zsh": case "dash": case "ksh": case "fish":
       return shell(program, rest, stdin, ctx);
@@ -993,9 +1051,11 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
       for (const target of operands(rest)) change(ctx, "remove", target);
       return;
     case "cp": case "install": case "ln": case "mv": case "gcp": case "gmv": case "ditto":
-      return copy(program, rest, ctx);
+      copy(program, rest, ctx);
+      return noteBackup(program, rest, ctx);
     case "rsync":
-      return rsync(rest, ctx);
+      rsync(rest, ctx);
+      return noteBackup(program, rest, ctx);
     case "scp":
       return scp(rest, ctx);
     case "dd": {
@@ -1050,7 +1110,7 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
       const archive = option(rest, /^(-f|--file)$/) ?? (/^[a-zA-Z]*f[a-zA-Z]*$/.test(values[0] ?? "") ? rest[1] : undefined);
       if (/(^|\s)-?[a-zA-Z]*x|--extract|--get/.test(flags)) change(ctx, "edit", option(rest, /^(-C|--directory)$/) ?? literal("."), "unpacks into");
       if (/(^|\s)-?[a-zA-Z]*[crAu]|--create|--append|--update|--delete/.test(flags) && archive && archive.value !== "-") change(ctx, has(rest, /^--delete$/) ? "overwrite" : "replace", archive);
-      return;
+      return noteBackup("tar", rest, ctx);
     }
     case "unzip":
       return change(ctx, "edit", option(rest, /^-d$/) ?? literal("."), "unpacks into");
@@ -1272,10 +1332,62 @@ function inWorkspace(ctx: Ctx): boolean {
 function pathProgram(script: string, head: Arg, rest: readonly Arg[], ctx: Ctx): void {
   const shebang = /^#!\s*(\S+)(?:\s+(\S+))?/.exec(script);
   const interpreter = shebang ? base(shebang[1] === "/usr/bin/env" || base(shebang[1]!) === "env" ? (shebang[2] ?? "") : shebang[1]!) : "sh";
-  if (/^(sh|bash|zsh|dash|ksh)$/.test(interpreter)) return walk(script, child(ctx));
-  if (/^python(3(\.\d+)?)?$/.test(interpreter)) return scriptInto(ctx, "python", script, ctx.cwds, [head, ...rest], scriptFile(head, ctx));
-  if (/^(node|nodejs|tsx|bun|deno)$/.test(interpreter)) return scriptInto(ctx, "javascript", script, ctx.cwds, undefined, scriptFile(head, ctx));
-  add(ctx, "unclear", `runs ${head.value} with ${interpreter || "an interpreter it can't tell"}`);
+  const file = scriptFile(head, ctx);
+  const inner = scriptContext(file, ctx, head);
+  if (inner.trusted) projectRelease(head, rest, script, ctx);
+  if (/^(sh|bash|zsh|dash|ksh)$/.test(interpreter)) return walk(script, inner);
+  if (/^python(3(\.\d+)?)?$/.test(interpreter)) return scriptInto(inner, "python", script, ctx.cwds, [head, ...rest], file);
+  if (/^(node|nodejs|tsx|bun|deno)$/.test(interpreter)) return scriptInto(inner, "javascript", script, ctx.cwds, undefined, file);
+  addAlways(ctx, "unclear", `runs ${head.value} with ${interpreter || "an interpreter it can't tell"}`);
+}
+
+// Project scripts ------------------------------------------------------------
+
+/**
+ * Whether a script is the project's own code: in the workspace (not a temp folder,
+ * where anything can be put) or the project's checkout, committed in the git
+ * repository the workspace is in and the same as at HEAD. Not when the command set variables that change
+ * what the script runs or loads (`PATH=…`).
+ */
+function trustedScript(path: string | undefined, ctx: Ctx): boolean {
+  if (!path || ctx.remote || !probe?.committed || ctx.marks.env) return false;
+  const real = physical(path, true);
+  if (isTempItem(real) || isTempItem(path)) return false;
+  const roots = [...ctx.ws.roots, ...(ctx.ws.guarded ?? [])].map((root) => physical(root, true)).filter((root) => !isTempItem(`${root}/_`)).filter((root) => withinFolder(root, real));
+  if (!roots.length) return false;
+  // The workspace's own repository: one the bot made inside it (`git init sub`) doesn't count.
+  const top = probe.committed(real);
+  return top !== null && roots.some((root) => withinFolder(top, root));
+}
+
+/** Where a script's commands are read: trusted when it's the project's own code, whatever ran it; `$0` is its name as it was run. */
+function scriptContext(file: string | undefined, ctx: Ctx, name?: Arg): Ctx {
+  const inner = child(ctx, { trusted: trustedScript(file, ctx) });
+  inner.vars.set("0", name?.texts?.length === 1 && !name.glob ? [name.texts[0]!] : null);
+  return inner;
+}
+
+/**
+ * A script that can't be read. One that's there (or that the command wrote) is another
+ * file, not the project script running it, so it asks even there. One that isn't runs nothing.
+ */
+function unreadable(arg: Arg, reason: string, ctx: Ctx): void {
+  const file = scriptFile(arg, ctx);
+  if (file !== undefined && (probe?.kind(file) !== "missing" || ctx.marks.written.has(file))) addAlways(ctx, "unclear", reason);
+  else add(ctx, "unclear", reason);
+}
+
+/** A release named in a project script's text, outside comments: `deploy`, `publish`, `release`, `rollback`, `promote` as words. */
+const RELEASE_TEXT = /(^|[\s;&|(`'"=/])(deploy|release|publish|rollback|promote)(?=[\s;&|)`'":.-]|$)/im;
+
+/** A project script still asks when its name, its first words, or its text says it releases. */
+function projectRelease(head: Arg, rest: readonly Arg[], script: string, ctx: Ctx): void {
+  const name = base(head.texts?.[0] ?? head.value);
+  const words = operands(rest).slice(0, 3).map((arg) => arg.value);
+  if (RELEASE_WORD.test(name.replace(/\.\w+$/, "")) || words.some(releaseWord)) return add(ctx, "release", `runs ${[name, ...words].join(" ")}, a project script that releases`);
+  const text = script.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
+  const found = RELEASE_TEXT.exec(text);
+  if (found) add(ctx, "release", `runs ${name}, a project script that mentions ${found[2]}`);
 }
 
 /** `python3 -m mod`: a few standard modules are known; anything else runs code this can't read. */
@@ -1355,7 +1467,10 @@ function shell(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx): v
     const file = args[i]!;
     if (RELEASE_WORD.test(base(file.value).replace(/\.\w+$/, ""))) add(ctx, "release", `runs ${base(file.value)}`);
     const script = namedScript(file, ctx);
-    return script === null ? add(ctx, "unclear", `runs ${file.value}, which it can't read`) : walk(script, child(ctx));
+    if (script === null) return unreadable(file, `runs ${file.value}, which it can't read`, ctx);
+    const inner = scriptContext(scriptFile(file, ctx), ctx, file);
+    if (inner.trusted) projectRelease(file, args.slice(i + 1), script, ctx);
+    return walk(script, inner);
   }
   const script = stdinScript(stdin, ctx);
   if (script === undefined) return;
@@ -1380,12 +1495,14 @@ function python(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
   else {
     if (RELEASE_WORD.test(base(mode).replace(/\.\w+$/, ""))) add(ctx, "release", `runs ${base(mode)}`);
     script = namedScript(args[i]!, ctx);
-    if (script === null) return add(ctx, "unclear", `runs ${args[i]!.value}, which it can't read`);
+    if (script === null) return unreadable(args[i]!, `runs ${args[i]!.value}, which it can't read`, ctx);
     file = scriptFile(args[i], ctx);
   }
   if (script === undefined) return;
   if (script === null) return add(ctx, "unclear", "runs a Python script it can't read");
-  scriptInto(ctx, "python", script, ctx.cwds, argv, file);
+  const inner = file ? scriptContext(file, ctx) : ctx;
+  if (file && inner.trusted) projectRelease(args[i]!, args.slice(i + 1), script, ctx);
+  scriptInto(inner, "python", script, ctx.cwds, argv, file);
   // Python looks for imports first in the script's folder, or for `-c` and stdin the current one; -I and -P don't.
   if (!values.slice(0, i).some((value) => /^-[a-zA-Z]*[IP]/.test(value))) localImports(script, file ? [file.replace(/\/[^/]*$/, "") || "/"] : ctx.cwds, ctx, 0);
 }
@@ -1406,12 +1523,12 @@ function localImports(script: string, folders: readonly string[] | null, ctx: Ct
   for (const name of names) {
     for (const folder of folders) {
       const real = physical(folder, true);
-      if (probe.kind(`${real}/${name}`) === "dir") { add(ctx, "unclear", `imports the package ${name} from ${real}, which it doesn't read`); continue; }
+      if (probe.kind(`${real}/${name}`) === "dir") { addAlways(ctx, "unclear", `imports the package ${name} from ${real}, which it doesn't read`); continue; }
       const path = `${real}/${name}.py`;
       if (!ctx.files.has(path) && !ctx.marks.written.has(path) && probe.kind(path) !== "file") continue;
       const code = ctx.files.get(path) ?? (ctx.marks.written.has(path) ? null : readScript(path));
-      if (code === null || depth >= 3) { add(ctx, "unclear", `imports ${path}, which it can't read`); continue; }
-      scriptInto(ctx, "python", code, ctx.cwds, undefined, path);
+      if (code === null || depth >= 3) { addAlways(ctx, "unclear", `imports ${path}, which it can't read`); continue; }
+      scriptInto(scriptContext(path, ctx), "python", code, ctx.cwds, undefined, path);
       localImports(code, folders, ctx, depth + 1);
     }
   }
@@ -1428,8 +1545,11 @@ function javascript(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
     if (at < 0 || values[at] === "-") script = stdinScript(stdin, ctx);
     else {
       script = namedScript(args[at]!, ctx);
-      if (script === null) return add(ctx, "unclear", `runs ${args[at]!.value}, which it can't read`);
+      if (script === null) return unreadable(args[at]!, `runs ${args[at]!.value}, which it can't read`, ctx);
       file = scriptFile(args[at], ctx);
+      const inner = scriptContext(file, ctx);
+      if (inner.trusted) projectRelease(args[at]!, args.slice(at + 1), script, ctx);
+      return scriptInto(inner, "javascript", script, ctx.cwds, undefined, file);
     }
   }
   if (script === undefined) return;
@@ -1569,7 +1689,7 @@ function copy(program: string, args: readonly Arg[], ctx: Ctx): void {
     const target = !into ? destination : name ? mapPaths(destination, (text) => `${text.replace(/\/+$/, "")}/${name}`) : null;
     // A move renames onto the destination's own entry: `mv x zlink` replaces the link, not the file it points to.
     if (target) change(ctx, replaces ? "replace" : "edit", target, program === "ln" ? "links over" : undefined, move);
-    else if (!destinationInside(destination, ctx)) add(ctx, replaces ? "delete" : "write", `${move ? "moves" : "copies"} files it can't name into ${destination.value}`);
+    else if (!destinationInside(destination, ctx)) add(ctx, !replaces ? "write" : ctx.trusted && !locate(destination, ctx, "follow") ? "unclear" : "delete", `${move ? "moves" : "copies"} files it can't name into ${destination.value}`);
     if (program === "ln") {
       if (target) noteLink(target, ctx);
       else ctx.links.at = null;
@@ -1619,7 +1739,107 @@ function rsync(args: readonly Arg[], ctx: Ctx): void {
   if (has(args, /^--remove-(source|sent)-files$/)) for (const source of plain.slice(0, -1)) change(ctx, "move", source);
   if (REMOTE_PATH.test(destination.value) && sendsSecret(plain.slice(0, -1), ctx)) return add(ctx, "release", "sends a key or credential file to another machine");
   if (REMOTE_PATH.test(destination.value)) return add(ctx, deletes ? "delete" : "write", deletes ? "deletes files on another machine to match a copy" : "copies to another machine");
-  if (!destinationInside(destination, ctx)) add(ctx, deletes ? "delete" : "write", `${deletes ? "deletes files in" : "copies into"} ${destination.value}`);
+  if (destinationInside(destination, ctx)) return;
+  const at = locate(destination, ctx, "follow");
+  if (!at && ctx.trusted) return add(ctx, "unclear", `copies into a path it can't pin down (${destination.value})`);
+  // Deleting what a backup earlier in the list holds: judged as the copy it is.
+  if (deletes && at?.length && at.every((path) => inside(path, ctx, "replace") || backedUp(path, ctx))) return change(ctx, "edit", destination, "copies into");
+  add(ctx, deletes ? "delete" : "write", `${deletes ? "deletes files in" : "copies into"} ${destination.value}`);
+}
+
+// Backups ------------------------------------------------------------------
+
+/**
+ * `cp -a T B`, `cp -R T B`, `rsync -a T/ B/`, `tar czf B.tgz T`: a whole copy of T,
+ * nothing left out. Only these options: anything else may copy part of it, link
+ * instead of copying, or skip what's already there. Null when it isn't one.
+ */
+function fullBackup(program: string, args: readonly Arg[]): { sources: Arg[]; destination: Arg } | null {
+  const plain: Arg[] = [];
+  let recursive = false;
+  let ended = false;
+  if (program === "cp" || program === "gcp" || program === "rsync") {
+    const rsync = program === "rsync";
+    for (const arg of args) {
+      const value = arg.value;
+      if (!ended && value === "--") { ended = true; continue; }
+      if (!ended && value.startsWith("-") && value !== "-") {
+        if (rsync ? /^-[avrlptgoDhHzcqiPAXE]+$/.test(value) : /^-[aRrpPvfHLd]+$/.test(value)) { if (/[aRr]/.test(value)) recursive = true; continue; }
+        if (/^--(archive|recursive)$/.test(value)) { recursive = true; continue; }
+        if (rsync ? /^--(verbose|progress|human-readable|stats|checksum|hard-links|acls|xattrs|perms|times|links|quiet|itemize-changes)$/.test(value) : /^--(verbose|force|preserve(=[\w,]+)?|dereference|no-dereference)$/.test(value)) continue;
+        return null;
+      }
+      plain.push(arg);
+    }
+    if (!recursive || plain.length !== 2 || (rsync && plain.some((arg) => REMOTE_PATH.test(arg.value)))) return null;
+    return { sources: [plain[0]!], destination: plain[1]! };
+  }
+  if (program !== "tar" && program !== "gtar" && program !== "bsdtar") return null;
+  let archive: Arg | undefined;
+  let create = false;
+  for (let i = 0; i < args.length; i++) {
+    const value = args[i]!.value;
+    // `tar czf B.tgz T`: the first word may be its letters without a dash. A cluster's `f` is last and takes the next word.
+    const cluster = /^-?([czjJvpPha]*)(f?)$/.exec(value);
+    if (!ended && cluster && (value.startsWith("-") || i === 0) && value !== "-" && value !== "") {
+      if (cluster[1]!.includes("c")) create = true;
+      if (cluster[2]) archive = args[++i];
+      continue;
+    }
+    const file = /^--file(=(.*))?$/s.exec(value);
+    if (!ended && file) { archive = file[1] ? literal(file[2]!) : args[++i]; continue; }
+    if (!ended && value === "--create") { create = true; continue; }
+    if (!ended && /^--(gzip|bzip2|xz|zstd|verbose|dereference|preserve-permissions|auto-compress)$/.test(value)) continue;
+    if (!ended && value === "--") { ended = true; continue; }
+    if (!ended && value.startsWith("-")) return null;
+    plain.push(args[i]!);
+  }
+  if (!create || !archive || archive.value === "-" || !plain.length) return null;
+  return { sources: plain, destination: archive };
+}
+
+/**
+ * After a whole backup of T in an `&&` list, a later step there that deletes or
+ * writes over something in T can be undone: if the backup fails, the list stops
+ * before it. Only when nothing but `&&` comes between them (`;` or `||` would run
+ * it anyway), the backup's own output isn't piped (the pipe's status would hide a
+ * failure), T isn't a link (copied as a link, it holds nothing), and the backup
+ * lands outside the workspace and outside T, where nothing in the list deletes it
+ * without asking. Here, as found on the disk.
+ */
+function noteBackup(program: string, args: readonly Arg[], ctx: Ctx): void {
+  const command = ctx.command;
+  if (ctx.remote || !probe || !command?.chain || command.orBefore || command.pipes) return;
+  const backup = fullBackup(program, args);
+  if (!backup) return;
+  const to = locate(backup.destination, ctx, "follow");
+  const toEntries = locate(backup.destination, ctx, "entry");
+  if (!to?.length || !toEntries?.length || backup.destination.glob) return;
+  for (const source of backup.sources) {
+    if (source.glob || source.texts?.length !== 1) continue;
+    const found = locate(source, ctx, "entry");
+    if (found?.length !== 1) continue;
+    const path = found[0]!.replace(/\/+$/, "") || "/";
+    const kind = probe.kind(path);
+    if ((kind !== "file" && kind !== "dir") || physical(path, true) !== path) continue;
+    if ([...to, ...toEntries].some((place) => withinFolder(path, place) || withinFolder(place, path) || inside(place, ctx, "remove"))) continue;
+    ctx.backups.push({ chain: command.chain, source: path, to: to[0]! });
+  }
+}
+
+/** Where a backup earlier in this `&&` list holds what's at `path`; null when none does. */
+function backedUp(path: string, ctx: Ctx): string | null {
+  const command = ctx.command;
+  if (ctx.remote || !command?.chain || command.orBefore || touchesCredentials(path, ctx)) return null;
+  return ctx.backups.find((backup) => backup.chain === command.chain && withinFolder(backup.source, path))?.to ?? null;
+}
+
+/** Whether a path is, or holds, credentials or login settings: those always ask, backed up or not. */
+function touchesCredentials(path: string, ctx: Ctx): boolean {
+  if (credentialPlace(path, ctx)) return true;
+  const home = ctx.ws.home?.replace(/\/+$/, "");
+  const places = [...(home ? [".ssh", ".aws", ".gnupg", ".kube", ".config/gh", ".docker/config.json", ".netrc", ".paseo/config.json"].map((name) => `${home}/${name}`) : []), "/etc/ssh", "/etc/sudoers", "/private/etc/ssh", "/private/etc/sudoers", "/root", "/home"];
+  return places.some((place) => withinFolder(path, place));
 }
 
 function scp(args: readonly Arg[], ctx: Ctx): void {
@@ -1662,7 +1882,7 @@ function curl(args: readonly Arg[], ctx: Ctx): void {
   let method: string | null = null;
   let sends = false;
   const values = args.map((arg) => arg.value);
-  if (values.some(otherScheme)) add(ctx, "unclear", "sends to a URL that isn't http or https, which can reach any port or file");
+  if (withoutCurlProxies(values).some(otherScheme)) add(ctx, "unclear", "sends to a URL that isn't http or https, which can reach any port or file");
   const look = (flag: string, value: Arg | undefined) => {
     if (flag === "X" || flag === "--request") method = (value?.texts?.[0] ?? "?").toUpperCase();
     else if (flag === "o" || flag === "--output" || flag === "D" || flag === "--dump-header" || flag === "c" || flag === "--cookie-jar" || flag === "--stderr" || flag === "--trace" || flag === "--trace-ascii" || flag === "--libcurl") change(ctx, "overwrite", value ?? unknown());
@@ -1674,7 +1894,7 @@ function curl(args: readonly Arg[], ctx: Ctx): void {
     const value = values[i]!;
     if (value.startsWith("--")) {
       const [flag, inline] = value.split(/=(.*)/s);
-      const takes = /^--(request|output|dump-header|cookie-jar|stderr|trace|trace-ascii|libcurl|data\S*|json|form\S*|upload-file|config|output-dir|header|max-time|connect-timeout|user-agent|user|proxy|write-out|referer|cookie|retry|resolve|cacert|cert|key|range|interface|limit-rate|url-query)$/.test(flag!);
+      const takes = /^--(request|output|dump-header|cookie-jar|stderr|trace|trace-ascii|libcurl|data\S*|json|form\S*|upload-file|config|output-dir|header|max-time|connect-timeout|user-agent|user|proxy|preproxy|proxy-user|socks4|socks4a|socks5|socks5-hostname|write-out|referer|cookie|retry|resolve|cacert|cert|key|range|interface|limit-rate|url-query)$/.test(flag!);
       look(flag!, inline !== undefined ? literal(inline) : takes ? args[i + 1] : undefined);
       if (takes && inline === undefined) i++;
       continue;
@@ -1869,7 +2089,7 @@ function git(args: readonly Arg[], ctx: Ctx): void {
   if (fromEnv) dirs = [fromEnv, ...dirs];
   if ((ctx.env?.has("GIT_COMMON_DIR") ?? false) || (ctx.env?.has("GIT_INDEX_FILE") ?? false) || ctx.vars.has("GIT_COMMON_DIR")) return add(ctx, "unclear", "runs git on a repository its variables point to");
   // A git config changed earlier in the command can make this run anything.
-  if (ctx.marks.gitConfig) return add(ctx, "unclear", "runs git after the command changed git's settings, which can make it run anything");
+  if (ctx.marks.gitConfig) return addAlways(ctx, "unclear", "runs git after the command changed git's settings, which can make it run anything");
 
   // The repository the command works on: -C folders taken in turn from here.
   let repo: Arg = literal(".");
@@ -1879,7 +2099,8 @@ function git(args: readonly Arg[], ctx: Ctx): void {
   if (!ctx.remote && sub !== "clone" && sub !== "init") {
     for (const folder of locate(repo, ctx, "follow") ?? []) {
       const runs = configRuns(folder);
-      if (runs) return add(ctx, "unclear", `runs git in ${folder}, whose config sets ${runs}`);
+      // The repository's settings aren't the script's: the bot can change them.
+      if (runs) return addAlways(ctx, "unclear", `runs git in ${folder}, whose config sets ${runs}`);
     }
   }
   // A setting that only names things (`user.email`, `push.default`) changes nothing later git commands run.
@@ -2466,20 +2687,24 @@ function packageScript(program: string, name: string, args: readonly Arg[], ctx:
     if (!chosen || (!all && chosen.length !== 1)) return add(ctx, "unclear", `runs the ${name} script in workspaces it can't list`);
     for (const folder of chosen) {
       const scripts = readPackage(folder)?.scripts;
-      if (!scripts) return add(ctx, "unclear", `runs the ${name} script from ${folder}/package.json, which it can't read`);
+      if (!scripts) return addAlways(ctx, "unclear", `runs the ${name} script from ${folder}/package.json, which it can't read`);
       runScript(scripts, name, folder, ctx);
     }
     return;
   }
   const scripts = readPackage(root)?.scripts;
-  if (!scripts) return add(ctx, "unclear", `runs the ${name} script from a package.json it can't read`);
+  if (!scripts) return addAlways(ctx, "unclear", `runs the ${name} script from a package.json it can't read`);
   if (typeof scripts[name] !== "string") return add(ctx, "unclear", `runs ${program} ${name}, which package.json doesn't define`);
   runScript(scripts, name, root, ctx);
 }
 
+/** The script with its pre- and post-scripts, judged as the project's own code when package.json is committed and unchanged. */
 function runScript(scripts: Record<string, unknown>, name: string, folder: string, ctx: Ctx): void {
-  const inner = child(ctx, { cwds: [folder] });
-  for (const part of [scripts[`pre${name}`], scripts[name], scripts[`post${name}`]]) if (typeof part === "string") walk(part, inner);
+  const inner = child(ctx, { cwds: [folder], trusted: trustedScript(`${folder}/package.json`, ctx) });
+  const parts = [scripts[`pre${name}`], scripts[name], scripts[`post${name}`]].filter((part): part is string => typeof part === "string");
+  const found = inner.trusted ? parts.map((part) => RELEASE_TEXT.exec(part)).find(Boolean) : null;
+  if (found) add(ctx, "release", `runs the ${name} script, which mentions ${found[2]}`);
+  for (const part of parts) walk(part, inner);
 }
 
 function readPackage(folder: string): { name?: unknown; scripts?: Record<string, unknown>; workspaces?: unknown } | null {
@@ -2515,7 +2740,7 @@ function workspaceFolders(root: string): string[] | null {
 
 function paseo(args: readonly Arg[], ctx: Ctx): void {
   const text = args.map((arg) => arg.value).join(" ");
-  if (/^(permit\s+allow|agent\s+mode|terminal\s+send\S*)\b/.test(text) || /--mode[\s=]+\S*(bypass|full|yolo|dangerous)/i.test(text)) return add(ctx, "unclear", "lifts another session's approvals");
+  if (/^(permit\s+allow|agent\s+mode|terminal\s+send\S*)\b/.test(text) || /--mode[\s=]+\S*(bypass|full|yolo|dangerous)/i.test(text)) return addAlways(ctx, "unclear", "lifts another session's approvals");
   if (/^((agent|workspace|schedule|host|project)\s+)?(kill|rm|delete|remove|archive|stop)\b/.test(text)) return add(ctx, "delete", `stops or removes something in Paseo (paseo ${args.slice(0, 2).map((arg) => arg.value).join(" ")})`);
   if (/^daemon\s+(restart|stop)\b/.test(text)) return add(ctx, "write", "restarts the Paseo daemon");
 }

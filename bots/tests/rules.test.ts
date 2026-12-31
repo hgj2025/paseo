@@ -1032,3 +1032,182 @@ describe("what the second review found", () => {
     });
   });
 });
+
+describe("what the person approved by hand on 12-31", () => {
+  let base = "";
+  let ws: { roots: string[]; home: string } = { roots: [], home: "" };
+  const ask = (text: string, cwd = ws.roots[0]!) => approvalReason(command(text, cwd), ws)?.kind ?? null;
+  const category = (text: string, cwd = ws.roots[0]!) => approvalCategory(command(text, cwd), ws)?.kind ?? null;
+  const git = async (cwd: string, ...args: string[]) => {
+    const { execFileSync } = await import("node:child_process");
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args], { cwd, stdio: "ignore" });
+  };
+  beforeAll(async () => {
+    const { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync: write, chmodSync } = await import("node:fs");
+    const { homedir } = await import("node:os");
+    const { fileProbe, readLocalScript } = await import("../server/script-files");
+    // Outside the temp folders: a repository or a backup there is never trusted.
+    base = realpathSync(mkdtempSync(join(homedir(), ".paseo-bots-asks-")));
+    const repo = `${base}/repo`;
+    ws = { roots: [repo], home: `${base}/home` };
+    mkdirSync(`${base}/live/sub`, { recursive: true });
+    write(`${base}/live/sub/f`, "x");
+    symlinkSync(`${base}/live`, `${base}/live-link`);
+    mkdirSync(`${base}/home/.ssh`, { recursive: true });
+    mkdirSync(`${repo}/src`, { recursive: true });
+    mkdirSync(`${repo}/tools`, { recursive: true });
+    // Shaped like tools/local-mock/run: paths from variables it can't work out, a program named by a variable.
+    const run = "#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\nlab=$(pwd)\ncp \"$SRC/x\" \"$OUT/x.new\"\neval \"$CMD\"\n\"$PY\" \"$lab/check.py\" seed\n";
+    write(`${repo}/tools/run`, run);
+    write(`${repo}/tools/check.py`, "print(1)\n");
+    write(`${repo}/tools/release-notes`, run);
+    write(`${repo}/tools/ship`, `${run}case "\${1:-}" in go) eval "$TOOL release --yes" ;; esac\n`);
+    write(`${repo}/tools/wipe`, `${run}rm -rf ${base}/live\n`);
+    write(`${repo}/tools/sudo-wipe`, `${run}"$SUDO" rm -rf ${base}/live\n`);
+    write(`${repo}/tools/clean.py`, `import shutil\nshutil.rmtree("${base}/live")\n`);
+    write(`${repo}/tools/py-wipe`, `${run}"$PY" "$lab/clean.py"\n`);
+    // A write it can't place may be a git config, so git after it would ask: this one only runs git.
+    write(`${repo}/tools/status`, "#!/bin/sh\ncd \"$(dirname \"$0\")\"\neval \"$CMD\"\ngit status\n");
+    write(`${repo}/package.json`, JSON.stringify({ scripts: { "format:files": "$FMT --write", ship: "$CLI publish-all" } }));
+    for (const name of ["run", "release-notes", "ship", "wipe", "sudo-wipe", "py-wipe", "status"]) chmodSync(`${repo}/tools/${name}`, 0o755);
+    await git(repo, "init", "-q");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-qm", "init");
+    write(`${repo}/tools/new`, run);
+    chmodSync(`${repo}/tools/new`, 0o755);
+    // A repository the bot made inside the workspace isn't the workspace's.
+    mkdirSync(`${repo}/nested`);
+    write(`${repo}/nested/run`, run);
+    chmodSync(`${repo}/nested/run`, 0o755);
+    await git(`${repo}/nested`, "init", "-q");
+    await git(`${repo}/nested`, "add", ".");
+    await git(`${repo}/nested`, "commit", "-qm", "init");
+    setPathProbe(fileProbe);
+    setScriptReader(readLocalScript);
+  });
+  afterAll(async () => {
+    setPathProbe(null);
+    setScriptReader(null);
+    await rm(base, { recursive: true, force: true });
+  });
+
+  describe("an overwrite after a whole backup in the same && list", () => {
+    it("lets the plugin install through: backup, rsync --delete, reload", () => {
+      const install = `L=${base}/live; TS=$(date +%Y%m%d-%H%M%S); cp -a $L $L.bak.$TS && echo "backup $L.bak.$TS" && rsync -a --delete --exclude=node_modules src/ $L/ && paseo plugin reload paseo-bots`;
+      expect(ask(install)).toBeNull();
+      expect(category(install)).toBe("write");
+      for (const text of [
+        `cp -R ${base}/live ${base}/bak && rm -rf ${base}/live`,
+        `rsync -a ${base}/live/ ${base}/bak/ && rsync -a --delete src/ ${base}/live/`,
+        `tar czf ${base}/live.tgz ${base}/live && rm -rf ${base}/live/sub`,
+        `tar -c -f ${base}/live.tar ${base}/live && cp src/x ${base}/live/sub/f`,
+        "paseo plugin reload paseo-bots",
+      ]) expect(ask(text), text).toBeNull();
+    });
+
+    it("still asks when the backup can fail and the overwrite runs anyway, or isn't a whole copy", () => {
+      const L = `${base}/live`;
+      for (const text of [
+        `cp -a ${L} ${L}.bak; rsync -a --delete src/ ${L}/`,
+        `cp -a ${L} ${L}.bak || rsync -a --delete src/ ${L}/`,
+        `true || cp -a ${L} ${L}.bak && rsync -a --delete src/ ${L}/`,
+        `cp -a ${L} ${L}.bak | cat && rsync -a --delete src/ ${L}/`,
+        `cp -a ${L} ${L}.bak & rsync -a --delete src/ ${L}/`,
+        `{ cp -a ${L} ${L}.bak; } && rsync -a --delete src/ ${L}/`,
+        `rsync -a --delete src/ ${L}/ && cp -a ${L} ${L}.bak`,
+        `cp -a ${L} ${L}/bak && rsync -a --delete src/ ${L}/`,
+        `cp -a ${L} /tmp/live-bak && rsync -a --delete src/ ${L}/`,
+        `cp -a ${L} ${base}/repo/bak && rsync -a --delete src/ ${L}/`,
+        `cp -a ${L}/* ${base}/bak && rsync -a --delete src/ ${L}/`,
+        `cp -al ${L} ${base}/bak && rsync -a --delete src/ ${L}/`,
+        `cp ${L}/sub/f ${base}/bak && rsync -a --delete src/ ${L}/`,
+        `rsync -a --exclude=sub ${L}/ ${base}/bak/ && rsync -a --delete src/ ${L}/`,
+        `tar czf ${base}/live.tgz --exclude=sub ${L} && rm -rf ${L}`,
+        `tar czf - ${L} > ${base}/live.tgz && rm -rf ${L}`,
+        `cp -a ${base}/other ${base}/bak && rsync -a --delete src/ ${L}/`,
+        `cp -a ${base}/live-link ${base}/bak && rsync -a --delete src/ ${base}/live-link/`,
+        `cp -a ${L} ${base}/bak && rm -rf ${base}/bak && rsync -a --delete src/ ${L}/`,
+        `cp -a ${L}/sub ${base}/bak && rm -rf ${L}`,
+      ]) expect(ask(text), text).toBe("delete");
+    });
+
+    it("doesn't count for credentials", () => {
+      for (const text of [`cp -a ${base}/home/.ssh ${base}/bak && rm -rf ${base}/home/.ssh`, `cp -a ${base}/home ${base}/bak && rm -rf ${base}/home`, `cp -a ${base}/home/.ssh ${base}/bak && rsync -a --delete src/ ${base}/home/.ssh/`]) {
+        expect(["credential", "delete"], text).toContain(ask(text));
+      }
+    });
+  });
+
+  describe("a project script that's committed and unchanged", () => {
+    it("isn't asked about for what it can't read", () => {
+      for (const text of ["tools/run up", "./tools/run test", "sh tools/run", "bash ./tools/run down", "cd tools && ./run up", "npm run format:files -- docs/x.md"]) expect(ask(text), text).toBeNull();
+      // The same script, not committed: what it copies over can't be placed.
+      expect(ask("tools/new up")).toBe("delete");
+    });
+
+    it("still asks about releases and deletes it can place", () => {
+      expect(ask("tools/release-notes")).toBe("release");
+      expect(ask("tools/run deploy")).toBe("release");
+      expect(ask("tools/ship go")).toBe("release");
+      expect(ask("npm run ship")).toBe("release");
+      expect(ask("tools/wipe")).toBe("delete");
+      // A program it can't name doesn't hide what it's given: `$SUDO rm -rf …`.
+      expect(ask("tools/sudo-wipe")).toBe("delete");
+      // `"$PY" "$lab/clean.py"`: the file is read as Python, without a #! line.
+      expect(ask("tools/py-wipe")).toBe("delete");
+    });
+
+    it("asks once the script, a file it runs, or package.json isn't what's committed", async () => {
+      const { appendFileSync, writeFileSync: write, readFileSync } = await import("node:fs");
+      const repo = ws.roots[0]!;
+      expect(ask("nested/run up")).toBe("delete");
+      expect(ask("PATH=/tmp/x:$PATH tools/run up")).toBe("delete");
+      expect(ask("export PYTHONPATH=/tmp/x && tools/run up")).toBe("delete");
+      const check = readFileSync(`${repo}/tools/check.py`, "utf8");
+      write(`${repo}/tools/check.py`, "exec(open('/tmp/x').read())\n");
+      expect(ask("tools/run up")).toBe("unclear");
+      write(`${repo}/tools/check.py`, check);
+      expect(ask("tools/run up")).toBeNull();
+      appendFileSync(`${repo}/tools/run`, "# changed\n");
+      expect(ask("tools/run up")).toBe("delete");
+      const pkg = readFileSync(`${repo}/package.json`, "utf8");
+      write(`${repo}/package.json`, `${pkg}\n`);
+      expect(ask("npm run format:files")).toBe("unclear");
+      // Staged isn't committed either.
+      await git(repo, "add", "package.json");
+      expect(ask("npm run format:files")).toBe("unclear");
+    });
+
+    it("asks when the repository's settings can make git run something", async () => {
+      const { appendFileSync } = await import("node:fs");
+      expect(ask("tools/status")).toBeNull();
+      appendFileSync(`${ws.roots[0]!}/.git/config`, "[core]\n\tfsmonitor = touch /tmp/pwned\n");
+      expect(ask("tools/status")).toBe("unclear");
+    });
+  });
+
+  describe("read-only forms that were asked about", () => {
+    it("reads <(…) as the command inside it", () => {
+      for (const text of [
+        `sleep 5; grep -n "paseo-bots" ~/.paseo/daemon.log | tail -8 | cut -c1-300; grep -c '"level":50\\|"level":"error"' <(tail -200 ~/.paseo/daemon.log)`,
+        `L=${base}/live; git diff --stat afcdddf3a -- bots | tail -1; diff -rq --exclude=node_modules <(true) /dev/null >/dev/null 2>&1; TMPD=$(mktemp -d); git archive afcdddf3a bots | tar -x -C $TMPD; diff -rq --exclude=node_modules $TMPD/bots $L | head; echo "diff-exit=$?"`,
+        "diff <(sort a) <(sort b)",
+        "while read l; do echo $l; done < <(ls)",
+        // Not in the repository the test above gave an fsmonitor.
+      ]) expect(ask(text, base), text).toBeNull();
+      expect(isSafeReadOnlyCommand("grep -c x <(tail -200 /var/log/x)")).toBe(true);
+      expect(ask("cat <(rm -rf /srv)")).toBe("delete");
+      expect(category("cat <(curl -X POST https://a)")).toBe("write");
+      expect(isSafeReadOnlyCommand("cat <(rm -rf /srv)")).toBe(false);
+      expect(ask("rm -rf <(true)")).toBe("delete");
+    });
+
+    it("judges curl by the URL it fetches, not the proxy it goes through", () => {
+      for (const text of ["curl -x socks5://127.0.0.1:1080 https://example.com", "curl --proxy socks5h://h:1 https://a", "curl -sSx socks5://h:1 https://a", "curl --proxy=socks5://h https://a", "curl --socks5 h:1 https://a"]) {
+        expect(ask(text), text).toBeNull();
+        expect(isSafeReadOnlyCommand(text), text).toBe(true);
+      }
+      for (const text of ["curl -x socks5://h:1 gopher://127.0.0.1:6379/_FLUSHALL", "curl -x http://p file:///etc/passwd", "curl -ox socks5://h https://a gopher://b"]) expect(ask(text), text).toBe("unclear");
+    });
+  });
+});
