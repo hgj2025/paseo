@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { branchConflicts } from "../server/branch-conflicts";
 import { listWorkTool, planWorkTool, setWorkBoard, updateWorkTool } from "../server/tools/work";
 import { startWorkerTool } from "../server/tools/workers";
 import { MAIN_MEMORY, memoryFilePath } from "../server/memory";
@@ -417,5 +419,100 @@ describe("a worker's first message for a work item", () => {
     const text = workerContext({ item: { id: "w", title: "T", goal: "g".repeat(5_000), decisions: Array.from({ length: 9 }, () => ({ at: "2026-12-31T00:00:00.000Z", text: "d".repeat(2_000) })) } });
     expect(text.length).toBeLessThanOrEqual(6_000);
     expect(text).not.toContain("g".repeat(2_001));
+  });
+});
+
+describe("how workers are told to verify and land", () => {
+  it("names checks by kind of change, with or without the repository's command", () => {
+    for (const prompt of [workerPrompt({ botName: "B", task: "t", repo: "/r", branch: "x" }), workerPrompt({ botName: "B", task: "t", repo: "/r", branch: "x", verifyCommand: "npm test" })]) {
+      expect(prompt).toContain("the type checker for code; the unit tests of the files you changed");
+      expect(prompt).toContain("for a user interface change, open it and look");
+    }
+    expect(workerPrompt({ botName: "B", task: "t", repo: "/r", branch: "x", verifyCommand: "npm test" })).toContain("Run `npm test`, and also what the change calls for");
+  });
+
+  it("waits for CI after opening a pull request, fixes at most 3 rounds, and reports the result", () => {
+    const prompt = workerPrompt({ botName: "B", task: "t", repo: "/r", branch: "x" });
+    expect(prompt).toContain("`gh pr checks <url> --watch --fail-fast`");
+    expect(prompt).toContain("at most 3 rounds. If the pull request has no checks, say so.");
+    expect(prompt).toContain("the CI result (passed, still failing after which fixes, or no CI)");
+  });
+
+  it("has the bot review risky changes independently by default, in three grades, at most 3 rounds", () => {
+    const text = promptSections(makeBot({ cwd: "/code" }), { memory: "", memoryPath: null, recentWork: [], playbooks: [], skills: [], paseoTools: false, botTools: true, apps: [], openWork: [] }).find((section) => section.title === "Coordination")!.text;
+    expect(text).toContain("start a second worker with mode in_place on the first one's folder to review it independently, without being asked");
+    expect(text).toContain("important (a bug the change adds or makes worse), minor, or pre-existing");
+    expect(text).toContain("At most 3 rounds of review and fixes");
+    expect(text).toContain("It doesn't tell the worker or change the board");
+  });
+});
+
+describe("parallel branches that would conflict", () => {
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-C", repo, ...args], { encoding: "utf8" });
+  function branches() {
+    git("config", "user.email", "t@t"); git("config", "user.name", "t");
+    git("checkout", "-q", "-b", "main");
+    writeFileSync(join(repo, "shared.txt"), "one\n"); writeFileSync(join(repo, "other.txt"), "x\n");
+    git("add", "."); git("commit", "-qm", "base");
+    const branch = (name: string, files: Record<string, string>) => {
+      git("checkout", "-q", "-b", name, "main");
+      for (const [file, text] of Object.entries(files)) writeFileSync(join(repo, file), text);
+      git("add", "."); git("commit", "-qm", name);
+    };
+    branch("bots/lead/a", { "shared.txt": "a\n" });
+    branch("bots/lead/b", { "shared.txt": "b\n", "b1.txt": "1", "b2.txt": "2" });
+    branch("bots/lead/c", { "other.txt": "c\n" });
+    git("checkout", "-q", "-b", "bots/lead/merged", "main");
+    git("checkout", "-q", "main");
+  }
+
+  it("lists the conflicting files and which to merge first, and skips clean, merged and broken ones", async () => {
+    branches();
+    const siblings = ["b", "c", "merged", "missing"].map((name) => ({ branch: `bots/lead/${name}`, label: name }));
+    const lines = await branchConflicts(repo, "bots/lead/a", siblings, { base: "main" });
+    expect(lines).toEqual([
+      "Conflicts with other open branches in this repository (git merge-tree against main, nothing was merged):",
+      "- bots/lead/b (b): shared.txt. Suggested order: merge this branch first (1 files changed, theirs 3), then have that worker rebase.",
+    ]);
+    expect(await branchConflicts(repo, "bots/lead/c", siblings, { base: "main" })).toEqual([]);
+    // A merged branch, an unknown base, a folder that isn't a repository: nothing said.
+    expect(await branchConflicts(repo, "bots/lead/merged", siblings, { base: "main" })).toEqual([]);
+    expect(await branchConflicts(repo, "bots/lead/a", siblings, { base: "nope" })).toEqual([]);
+    expect(await branchConflicts(join(temporary, "nowhere"), "bots/lead/a", siblings, { base: "main" })).toEqual([]);
+    expect(await branchConflicts(repo, "bots/lead/a", siblings, { base: "main", timeoutMs: 0 })).toEqual([]);
+  });
+
+  it("are listed in a worker's report, from its open sibling items' workers", async () => {
+    branches();
+    const lead = makeBot({ id: "lead", name: "Lead", cwd: repo, repos: [{ id: "r", name: "app", path: repo, hostId: null, role: "", verifyCommand: "", baseBranch: "main" }] });
+    const host = fakeHost([lead]);
+    const send = vi.fn(async (_text: string) => {});
+    const origin = (branch: string) => ({ [WORKER_METADATA]: { botId: "lead", chatId: "chat", branch, repo } });
+    const agents: Record<string, Record<string, unknown>> = {
+      chat: { status: "idle", labels: { [BOT_LABEL]: "lead" } },
+      wa: { labels: { [WORKER_LABEL]: "lead" }, metadata: origin("bots/lead/a") },
+      wb: { labels: { [WORKER_LABEL]: "lead" }, metadata: origin("bots/lead/b") },
+      look: { labels: { [WORKER_LABEL]: "lead" }, metadata: origin(IN_PLACE_BRANCH) },
+    };
+    const paseo = { agents: { ref: (id: string) => ({
+      refresh: async () => (agents[id] ? { agent: { id, pendingPermissions: [], ...agents[id] } } : null),
+      send,
+      timeline: { refetch: async () => ({ entries: [{ turnId: "t1", item: { type: "assistant_message", text: "Done" } }] }) },
+    }) } } as never;
+    host.attach(paseo);
+    const [mine, theirs] = await board.add("lead", [{ title: "Mine" }, { title: "Theirs" }]);
+    await board.assign("lead", "wa", { workId: mine!.id });
+    await board.assign("lead", "look", { workId: mine!.id });
+    await board.assign("lead", "wb", { workId: theirs!.id });
+    const reports = new WorkerReports(host, join(temporary, "reports"), board);
+    await reports.finished({ agent: { id: "wa", title: "A", metadata: origin("bots/lead/a") }, turnId: "t1", outcome: { kind: "completed" } }, paseo);
+    const text = send.mock.calls[0]![0];
+    expect(text).toContain(`- bots/lead/b (worker wb, work item "Theirs" (id ${theirs!.id})): shared.txt.`);
+
+    // Its item closed: not a sibling any more.
+    await board.update("lead", theirs!.id, { status: "dropped" });
+    await reports.finished({ agent: { id: "wa", title: "A", metadata: origin("bots/lead/a") }, turnId: "t2", outcome: { kind: "completed" } }, paseo);
+    expect(send.mock.calls[1]![0]).not.toContain("Conflicts with");
+    await reports.stop();
   });
 });

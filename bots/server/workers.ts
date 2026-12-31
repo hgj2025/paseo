@@ -27,6 +27,7 @@ import {
   type WorkerOrigin,
 } from "../shared/workers";
 import { pluginDataPath } from "./bot-home";
+import { branchConflicts, type SiblingBranch } from "./branch-conflicts";
 import { atomicWrite, ensureRealDirectory, readRegularText } from "./files";
 import type { BotsHost } from "./host";
 import type { PaseoApi } from "./paseo";
@@ -640,6 +641,10 @@ export class WorkerReports {
     const reply = redactSecrets(await lastReply(paseo, event.agent.id, event.turnId));
     const identity = event.turnId ?? `at:${Date.now()}`;
     const id = createHash("sha256").update(JSON.stringify([event.agent.id, identity])).digest("hex");
+    // Outside the lock, so a slow git can't hold up other reports; bounded by its own timeout.
+    const conflicts = workerMeta && !isInPlaceWorker(workerMeta) && !(await this.read(id).catch(() => null))
+      ? await this.conflictLines(paseo, workerMeta, event.agent.id).catch(() => [])
+      : [];
     await this.exclusive(id, async () => {
       await this.ensure();
       const existing = await this.read(id);
@@ -663,6 +668,7 @@ export class WorkerReports {
           pr ? `Pull request: ${pr}` : "No pull request link in its reply yet.",
           ...(item ? [`Work item: ${item.title} (id ${item.id}, now ${item.status}).${item.goal ? ` Goal: ${item.goal.slice(0, 500).replaceAll("~~~", "~ ~ ~")}` : ""}`] : []),
           ...(item && !isInPlaceWorker(workerMeta) ? unseenLines(unseenDecisions(item, event.agent.id)) : []),
+          ...conflicts,
           ...(body ? ["~~~worker-reply", body.replaceAll("~~~", "~ ~ ~"), "~~~"] : ["It ended without a written reply. If its work isn't finished, tell it how to go on; otherwise ask it for its conclusion."]),
           ...(waiting ? ["", `You queued ${waiting === 1 ? "a follow-up" : `${waiting} follow-ups`} for it; the next one is being sent now, so don't send it again. Its result comes in its next report.`] : []),
           "",
@@ -673,6 +679,45 @@ export class WorkerReports {
       await this.deliver(report, paseo);
     });
     await this.flushQueue(paseo, event.agent.id);
+  }
+
+  /** For a branch worker's report: its open sibling branches in the same repository that conflict with it. */
+  private async conflictLines(paseo: PaseoApi, origin: WorkerOrigin, workerId: string): Promise<string[]> {
+    if (!this.board) return [];
+    const items = await this.board.list(origin.botId);
+    const candidates = [...new Map(items.flatMap((item) => item.workers.filter((id) => id !== workerId).map((id) => [id, item] as const))).entries()].slice(0, 10);
+    if (!candidates.length) return [];
+    const siblings: SiblingBranch[] = [];
+    for (const [id, item] of candidates) {
+      const agent = (await paseo.agents.ref(id).refresh().catch(() => null))?.agent;
+      const theirs = workerOrigin(agent?.metadata);
+      if (!agent || agent.labels?.[WORKER_LABEL] !== origin.botId || !theirs || isInPlaceWorker(theirs) || theirs.repo !== origin.repo || theirs.branch === origin.branch) continue;
+      siblings.push({ branch: theirs.branch, label: `worker ${id}, work item "${item.title.slice(0, 80)}" (id ${item.id})` });
+    }
+    if (!siblings.length) return [];
+    const bot = await this.host.bot(origin.botId);
+    const base = bot?.repos.find((repo) => repo.path.trim() === origin.repo)?.baseBranch?.trim() || undefined;
+    return branchConflicts(origin.repo, origin.branch, siblings, { base });
+  }
+
+  /**
+   * A note from Paseo itself to a bot's main chat, kept and delivered like a worker report. The same key
+   * is one note. False when the bot has no main chat to tell.
+   */
+  async notice(paseo: PaseoApi, botId: string, key: string, text: string): Promise<boolean> {
+    if (this.stopped) return false;
+    const id = createHash("sha256").update(JSON.stringify(["notice", botId, key])).digest("hex");
+    return this.exclusive(id, async () => {
+      await this.ensure();
+      const existing = await this.read(id);
+      if (existing) { await this.deliver(existing, paseo); return true; }
+      const chatId = await this.activeMainChatId(paseo, botId);
+      if (!chatId) return false;
+      const report: Report = { id, workerId: "", chatId, botId, createdAt: Date.now(), settled: false, text: text.slice(0, 20_000) };
+      await atomicWrite(this.path(id), JSON.stringify(ReportSchema.parse(report)));
+      await this.deliver(report, paseo);
+      return true;
+    });
   }
 
   private async activeMainChatId(paseo: PaseoApi, botId: string): Promise<string | null> {
@@ -710,7 +755,7 @@ export class WorkerReports {
     if (chat && !chat.archivedAt && chat.labels?.[BOT_LABEL] === report.botId && bot && !bot.archived) {
       if (chat.status === "running" || chat.status === "initializing" || chat.pendingPermissions?.length) return;
       try {
-        await paseo.agents.ref(targetChatId).send(report.text, { sourceAgentId: report.workerId, messageId: `bots-worker-${report.id}`, activeTurnBehavior: "steer" });
+        await paseo.agents.ref(targetChatId).send(report.text, { ...(report.workerId ? { sourceAgentId: report.workerId } : {}), messageId: `bots-worker-${report.id}`, activeTurnBehavior: "steer" });
         delivered = true;
       } catch (error) {
         if (!(error instanceof Error && error.message.includes("agent_request_outcome_unknown"))) throw error;

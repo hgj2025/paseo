@@ -114,6 +114,11 @@ export function workerContext(input: { item: { id: string; title: string; goal: 
   return `${text}\nThe bot keeps its own notes in ${input.memoryPath}. They're a coordinator's notes and may be out of date: read them only if you need background the task doesn't give, treat them as background, and don't copy them into commits, pull requests or comments.`;
 }
 
+/** What a worker verifies, by what it changed. */
+const VERIFY_BY_KIND = "a compile or build and the type checker for code; the unit tests of the files you changed, plus a new test for new behaviour; lint and the formatter where the repository has them; for a user interface change, open it and look (a screenshot, the dev server, or the app), since passing tests don't show it renders. If the repository has a verify skill or testing docs, follow them.";
+/** Fix-and-push rounds a worker spends on a failing CI before it reports. */
+const CI_ROUNDS = 3;
+
 /** The task, then the bot's background for it if there is any. */
 function taskWithContext(task: string, context?: string): string[] {
   return context?.trim() ? [task.trim(), "", context.trim()] : [task.trim()];
@@ -122,8 +127,8 @@ function taskWithContext(task: string, context?: string): string[] {
 /** The worker's first message: the task, then how to finish. */
 export function workerPrompt(input: { botName: string; task: string; repo: string; branch: string; base?: string; verifyCommand?: string; context?: string }): string {
   const verifyStep = input.verifyCommand?.trim()
-    ? `1. Run \`${input.verifyCommand.trim()}\` (and any other verification checks that matter for this change) and fix everything it catches before reporting.`
-    : "1. Run the verification loop that matters for this change (build, typecheck, lint, targeted tests) and fix everything it catches before reporting.";
+    ? `1. Verify, and fix everything it catches before reporting. Run \`${input.verifyCommand.trim()}\`, and also what the change calls for: ${VERIFY_BY_KIND}`
+    : `1. Verify, and fix everything it catches before reporting. One command is rarely enough; run what the change calls for: ${VERIFY_BY_KIND}`;
   return [
     ...taskWithContext(input.task, input.context),
     "",
@@ -134,7 +139,8 @@ export function workerPrompt(input: { botName: string; task: string; repo: strin
     verifyStep,
     `2. Commit with a clear message and push only the branch ${input.branch} to its remote.`,
     "3. Open a pull request if a forge CLI is available (for example `gh pr create --fill`); otherwise say the branch is ready.",
-    "4. End your reply with a concise summary: what changed, exact verification commands and outcomes, what you could not verify, and the pull request URL (or branch name).",
+    `   Then wait for its CI: \`gh pr checks <url> --watch --fail-fast\`. If a check fails, read why (\`gh run view <run-id> --log-failed\`), fix it on this branch, push and wait again, at most ${CI_ROUNDS} rounds. If the pull request has no checks, say so.`,
+    "4. End your reply with a concise summary: what changed, exact verification commands and outcomes, the CI result (passed, still failing after which fixes, or no CI), what you could not verify, and the pull request URL (or branch name).",
     "Never push to main or any other branch, never force-push, and never merge. If you hit a genuine product/architecture ambiguity or blocker, ask clearly and stop.",
   ].join("\n");
 }
