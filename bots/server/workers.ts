@@ -688,10 +688,12 @@ export class WorkerReports {
     const candidates = [...new Map(items.flatMap((item) => item.workers.filter((id) => id !== workerId).map((id) => [id, item] as const))).entries()].slice(0, 10);
     if (!candidates.length) return [];
     const siblings: SiblingBranch[] = [];
-    for (const [id, item] of candidates) {
-      const agent = (await paseo.agents.ref(id).refresh().catch(() => null))?.agent;
+    const agents = await Promise.all(candidates.map(([id]) => paseo.agents.ref(id).refresh().then((result) => result?.agent, () => undefined)));
+    for (const [index, [id, item]] of candidates.entries()) {
+      const agent = agents[index];
       const theirs = workerOrigin(agent?.metadata);
-      if (!agent || agent.labels?.[WORKER_LABEL] !== origin.botId || !theirs || isInPlaceWorker(theirs) || theirs.repo !== origin.repo || theirs.branch === origin.branch) continue;
+      // An archived worker's branch was given up or replaced: nothing to merge it against.
+      if (!agent || agent.archivedAt || agent.labels?.[WORKER_LABEL] !== origin.botId || !theirs || isInPlaceWorker(theirs) || theirs.repo !== origin.repo || theirs.branch === origin.branch) continue;
       siblings.push({ branch: theirs.branch, label: `worker ${id}, work item "${item.title.slice(0, 80)}" (id ${item.id})` });
     }
     if (!siblings.length) return [];

@@ -119,6 +119,61 @@ describe("looking at pull requests on the tidy timer", () => {
     expect(f.notice.mock.calls[0]![2]).toBe(f.notice.mock.calls[1]![2]);
   });
 
+  it("tells each change through the real reports, even in the same words, and a retried change once", async () => {
+    const f = await fixture();
+    const host = fakeHost([makeBot({ id: "lead" })]);
+    const send = vi.fn(async (_id: string, _text: string, _options?: Record<string, unknown>) => {});
+    const main = { id: "main", status: "idle", updatedAt: "2026-12-31T00:00:00Z", labels: { [BOT_LABEL]: "lead", [MAIN_CHAT_LABEL]: "true" }, pendingPermissions: [] };
+    const paseo = {
+      agents: {
+        list: async () => ({ entries: [{ agent: main }] }),
+        ref: (id: string) => ({ refresh: async () => (id === "main" ? { agent: main } : null), send: (text: string, options?: Record<string, unknown>) => send(id, text, options) }),
+      },
+    } as never;
+    host.attach(paseo);
+    const directory = join(temporary, "reports");
+    let reports = new WorkerReports(host, directory);
+    let watch = new PullRequestWatch(reports, f.file, f.gh);
+    const comment = { authorAssociation: "OWNER" };
+    const told = () => send.mock.calls.map((call) => call[1].split("\n")[1]);
+
+    await watch.check(paseo, f.bot, board);
+    f.set({ comments: [comment] });
+    await watch.check(paseo, f.bot, board);
+    f.set({ comments: [comment, comment] });
+    await watch.check(paseo, f.bot, board);
+    expect(told()).toEqual([expect.stringContaining(": 1 new comment."), expect.stringContaining(": 1 new comment.")]);
+
+    // Failed, fixed, then the same failure again: the second failure is news too.
+    const stay = { comments: [comment, comment] };
+    f.set({ ...stay, statusCheckRollup: [run("test", "FAILURE")] });
+    await watch.check(paseo, f.bot, board);
+    f.set({ ...stay, statusCheckRollup: [run("test", "SUCCESS")] });
+    await watch.check(paseo, f.bot, board);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    send.mockRejectedValueOnce(new Error("socket closed"));
+    f.set({ ...stay, statusCheckRollup: [run("test", "FAILURE")] });
+    expect((await watch.check(paseo, f.bot, board)).changed).toBe(0);
+    expect(error).toHaveBeenCalled();
+    // Found again next round, after a retry of the kept note, and after a restart: still told once.
+    await watch.check(paseo, f.bot, board);
+    await reports.retry();
+    await reports.stop();
+    reports = new WorkerReports(host, directory);
+    watch = new PullRequestWatch(reports, f.file, f.gh);
+    await watch.check(paseo, f.bot, board);
+    await reports.retry();
+    expect(send).toHaveBeenCalledTimes(6);
+    expect(told().slice(2)).toEqual([
+      expect.stringContaining(": CI failed: test."),
+      expect.stringContaining(": CI passed."),
+      expect.stringContaining(": CI failed: test."),
+      expect.stringContaining(": CI failed: test."),
+    ]);
+    expect(send.mock.calls[4]![2]!.messageId).toBe(send.mock.calls[5]![2]!.messageId);
+    await reports.stop();
+  });
+
   it("skips and logs a pull request gh can't read, and the rest of the round when rate limited", async () => {
     const f = await fixture();
     const [second] = await board.add("lead", [{ title: "Docs" }]);

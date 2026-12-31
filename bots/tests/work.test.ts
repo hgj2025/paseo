@@ -482,6 +482,31 @@ describe("parallel branches that would conflict", () => {
     expect(await branchConflicts(repo, "bots/lead/a", siblings, { base: "main", timeoutMs: 0 })).toEqual([]);
   });
 
+  it("stops calling git once the time is up", async () => {
+    branches();
+    const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const bin = join(temporary, "bin");
+    const calls = join(temporary, "git-calls");
+    await mkdir(bin);
+    // A slow git that writes down each call.
+    writeFileSync(join(bin, "git"), `#!/bin/sh\necho call >> "${calls}"\nsleep 1\nexec "${real}" "$@"\n`, { mode: 0o755 });
+    // Run it once first: the first start of a new executable can be slow while the OS checks it.
+    execFileSync(join(bin, "git"), ["--version"]);
+    await rm(calls);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const siblings = ["b", "c"].map((name) => ({ branch: `bots/lead/${name}`, label: name }));
+      expect(await branchConflicts(repo, "bots/lead/a", siblings, { base: "main", timeoutMs: 300 })).toEqual([]);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    } finally {
+      process.env.PATH = path;
+    }
+    // On a loaded machine the first call can be stopped before it writes anything; never a second one.
+    const made = (await readFile(calls, "utf8").catch(() => "")).trim().split("\n").filter(Boolean);
+    expect(made.length).toBeLessThanOrEqual(1);
+  }, 20_000);
+
   it("are listed in a worker's report, from its open sibling items' workers", async () => {
     branches();
     const lead = makeBot({ id: "lead", name: "Lead", cwd: repo, repos: [{ id: "r", name: "app", path: repo, hostId: null, role: "", verifyCommand: "", baseBranch: "main" }] });
@@ -493,6 +518,7 @@ describe("parallel branches that would conflict", () => {
       wa: { labels: { [WORKER_LABEL]: "lead" }, metadata: origin("bots/lead/a") },
       wb: { labels: { [WORKER_LABEL]: "lead" }, metadata: origin("bots/lead/b") },
       look: { labels: { [WORKER_LABEL]: "lead" }, metadata: origin(IN_PLACE_BRANCH) },
+      old: { labels: { [WORKER_LABEL]: "lead" }, metadata: origin("bots/lead/b"), archivedAt: "2026-12-30T00:00:00Z" },
     };
     const paseo = { agents: { ref: (id: string) => ({
       refresh: async () => (agents[id] ? { agent: { id, pendingPermissions: [], ...agents[id] } } : null),
@@ -509,10 +535,17 @@ describe("parallel branches that would conflict", () => {
     const text = send.mock.calls[0]![0];
     expect(text).toContain(`- bots/lead/b (worker wb, work item "Theirs" (id ${theirs!.id})): shared.txt.`);
 
+    // The same conflicting branch, but only from an archived worker: given up, so not a sibling.
+    agents.wb!.archivedAt = "2026-12-31T00:00:00Z";
+    await board.assign("lead", "old", { workId: theirs!.id });
+    await reports.finished({ agent: { id: "wa", title: "A", metadata: origin("bots/lead/a") }, turnId: "t1b", outcome: { kind: "completed" } }, paseo);
+    expect(send.mock.calls[1]![0]).not.toContain("Conflicts with");
+    delete agents.wb!.archivedAt;
+
     // Its item closed: not a sibling any more.
     await board.update("lead", theirs!.id, { status: "dropped" });
     await reports.finished({ agent: { id: "wa", title: "A", metadata: origin("bots/lead/a") }, turnId: "t2", outcome: { kind: "completed" } }, paseo);
-    expect(send.mock.calls[1]![0]).not.toContain("Conflicts with");
+    expect(send.mock.calls[2]![0]).not.toContain("Conflicts with");
     await reports.stop();
   });
 });

@@ -465,6 +465,8 @@ function pythonEffects(script: string, host: ScriptHost): Effect[] {
       const how = /^(unlink|rmdir)$/.test(method) ? "remove" : /^(write_text|write_bytes)$/.test(method) ? "overwrite" : /^(rename|replace)$/.test(method) ? "move" : "edit";
       // A string's `.replace("a", "b")` isn't a path's.
       if (method === "replace" && positional(source, call, 1)) continue;
+      // Nor is a `.rename(columns=…)` or a datetime's `.replace(tzinfo=…)`: a path's needs a target, or it raises.
+      if ((method === "rename" || method === "replace") && !positional(source, call, 0) && !keyword(source, call, "target")) continue;
       const values = scope.vars.get(variable);
       if (!values) out.push(...host.change(how, null));
       else for (const path of values) out.push(...host.change(how, path));

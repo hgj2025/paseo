@@ -180,6 +180,9 @@ export class PullRequestWatch {
     const prs = await this.read();
     const updates: Record<string, Seen> = {};
     const lines: string[] = [];
+    // What each told change went from and to. It names the change, so the same words about a later
+    // change are a new note, and a retry or a restart that finds the same change again is the same note.
+    const changed: unknown[] = [];
     let checked = 0;
     for (const { url, item } of watched) {
       let state: PullRequestState;
@@ -197,11 +200,15 @@ export class PullRequestWatch {
       const key = `${bot.id} ${url}`;
       const { changes, next } = pullRequestChanges(prs[key], state, bot.id, Date.now());
       updates[key] = next;
-      if (changes.length) lines.push(`- ${url} (work item "${clean(item.title, 120)}", id ${item.id}): ${changes.join("; ")}.`);
+      if (changes.length) {
+        lines.push(`- ${url} (work item "${clean(item.title, 120)}", id ${item.id}): ${changes.join("; ")}.`);
+        const { at: _at, ...to } = next;
+        changed.push([key, prs[key], to]);
+      }
     }
     if (lines.length) {
       const text = noticeText(lines);
-      const key = createHash("sha256").update(JSON.stringify(["pr-watch", bot.id, lines])).digest("hex");
+      const key = createHash("sha256").update(JSON.stringify(["pr-watch", bot.id, lines, changed])).digest("hex");
       const sent = await this.reports.notice(paseo, bot.id, key, text).catch((error: unknown) => {
         console.error(`paseo-bots: couldn't tell ${bot.name} about pull request changes`, error);
         return false;

@@ -931,6 +931,24 @@ describe("what the second review found", () => {
     expect(ask("node -e 'const a=[1,2];console.log(a[0])'")).toBeNull();
   });
 
+  it("doesn't take a datetime's replace or a table's rename for moving a file, but still a path's with a target", () => {
+    const py = (code: string) => `python3 -c '${code}'`;
+    for (const code of [
+      "from datetime import datetime, timezone\ndef f(s):\n    dt = datetime.fromisoformat(s)\n    dt = dt.replace(tzinfo=timezone.utc)\n    return dt.timestamp()",
+      "def f(df):\n    return df.rename(columns={\"a\": \"b\"})",
+      "def f(d):\n    return d.replace(year=2020, month=1)",
+    ]) expect(ask(py(code)), code).toBeNull();
+    for (const code of [
+      "def f(p, t):\n    p.replace(target=t)",
+      "def f(p, t):\n    p.rename(target = t)",
+      "def f(p, t):\n    p.replace(t)",
+      "def f(p, t):\n    p.rename(t, tzinfo=1)",
+      "def f(p, a):\n    p.replace(*a)",
+      "def f(p, k):\n    p.rename(**k)",
+      "import sys\np = sys.argv[1]\np.rename(\"/srv/x\")",
+    ]) expect(ask(py(code)), code).toBe("delete");
+  });
+
   it("asks before git runs in a repo whose settings the command changed, or under a GIT_DIR it names", () => {
     for (const text of ["echo '[core] fsmonitor = x' >> .git/config && git status", "git config core.fsmonitor x && git status", "git config core.sshCommand x; git fetch", "git -c core.pager=x log", "git -c core.hooksPath=/tmp/h commit -m x", "git config --file .git/config core.pager x", "GIT_COMMON_DIR=/tmp/x git status"]) {
       expect(ask(text), text).toBe("unclear");
