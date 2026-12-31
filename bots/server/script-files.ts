@@ -74,11 +74,13 @@ const committedCache = new Map<string, { key: string; at: number; result: string
 const COMMITTED_MS = 3_000;
 
 /**
- * The top folder of the git repository a file is committed in, when it's the same
- * there as at HEAD (`git diff --quiet HEAD -- file`, untracked files not counted);
- * null otherwise. Only git commands that run nothing the repository's settings
- * name: rev-parse, ls-tree, and hash-object without filters, under a clean
- * environment and with the fsmonitor off.
+ * The top folder of the git repository a file is in, when it's the same as where the
+ * branch left the remote's default branch (`git diff --quiet $(git merge-base HEAD
+ * origin/HEAD) -- file`): code that came from the mainline, not a commit the bot made.
+ * Null otherwise, and when the repository has no `origin/HEAD`. Only git commands
+ * that run nothing the repository's settings name: rev-parse, symbolic-ref,
+ * merge-base, ls-tree, and hash-object without filters, under a clean environment
+ * and with the fsmonitor off.
  */
 export function committedInGit(path: string): string | null {
   if (!isAbsolute(path)) return null;
@@ -92,14 +94,14 @@ export function committedInGit(path: string): string | null {
   }
   const cached = committedCache.get(path);
   if (cached && cached.key === key && Date.now() - cached.at < COMMITTED_MS) return cached.result;
-  const result = compareWithHead(path);
+  const result = compareWithMainline(path);
   committedCache.delete(path);
   committedCache.set(path, { key, at: Date.now(), result });
   if (committedCache.size > REMEMBERED) committedCache.delete(committedCache.keys().next().value!);
   return result;
 }
 
-function compareWithHead(path: string): string | null {
+function compareWithMainline(path: string): string | null {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) if (!name.startsWith("GIT_")) env[name] = value;
   env.GIT_OPTIONAL_LOCKS = "0";
@@ -110,8 +112,13 @@ function compareWithHead(path: string): string | null {
     const top = realpathSync(git(dirname(real), ["rev-parse", "--show-toplevel"]).trim());
     const name = relative(top, real);
     if (!name || name.startsWith(`..${sep}`) || name === ".." || isAbsolute(name)) return null;
-    // "<mode> blob <sha>\t<path>": a regular file in HEAD's tree, not a link or a submodule.
-    const entry = /^(100644|100755) blob ([0-9a-f]+)\t/.exec(git(top, ["ls-tree", "-z", "HEAD", "--", name]));
+    // `git clone` sets origin/HEAD to the remote's default branch; without it there's nothing to compare with.
+    const mainline = git(top, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).trim();
+    if (!/^refs\/remotes\/origin\/[^\s]+$/.test(mainline)) return null;
+    const base = git(top, ["merge-base", "HEAD", mainline]).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(base)) return null;
+    // "<mode> blob <sha>\t<path>": a regular file in that commit's tree, not a link or a submodule.
+    const entry = /^(100644|100755) blob ([0-9a-f]+)\t/.exec(git(top, ["ls-tree", "-z", base, "--", name]));
     if (!entry) return null;
     return git(top, ["hash-object", "--no-filters", "--", name]).trim() === entry[2] ? top : null;
   } catch {

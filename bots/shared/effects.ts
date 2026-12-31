@@ -63,7 +63,7 @@ export interface PathProbe {
   kind(path: string): "file" | "dir" | "missing" | null;
   /** The names in a folder, or null. */
   list(dir: string): string[] | null;
-  /** The top folder of the git repository a file is committed in, unchanged since HEAD; null when it isn't. */
+  /** The top folder of the git repository a file is in, unchanged since the branch left origin's default branch; null when it isn't. */
   committed?(path: string): string | null;
 }
 
@@ -85,6 +85,10 @@ const REMOTE_PATH = /^(rsync:\/\/|(?![./~])[^\s/:]+:)/;
 const BUILT = "runs a command built at run time";
 const NAMED = "runs a program named by a variable or command output";
 const CHOSEN = "runs a command of the bot's choosing through another program";
+
+/** Where git keeps the remote's URL and branches: a repository's config, packed refs and remote-tracking refs. */
+const REMOTE_RECORD = /\/\.git\/(config|packed-refs|refs\/remotes(\/|$))/;
+const REMOTE_MOVED = "moves origin or its branches, which say which code is the project's";
 
 /** Variables whose value a program runs as a command, or loads as code. */
 const EXEC_VARIABLE = /^(GIT_\w*(PAGER|EDITOR|ASKPASS|EXTERNAL_DIFF|PROXY_COMMAND|SSH|SSH_COMMAND)|GIT_CONFIG_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)|PAGER|MANPAGER|EDITOR|VISUAL|SSH_ASKPASS|SUDO_ASKPASS|LESSOPEN|LESSCLOSE|BASH_ENV|ENV|PROMPT_COMMAND|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|RSYNC_RSH)$/;
@@ -653,6 +657,8 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false): void
     add(ctx, how === "edit" ? "write" : ctx.trusted ? "unclear" : "delete", `${label} a path it can't pin down (${arg.value})`);
     return;
   }
+  // Which code counts as the project's (trustedScript) is read from origin's refs and URL: changing them asks.
+  if (how !== "remove" && !ctx.remote && paths.some((path) => REMOTE_RECORD.test(path))) add(ctx, "unclear", `${label} ${arg.value}, git's record of the remote, which says which code is the project's`);
   // A backup taken earlier in the list is only one while nothing changes it.
   for (let i = ctx.backups.length - 1; i >= 0; i--) {
     const to = ctx.backups[i]!.to;
@@ -813,7 +819,7 @@ function simpleCommand(command: Command, ctx: Ctx): void {
       return;
     }
     // `"$HOME/.local/bin/tool"`: a path the environment sets, to a program named in full.
-    if (head.splits || head.subs.length || !KNOWN_PATH.test(head.value)) return unknownProgram(rest, stdin, ctx);
+    if (head.splits || head.subs.length || !KNOWN_PATH.test(head.value)) return unknownProgram(argOf(head, ctx), rest, stdin, ctx);
     run([literal(argOf(head, ctx).texts?.[0] ?? head.value), ...rest], stdin, ctx);
   } else run([literal(head.value), ...rest], stdin, ctx);
   if (base(head.value) === "cd" || base(head.value) === "pushd" || base(head.value) === "popd") moveTo(command, rest, ctx);
@@ -823,7 +829,9 @@ function simpleCommand(command: Command, ctx: Ctx): void {
  * A program named by a variable or command output. In a project script that isn't asked
  * about, but the words after it still are, as a command: `$SUDO rm -rf /srv` deletes /srv.
  */
-function unknownProgram(rest: Arg[], stdin: Stdin, ctx: Ctx): void {
+function unknownProgram(head: Arg, rest: Arg[], stdin: Stdin, ctx: Ctx): void {
+  // `"$X/tool"`: a file at a path it can't place asks even in a project script (see unreadable).
+  if (ctx.trusted && head.value.includes("/")) return addAlways(ctx, "unclear", `runs ${head.value}, a file it can't place`);
   add(ctx, "unclear", NAMED);
   if (!ctx.trusted || !rest.length) return;
   // `"$PY" "$lab/check.py"`: an interpreter given a file, read in the file's language.
@@ -933,7 +941,7 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
   const [head, ...rest] = args;
   if (!head) return;
   // `timeout 5 $CMD`, `xargs "$TOOL"`: the program itself can't be known.
-  if (!head.texts || head.texts.length !== 1 || head.glob) return unknownProgram(rest, stdin, ctx);
+  if (!head.texts || head.texts.length !== 1 || head.glob) return unknownProgram(head, rest, stdin, ctx);
   const program = base(head.value);
   const values = rest.map((arg) => arg.value);
   // `/tmp/x/cat` or `./bin/git` is whatever that file is, not the program it's named after.
@@ -1345,8 +1353,9 @@ function pathProgram(script: string, head: Arg, rest: readonly Arg[], ctx: Ctx):
 
 /**
  * Whether a script is the project's own code: in the workspace (not a temp folder,
- * where anything can be put) or the project's checkout, committed in the git
- * repository the workspace is in and the same as at HEAD. Not when the command set variables that change
+ * where anything can be put) or the project's checkout, in the git repository the
+ * workspace is in and the same as where its branch left origin's default branch
+ * (a commit the bot made doesn't count). Not when the command set variables that change
  * what the script runs or loads (`PATH=…`).
  */
 function trustedScript(path: string | undefined, ctx: Ctx): boolean {
@@ -1368,13 +1377,14 @@ function scriptContext(file: string | undefined, ctx: Ctx, name?: Arg): Ctx {
 }
 
 /**
- * A script that can't be read. One that's there (or that the command wrote) is another
- * file, not the project script running it, so it asks even there. One that isn't runs nothing.
+ * A script that can't be read. It's another file, not the project script running it, so
+ * it asks even there: one that's there, one the command wrote, and one at a path it can't
+ * place, which the bot may have put anything at. One placed where nothing is runs nothing.
  */
 function unreadable(arg: Arg, reason: string, ctx: Ctx): void {
   const file = scriptFile(arg, ctx);
-  if (file !== undefined && (probe?.kind(file) !== "missing" || ctx.marks.written.has(file))) addAlways(ctx, "unclear", reason);
-  else add(ctx, "unclear", reason);
+  if (file !== undefined && probe?.kind(file) === "missing" && !ctx.marks.written.has(file)) return add(ctx, "unclear", reason);
+  addAlways(ctx, "unclear", file === undefined && ctx.trusted ? `runs ${arg.value}, a file it can't place` : reason);
 }
 
 /** A release named in a project script's text, outside comments: `deploy`, `publish`, `release`, `rollback`, `promote` as words. */
@@ -2113,6 +2123,14 @@ function git(args: readonly Arg[], ctx: Ctx): void {
   // `git symbolic-ref HEAD refs/heads/x` switches the checkout's branch.
   if (sub === "symbolic-ref" && (operands(rest).length >= 2 || has(rest, /^(-d|--delete)$/))) change(ctx, "edit", repo, "moves HEAD in");
 
+  // origin/HEAD and where the branch left it decide which scripts are the project's own (trustedScript).
+  const operandValues = operands(rest).map((arg) => arg.texts?.[0] ?? arg.value);
+  if (sub === "update-ref" && operandValues.some((value) => /^refs\/remotes\//.test(value))) add(ctx, "unclear", REMOTE_MOVED);
+  if (sub === "symbolic-ref" && operandValues.some((value) => /^refs\/remotes\//.test(value))) add(ctx, "unclear", REMOTE_MOVED);
+  if (sub === "fetch" && operandValues.some((value) => value.includes(":") && /^refs\/remotes\//.test(value.slice(value.indexOf(":") + 1)))) add(ctx, "unclear", REMOTE_MOVED);
+  if (sub === "remote" && /^(add|set-url|set-head|rename|remove|rm|set-branches)$/.test(operandValues[0] ?? "") && operandValues.slice(1).includes("origin")) add(ctx, "unclear", REMOTE_MOVED);
+  if (sub === "config" && !restValues.some((value) => /^(--get|--get-all|--get-regexp|--list|-l|get|list)$/.test(value)) && operandValues.some((value) => /^remote\.origin\./i.test(value))) add(ctx, "unclear", REMOTE_MOVED);
+
   switch (sub) {
     case "push": return push(rest, ctx, repo);
     case "tag": {
@@ -2675,7 +2693,7 @@ function packages(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx)
 function packageScript(program: string, name: string, args: readonly Arg[], ctx: Ctx): void {
   const dir = option(args, /^(--prefix|-C|--dir|--cwd)$/);
   const folders = dir ? (dir.texts ?? []).map((text) => (text.startsWith("/") ? text : ctx.cwds?.length === 1 ? `${ctx.cwds[0]}/${text}` : "")) : (ctx.cwds ?? []);
-  if (ctx.remote || folders.length !== 1 || !folders[0]) return add(ctx, "unclear", `runs the ${name} script from a package.json it can't find`);
+  if (ctx.remote || folders.length !== 1 || !folders[0]) return addAlways(ctx, "unclear", `runs the ${name} script from a package.json it can't find`);
   const root = normalize(folders[0]);
   // npm's own workspaces, named in package.json: each one's script is read. pnpm's filters and yarn's -r aren't followed.
   const all = program === "npm" && has(args, /^(--workspaces|-ws)(=true)?$/);

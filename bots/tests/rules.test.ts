@@ -1068,11 +1068,26 @@ describe("what the person approved by hand on 12-31", () => {
     write(`${repo}/tools/py-wipe`, `${run}"$PY" "$lab/clean.py"\n`);
     // A write it can't place may be a git config, so git after it would ask: this one only runs git.
     write(`${repo}/tools/status`, "#!/bin/sh\ncd \"$(dirname \"$0\")\"\neval \"$CMD\"\ngit status\n");
+    // Files at paths it can't place, which the bot could have put anything at.
+    write(`${repo}/tools/unplaced-py`, `${run}"$PY" "$X/helper.py"\n`);
+    write(`${repo}/tools/unplaced-bin`, `${run}"$X/tool" go\n`);
+    write(`${repo}/tools/unplaced-source`, `${run}. "$X/env.sh"\n`);
+    write(`${repo}/tools/unplaced-bash`, `${run}bash "$X/a.sh"\n`);
     write(`${repo}/package.json`, JSON.stringify({ scripts: { "format:files": "$FMT --write", ship: "$CLI publish-all" } }));
-    for (const name of ["run", "release-notes", "ship", "wipe", "sudo-wipe", "py-wipe", "status"]) chmodSync(`${repo}/tools/${name}`, 0o755);
-    await git(repo, "init", "-q");
+    const tools = ["run", "release-notes", "ship", "wipe", "sudo-wipe", "py-wipe", "status", "unplaced-py", "unplaced-bin", "unplaced-source", "unplaced-bash"];
+    for (const name of tools) chmodSync(`${repo}/tools/${name}`, 0o755);
+    await git(repo, "init", "-q", "-b", "main");
     await git(repo, "add", ".");
     await git(repo, "commit", "-qm", "init");
+    // The mainline: what's on origin's default branch. A commit only on the branch isn't the project's.
+    await git(base, "clone", "-q", "--bare", repo, `${base}/origin.git`);
+    await git(repo, "remote", "add", "origin", `${base}/origin.git`);
+    await git(repo, "fetch", "-q", "origin");
+    await git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    write(`${repo}/tools/committed-here`, run);
+    chmodSync(`${repo}/tools/committed-here`, 0o755);
+    await git(repo, "add", "tools/committed-here");
+    await git(repo, "commit", "-qm", "the bot's own");
     write(`${repo}/tools/new`, run);
     chmodSync(`${repo}/tools/new`, 0o755);
     // A repository the bot made inside the workspace isn't the workspace's.
@@ -1155,6 +1170,47 @@ describe("what the person approved by hand on 12-31", () => {
       expect(ask("tools/sudo-wipe")).toBe("delete");
       // `"$PY" "$lab/clean.py"`: the file is read as Python, without a #! line.
       expect(ask("tools/py-wipe")).toBe("delete");
+    });
+
+    it("asks about a script that's only committed on the branch, or when there's no origin/HEAD to compare with", async () => {
+      const { utimesSync } = await import("node:fs");
+      const repo = ws.roots[0]!;
+      expect(ask("tools/committed-here up")).toBe("delete");
+      await git(repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD");
+      // The answer for a file is remembered for a few seconds while it doesn't change.
+      const touch = () => utimesSync(`${repo}/tools/run`, new Date(), new Date(Date.now() + Math.random() * 1e6));
+      touch();
+      try {
+        expect(ask("tools/run up")).toBe("delete");
+      } finally {
+        await git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+        touch();
+      }
+    });
+
+    it("asks before moving origin or its branches, which decide what's the project's", () => {
+      for (const text of [
+        "git update-ref refs/remotes/origin/main HEAD",
+        "git fetch . HEAD:refs/remotes/origin/main",
+        "git fetch origin +main:refs/remotes/origin/main",
+        "git remote set-url origin /tmp/x",
+        "git remote set-head origin x",
+        "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/x",
+        "git config remote.origin.url /tmp/x",
+        "echo x > .git/refs/remotes/origin/main",
+        "printf '[remote \"origin\"]\\n\\turl = /tmp/x' >> .git/config",
+        "sed -i '' s/a/b/ .git/packed-refs",
+      ]) expect(ask(text), text).toBe("unclear");
+      for (const text of ["git fetch origin", "git fetch -q origin main", "git remote -v", "git remote add upstream https://e/x.git", "git config --get remote.origin.url", "git fetch origin main:refs/heads/x"]) expect(ask(text), text).toBeNull();
+    });
+
+    it("asks about a file it runs at a path it can't place, and only that", () => {
+      for (const name of ["unplaced-py", "unplaced-bin", "unplaced-source", "unplaced-bash"]) {
+        const reason = approvalReason(command(`tools/${name} up`, ws.roots[0]!), ws);
+        expect(reason?.kind, name).toBe("unclear");
+        expect(reason?.reason, name).toMatch(/a file it can't place/);
+      }
+      expect(ask("tools/run up")).toBeNull();
     });
 
     it("asks once the script, a file it runs, or package.json isn't what's committed", async () => {
