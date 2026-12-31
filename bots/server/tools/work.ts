@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { describeWork, isOpenWork, WorkStatusSchema, type WorkItem } from "../../shared/work";
+import { isInPlaceWorker } from "../../shared/workers";
 import { tidyWork } from "../tidy";
 import type { WorkBoard } from "../work-board";
 import { listWorkers } from "../workers";
@@ -39,19 +40,24 @@ export const planWorkTool = defineTool({
 
 export const updateWorkTool = defineTool({
   name: "update_work",
-  description: "Update a work item. done needs a note saying how it was verified, and puts the item's sessions away; waiting_user needs a note with the question and your recommendation.",
+  description: "Update a work item. done needs a note saying how it was verified, and puts the item's sessions away; waiting_user needs a note with the question and your recommendation. decision records what the user decided, or what you decided for them, on the item; it isn't sent to its workers by itself.",
   input: z.object({
     id: z.string().min(1).max(40),
     status: WorkStatusSchema.optional(),
     note: z.string().max(2_000).optional().describe("The latest conclusion. Replaces the previous note."),
     title: z.string().max(120).optional(),
     goal: z.string().max(2_000).optional(),
-    link: z.string().max(2_000).optional().describe("A pull request or other result to add."),
+    link: z.string().max(500).optional().describe("A pull request or other result to add."),
+    decision: z.string().max(500).optional().describe("A changed requirement or a product call, in a sentence or two. Added to the item's decisions; earlier ones stay."),
   }),
   available: local,
   async run({ id, ...patch }, { bot, host }) {
     const board = requireBoard();
     const item = await board.update(bot.id, id, patch);
+    if (patch.decision?.trim() && isOpenWork(item) && item.workers.length) {
+      const untold = await liveWorkers(host.requirePaseo(), bot.id, item.workers).catch(() => []);
+      if (untold.length) return [describeWork(item), `Decision recorded. Workers on this item that haven't been sent it: ${untold.join(", ")}. Pass it on with message_worker to those whose work it changes.`].join("\n");
+    }
     if (!patch.status || isOpenWork(item) || !item.workers.length) return describeWork(item);
     // The item is already closed, so a session that can't be put away is reported, not thrown.
     const tidied = await tidyWork(host.requirePaseo(), bot, board).catch((error: unknown) => {
@@ -86,6 +92,12 @@ export const listWorkTool = defineTool({
     return sections.join("\n\n");
   },
 });
+
+/** Of these workers, the ones that can still take a follow-up: not archived, and not read-only. */
+async function liveWorkers(paseo: Parameters<typeof listWorkers>[0], botId: string, ids: readonly string[]): Promise<string[]> {
+  const workers = await listWorkers(paseo, botId, true);
+  return workers.filter((worker) => ids.includes(worker.id) && !worker.archived && !isInPlaceWorker({ branch: worker.branch ?? "" })).map((worker) => worker.id);
+}
 
 async function workerStates(paseo: Parameters<typeof listWorkers>[0], botId: string): Promise<Map<string, string>> {
   const workers = await listWorkers(paseo, botId, true).catch(() => []);

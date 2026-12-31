@@ -8,6 +8,17 @@ export const WORK_STATUSES = ["todo", "doing", "waiting_user", "review", "done",
 export const WorkStatusSchema = z.enum(WORK_STATUSES);
 export type WorkStatus = z.infer<typeof WorkStatusSchema>;
 
+/**
+ * A status change. Plain strings, not the enums: a later version that adds a status or a source
+ * must not make this one fail to read the board.
+ */
+export const WorkTransitionSchema = z.object({ at: z.string(), from: z.string().nullable(), to: z.string(), by: z.string() });
+export type WorkTransition = z.infer<typeof WorkTransitionSchema>;
+
+/** Something the user decided, or the bot decided for them: appended, never edited. */
+export const WorkDecisionSchema = z.object({ at: z.string(), text: z.string() });
+export type WorkDecision = z.infer<typeof WorkDecisionSchema>;
+
 export const WorkItemSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -20,6 +31,15 @@ export const WorkItemSchema = z.object({
   workers: z.array(z.string()).default([]),
   /** Pull requests and other results. */
   links: z.array(z.string()).default([]),
+  /** Status changes, oldest first; only the latest are kept. */
+  history: z.array(WorkTransitionSchema).default([]),
+  /** Decisions, oldest first; only the latest are kept. */
+  decisions: z.array(WorkDecisionSchema).default([]),
+  /**
+   * Per worker, the time up to which it has the item's decisions: when it started, or when it was last
+   * sent a follow-up. A decision after that is one it may not have heard about.
+   */
+  briefed: z.record(z.string(), z.string()).default({}),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -36,14 +56,31 @@ export function sortWork(items: readonly WorkItem[]): WorkItem[] {
   return [...items].sort((a, b) => ORDER[a.status] - ORDER[b.status] || b.updatedAt.localeCompare(a.updatedAt));
 }
 
-/** One line per item, for tools and prompts. */
-export function describeWork(item: WorkItem, workerState?: (id: string) => string | null): string {
+/** Decisions recorded after a worker was last briefed. None for a worker the item doesn't know the start of. */
+export function unseenDecisions(item: Pick<WorkItem, "decisions" | "briefed">, workerId: string): WorkDecision[] {
+  const since = item.briefed[workerId];
+  return since === undefined ? [] : item.decisions.filter((decision) => decision.at > since);
+}
+
+/** "12-31 15:02" from an ISO time, in the host's time zone. */
+export function shortTime(at: string): string {
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) return at.slice(0, 16);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** One line per item, for tools and prompts, with its latest decisions (3 unless told otherwise). */
+export function describeWork(item: WorkItem, workerState?: (id: string) => string | null, options: { decisions?: number } = {}): string {
   const parts = [`- [${item.status}] ${item.title} (id ${item.id})`];
   if (item.goal) parts.push(`goal: ${item.goal.slice(0, 300)}`);
   if (item.note) parts.push(`note: ${item.note.slice(0, 500)}`);
   if (item.workers.length) {
     parts.push(`workers: ${item.workers.map((id) => { const state = workerState?.(id); return state ? `${id} (${state})` : id; }).join(", ")}`);
   }
+  const count = options.decisions ?? 3;
+  const decisions = count > 0 ? item.decisions.slice(-count) : [];
+  if (decisions.length) parts.push(`decisions: ${decisions.map((decision) => `[${shortTime(decision.at)}] ${decision.text.slice(0, 200)}`).join("; ")}`);
   if (item.links.length) parts.push(`links: ${item.links.join(" ")}`);
   return parts.join(" | ").replace(/\s*\n\s*/g, " ");
 }
@@ -56,6 +93,7 @@ export const COORDINATION_PROMPT = [
   "- Edits to project files from this chat are refused automatically; that isn't the user saying no, so start a worker without asking. If the user explicitly wants a change made right here, call edit_here first.",
   "- If the user doesn't want a push or a pull request, say so in the task; the worker then stops at a local commit on its branch.",
   "- The work board is your record, not this chat's history, which gets shortened. Put each outcome on it with plan_work, pass work_id to start_worker, and keep it current with update_work. Read it with list_work before you report status or start something that may already be under way.",
+  "- When the user changes what they want, or you make a product call for them, record it on the item with update_work's decision, then pass it on with message_worker to each worker on the item whose work it changes. Workers started later with work_id get the item's goal and latest decisions in their first message, and a worker's report lists decisions it may not have been sent.",
   "- Don't ask for step-by-step approval. Decide what's reversible and inside the request yourself. Come back to the user for product or architecture choices, anything irreversible, or anything outside what they asked; then mark the item waiting_user with one concrete question and your recommendation, and carry on with the other items.",
   "- Before a write to production (changing remote config, a PUT/POST/DELETE against a production API, changing a database), put it on the board with plan_work, with how to roll it back.",
   "- Give a worker the outcome, the context it can't discover, and how to prove it works; not a list of steps.",

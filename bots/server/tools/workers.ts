@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { z } from "zod";
-import { cleanSessionTitle } from "../../shared/workers";
+import { cleanSessionTitle, workerContext } from "../../shared/workers";
+import { MAIN_MEMORY, memoryFilePath } from "../memory";
 import { formatBotPermissions, listBotPermissions } from "../bot-permissions";
 import { listWorkers, startWorker, workerSummary, type WorkerReports, type WorkerSummary } from "../workers";
 import type { PaseoApi } from "../paseo";
@@ -45,8 +46,10 @@ export const startWorkerTool = defineTool({
   available: local,
   async run(args, { bot, agentId, host }) {
     const board = currentWorkBoard();
-    if (args.work_id && board) await board.require(bot.id, args.work_id);
-    const started = await startWorker(host.requirePaseo(), bot, agentId, args);
+    const item = args.work_id && board ? await board.require(bot.id, args.work_id) : null;
+    const memory = memoryFilePath(bot.id, MAIN_MEMORY);
+    const context = item ? workerContext({ item, memoryPath: existsSync(memory) ? memory : null }) : undefined;
+    const started = await startWorker(host.requirePaseo(), bot, agentId, { ...args, context });
     // The worker is already running, so a board that can't be written is reported, not thrown.
     if (board && (args.work_id || args.mode !== "in_place")) {
       const target = args.work_id ? { workId: args.work_id } : { title: args.title?.trim() || cleanSessionTitle(args.task, bot.name).slice(0, 120), goal: args.task.slice(0, 500) };
@@ -136,7 +139,7 @@ export const messageWorkerTool = defineTool({
       const queued = await sendOrQueue(paseo, worker_id, worker.status === "running" || worker.status === "initializing", entry);
       if (queued) return queued;
       await paseo.agents.ref(worker_id).send(message);
-      await currentWorkBoard()?.resumed(bot.id, worker_id).catch((error: unknown) => console.error("paseo-bots: couldn't update the work board", error));
+      await currentWorkBoard()?.resumed(bot.id, worker_id, "message_worker").catch((error: unknown) => console.error("paseo-bots: couldn't update the work board", error));
       return `Sent to worker ${worker_id}. Its result will come to this chat.`;
     }
     const watch = workerReports ? await workerReports.watchOf(worker_id) : null;

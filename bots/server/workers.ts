@@ -30,6 +30,7 @@ import { pluginDataPath } from "./bot-home";
 import { atomicWrite, ensureRealDirectory, readRegularText } from "./files";
 import type { BotsHost } from "./host";
 import type { PaseoApi } from "./paseo";
+import { shortTime, unseenDecisions, type WorkDecision } from "../shared/work";
 import type { WorkBoard } from "./work-board";
 
 const run = promisify(execFile);
@@ -44,6 +45,17 @@ export function replyPart(reply: string, workerId: string, offset = 0): string {
 }
 const WATCH_RETENTION_MS = 14 * 86_400_000;
 
+/** For a report: decisions the worker may not have been sent, newest last. */
+function unseenLines(decisions: readonly WorkDecision[]): string[] {
+  if (!decisions.length) return [];
+  return [
+    "Decisions on this item since this worker started or was last sent a follow-up; it may not know them. If they change its work, pass them on with message_worker:",
+    "~~~decisions",
+    ...decisions.map((decision) => `- [${shortTime(decision.at)}] ${decision.text.replace(/\s*\n\s*/g, " ").replaceAll("~~~", "~ ~ ~")}`),
+    "~~~",
+  ];
+}
+
 export interface StartWorkerInput {
   repo?: string;
   task: string;
@@ -54,6 +66,8 @@ export interface StartWorkerInput {
   branch?: string;
   base?: string;
   provider?: string;
+  /** Background from the bot (workerContext), put between the task and the rules. */
+  context?: string;
 }
 
 export interface StartedWorker {
@@ -135,7 +149,7 @@ export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, inp
     config: await workerConfig(paseo, bot, provider, model),
     labels: { [WORKER_LABEL]: bot.id },
     metadata: { [WORKER_METADATA]: origin },
-    prompt: workerPrompt({ botName: bot.name, task, repo, branch, base, verifyCommand: resolved.repo?.verifyCommand }),
+    prompt: workerPrompt({ botName: bot.name, task, repo, branch, base, verifyCommand: resolved.repo?.verifyCommand, context: input.context }),
     title,
   });
   return { workerId: agent.id, workspaceId: workspace.id, branch, repo };
@@ -156,7 +170,7 @@ async function startInPlace(paseo: PaseoApi, bot: Bot, chatId: string, input: St
     config: await workerConfig(paseo, bot, provider, model),
     labels: { [WORKER_LABEL]: bot.id },
     metadata: { [WORKER_METADATA]: origin },
-    prompt: inPlacePrompt({ botName: bot.name, task: input.task, repo: input.repo }),
+    prompt: inPlacePrompt({ botName: bot.name, task: input.task, repo: input.repo, context: input.context }),
     title,
   });
   return { workerId: agent.id, workspaceId: workspace.id, branch: origin.branch, repo: input.repo };
@@ -581,7 +595,7 @@ export class WorkerReports {
         if (line.length) all[workerId] = line;
         else delete all[workerId];
         changed = true;
-        if (workerOrigin(agent.metadata)) await this.board?.resumed(next.botId, workerId).catch((error: unknown) => console.error("paseo-bots: couldn't update the work board", error));
+        if (workerOrigin(agent.metadata)) await this.board?.resumed(next.botId, workerId, "queued_follow_up", new Date(next.at).toISOString()).catch((error: unknown) => console.error("paseo-bots: couldn't update the work board", error));
       }
       if (changed) await atomicWrite(this.queuePath(), JSON.stringify(all));
     });
@@ -648,6 +662,7 @@ export class WorkerReports {
           `Your worker "${title}" (${event.agent.id}, branch ${origin.branch} of ${origin.repo}) ${outcome}.`,
           pr ? `Pull request: ${pr}` : "No pull request link in its reply yet.",
           ...(item ? [`Work item: ${item.title} (id ${item.id}, now ${item.status}).${item.goal ? ` Goal: ${item.goal.slice(0, 500).replaceAll("~~~", "~ ~ ~")}` : ""}`] : []),
+          ...(item && !isInPlaceWorker(workerMeta) ? unseenLines(unseenDecisions(item, event.agent.id)) : []),
           ...(body ? ["~~~worker-reply", body.replaceAll("~~~", "~ ~ ~"), "~~~"] : ["It ended without a written reply. If its work isn't finished, tell it how to go on; otherwise ask it for its conclusion."]),
           ...(waiting ? ["", `You queued ${waiting === 1 ? "a follow-up" : `${waiting} follow-ups`} for it; the next one is being sent now, so don't send it again. Its result comes in its next report.`] : []),
           "",
