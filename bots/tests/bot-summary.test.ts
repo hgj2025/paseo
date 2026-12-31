@@ -13,7 +13,7 @@ function session(id: string, patch: Partial<ManagedSessionSummary> = {}): Manage
 }
 
 function item(id: string, status: WorkStatus, updatedAt = "2026-12-29T07:00:00.000Z", workers: string[] = []): WorkItem {
-  return { id, title: `item ${id}`, goal: "", status, note: "", workers, links: [], createdAt: "2026-12-01T00:00:00.000Z", updatedAt };
+  return { id, title: `item ${id}`, goal: "", status, note: "", workers, links: [], history: [], decisions: [], briefed: {}, createdAt: "2026-12-01T00:00:00.000Z", updatedAt };
 }
 
 const quietMain: MainChatState = { activityAt: "2026-12-29T09:00:00.000Z", permission: null, errored: false };

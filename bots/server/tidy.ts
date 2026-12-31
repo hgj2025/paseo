@@ -5,6 +5,7 @@ import { isOpenWork } from "../shared/work";
 import { WORKER_LABEL, workerOrigin } from "../shared/workers";
 import type { BotsHost } from "./host";
 import type { PaseoApi } from "./paseo";
+import type { PullRequestWatch } from "./pr-watch";
 import type { WorkBoard } from "./work-board";
 
 // Puts finished work away: the sessions of closed work items are archived, and
@@ -67,8 +68,8 @@ export async function tidyWork(paseo: PaseoApi, bot: Bot, board: WorkBoard, merg
   return result;
 }
 
-/** Worktrees whose pull request was merged after the work was closed. */
-export async function tidyAll(host: BotsHost, board: WorkBoard): Promise<void> {
+/** Worktrees whose pull request was merged after the work was closed; and, with `prs`, what changed on open items' pull requests. */
+export async function tidyAll(host: BotsHost, board: WorkBoard, prs?: Pick<PullRequestWatch, "check">): Promise<void> {
   const paseo = host.paseo;
   if (!paseo) return;
   for (const bot of await host.bots()) {
@@ -78,5 +79,11 @@ export async function tidyAll(host: BotsHost, board: WorkBoard): Promise<void> {
       return { archived: [], removed: [] };
     });
     if (archived.length || removed.length) console.log(`paseo-bots: put away ${archived.length} finished session(s) and ${removed.length} merged worktree(s) of ${bot.name}`);
+    if (!prs) continue;
+    const looked = await prs.check(paseo, bot, board).catch((error: unknown) => {
+      console.error(`paseo-bots: couldn't look at the pull requests of ${bot.name}`, error);
+      return null;
+    });
+    if (looked?.checked) console.log(`paseo-bots: looked at ${looked.checked} pull request(s) of ${bot.name}; ${looked.changed} changed`);
   }
 }

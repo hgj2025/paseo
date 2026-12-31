@@ -73,7 +73,7 @@ export async function promptContext(bot: Bot, local: boolean, library: Library, 
 /** A chat still starts when the board can't be read; the bot's list_work then shows the error. */
 async function openWork(botId: string): Promise<string[]> {
   try {
-    return ((await currentWorkBoard()?.list(botId)) ?? []).slice(0, 30).map((item) => describeWork(item));
+    return ((await currentWorkBoard()?.list(botId)) ?? []).slice(0, 30).map((item) => describeWork(item, undefined, { decisions: 1 }));
   } catch (error) {
     console.error("paseo-bots: couldn't read a work board for a new chat", error);
     return [];

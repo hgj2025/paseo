@@ -47,6 +47,7 @@ import { EDIT_REFUSED, LOOKUPS_REFUSED } from "./shared/coordination";
 import { RUNAWAY_REFUSED, TurnMeter } from "./shared/runaway";
 import { readHandover } from "./server/handover";
 import { tidyAll } from "./server/tidy";
+import { PullRequestWatch } from "./server/pr-watch";
 import { WorkBoard } from "./server/work-board";
 import { TurnTelemetry } from "./server/telemetry";
 import { restoreBotModes } from "./server/mode-guard";
@@ -208,9 +209,14 @@ export default function contribute(server: PluginServerContext) {
   // Scripts redirected into a shell (`ssh host 'bash -s' < /abs/audit.sh`) are read and judged by what's in them.
   setScriptReader(readLocalScript);
   setPathProbe(fileProbe);
-  // Pull requests are often merged after the work was closed.
-  const tidyTimer = setInterval(() => { void tidyAll(host, board).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); }, 30 * 60_000);
+  // Pull requests are often merged after the work was closed, and change while their items are open.
+  const pullRequests = new PullRequestWatch(reports);
+  const tidy = () => { void tidyAll(host, board, pullRequests).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); };
+  const tidyTimer = setInterval(tidy, 30 * 60_000);
   tidyTimer.unref();
+  // A reload restarts the 30 minutes, so look once soon after starting too.
+  const firstTidy = setTimeout(tidy, 2 * 60_000);
+  firstTidy.unref();
   let lastReportRetry = 0;
   const retryReports = (force = false) => {
     if (!force && Date.now() - lastReportRetry < 5_000) return;
@@ -586,6 +592,7 @@ export default function contribute(server: PluginServerContext) {
     clearInterval(stewardTimer);
     clearInterval(reviewSweep);
     clearInterval(tidyTimer);
+    clearTimeout(firstTidy);
     setMainGuard(null);
     detachSteward();
     detachReports();

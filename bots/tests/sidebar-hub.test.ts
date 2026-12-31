@@ -17,7 +17,7 @@ function session(id: string, patch: Partial<ManagedSessionSummary> = {}): Manage
 }
 
 function item(id: string, status: WorkStatus, updatedAt: string): WorkItem {
-  return { id, title: id, goal: "", status, note: "", workers: [], links: [], createdAt: hoursAgo(1000), updatedAt };
+  return { id, title: id, goal: "", status, note: "", workers: [], links: [], history: [], decisions: [], briefed: {}, createdAt: hoursAgo(1000), updatedAt };
 }
 
 describe("child sessions under a bot", () => {
