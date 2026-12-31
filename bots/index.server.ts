@@ -39,7 +39,7 @@ import { setWorkBoard } from "./server/tools/work";
 import { setMainGuard } from "./server/tools/edit";
 import { MAIN_CHAT_LABEL } from "./shared/chat";
 import { MainGuard } from "./server/main-guard";
-import { ApprovalLog, describeRequest, scriptsField, sessionKind, type ApprovalDecision } from "./server/approval-log";
+import { type AiLogField, ApprovalLog, describeRequest, scriptsField, sessionKind, type ApprovalDecision } from "./server/approval-log";
 import { fileProbe, readLocalScript } from "./server/script-files";
 import { setPathProbe } from "./shared/effects";
 import { setScriptReader } from "./shared/shell-read-only";
@@ -51,7 +51,8 @@ import { WorkBoard } from "./server/work-board";
 import { TurnTelemetry } from "./server/telemetry";
 import { restoreBotModes } from "./server/mode-guard";
 import { PermissionWatchdog } from "./server/permission-watchdog";
-import { approvesRoutine, routineReason } from "./server/routine-approvals";
+import { approvesRoutine, routineReason, routineWorkspace } from "./server/routine-approvals";
+import { AiReviewer, paseoReviewRunner, reviewUnclear, sweepReviews, type UnclearVerdict } from "./server/ai-review";
 import { summarize } from "./shared/telemetry";
 import { workerOrigin } from "./shared/workers";
 import {
@@ -198,6 +199,12 @@ export default function contribute(server: PluginServerContext) {
   setMainGuard(guard);
   const meter = new TurnMeter();
   const approvals = new ApprovalLog();
+  const reviewer = new AiReviewer({ runner: paseoReviewRunner(() => host.paseo) });
+  // Reviewer agents a restart cut short are never archived by their own run.
+  const reviewSweep = setInterval(() => {
+    if (host.paseo) void sweepReviews(host.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't put old approval reviews away", error));
+  }, 10 * 60_000);
+  reviewSweep.unref();
   // Scripts redirected into a shell (`ssh host 'bash -s' < /abs/audit.sh`) are read and judged by what's in them.
   setScriptReader(readLocalScript);
   setPathProbe(fileProbe);
@@ -459,10 +466,10 @@ export default function contribute(server: PluginServerContext) {
     const worker = chat ? null : workerOrigin(agent.metadata);
     // Every decision about a bot's session goes to the approval log; writing it never waits.
     const loggedBotId = chat?.botId ?? worker?.botId ?? null;
-    const note = (decision: ApprovalDecision, by: string, reason: string | null = null, category?: Effect["kind"]) => {
+    const note = (decision: ApprovalDecision, by: string, reason: string | null = null, category?: Effect["kind"], ai?: AiLogField) => {
       if (!loggedBotId) return;
       try {
-        approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), ...scriptsField(subject), decision, decided_by: by, reason, ...(category ? { category } : {}), ...(request.id ? { requestId: request.id } : {}) });
+        approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), ...scriptsField(subject), decision, decided_by: by, reason, ...(category ? { category } : {}), ...(ai ? { ai } : {}), ...(request.id ? { requestId: request.id } : {}) });
       } catch (error) {
         console.error("paseo-bots: couldn't log a permission decision", error);
       }
@@ -516,8 +523,33 @@ export default function contribute(server: PluginServerContext) {
     // What needed the person, judged the way the session's approval was: a worker against its worktree, a routine run against its workspace, a chat against the bot's workspace.
     // A routine run against its own workspace, as approvesRoutine judged it.
     const routine = subject && chat && bot ? routineReason(bot, { cwd: agent.cwd, labels: chat.labels }, request, subject) : undefined;
-    const why = !subject ? null : origin && (await host.bot(origin.botId)) ? guard.workerReason(origin, agent, request, subject) : routine !== undefined ? routine : approvalReason(subject, mainWorkspace);
-    note("ask", verdict?.type === "ask" ? "main-guard" : "no-rule", subject ? (why?.reason ?? null) : "not a tool or command", why?.kind);
+    const asWorker = Boolean(origin && (await host.bot(origin.botId)));
+    const why = !subject ? null : asWorker ? guard.workerReason(origin!, agent, request, subject) : routine !== undefined ? routine : approvalReason(subject, mainWorkspace);
+    // A command the rules can't read goes to the reviewer model before the person; see server/ai-review.ts.
+    const review =
+      subject && (chat || asWorker)
+        ? await reviewUnclear(reviewer, {
+            sessionId: agent.id,
+            session: asWorker ? "worker" : sessionKind(chat ? chat.labels : null),
+            labels: chat ? chat.labels : null,
+            bot: bot ?? (origin ? await host.bot(origin.botId) : null),
+            request,
+            subject,
+            why,
+            guardAsked: verdict?.type === "ask",
+            // A worker in the project's own folder only looks, so its folder is protected rather than its workspace.
+            workspace: asWorker ? [...(agent.cwd === origin!.repo ? [] : [agent.cwd]), ...guard.scratch] : routine !== undefined && bot ? routineWorkspace(bot, agent.cwd) : (mainWorkspace?.roots ?? [agent.cwd]),
+            ...(asWorker && origin!.repo ? { protectedFolders: [origin!.repo] } : {}),
+          }).catch((error: unknown): UnclearVerdict => {
+            console.error("paseo-bots: the approval review failed", error);
+            return { allow: false };
+          })
+        : ({ allow: false } as UnclearVerdict);
+    if (review.allow) {
+      note("allow", "ai", review.reason, "unclear", review.ai);
+      return { type: "allow" } as unknown as void;
+    }
+    note("ask", verdict?.type === "ask" ? "main-guard" : "no-rule", subject ? (why?.reason ?? null) : "not a tool or command", why?.kind, review.ai);
     // Defer non-blocking observers so the daemon finishes adding the request to
     // pendingPermissions before stewards/watchdogs inspect it. Use the persistent
     // service client because hook-scoped `context.paseo` closes when the hook returns.
@@ -535,6 +567,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.addHook("agent.turn.after", async (event, context) => {
     guard.turnEnded(event.agent.id);
+    reviewer.turnEnded(event.agent.id);
     meter.turnEnded(event.agent.id);
     host.attach(context.paseo);
     await turnEnded(host, journal, scheduler, event).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn", error));
@@ -551,6 +584,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     clearInterval(stewardTimer);
+    clearInterval(reviewSweep);
     clearInterval(tidyTimer);
     setMainGuard(null);
     detachSteward();

@@ -44,6 +44,9 @@ export class MainGuard {
 
   constructor(private readonly paths = { data: pluginDataPath, home: homedir }) {}
 
+  /** The temp folders, which every session may change. */
+  get scratch(): readonly string[] { return SCRATCH; }
+
   /** The person agreed to let this chat edit until its turn ends. */
   allowEdits(chatId: string): void { this.editing.add(chatId); }
 

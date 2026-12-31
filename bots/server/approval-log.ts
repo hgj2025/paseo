@@ -36,6 +36,18 @@ export interface ApprovalEntry {
   scripts?: ScriptRead[];
   /** For a request left to the person: deleting outside the workspace, writing outside it (ASK_OUTSIDE_WRITES), a release, or a command that hides what it runs. */
   category?: "credential" | "delete" | "write" | "release" | "unclear";
+  /** The reviewer model's verdict on an `unclear` request: what it answered or why it wasn't asked. */
+  ai?: AiLogField;
+}
+
+export interface AiLogField {
+  model: string;
+  /** "allow" and "ask" are its answers; "error" a failure (timeout, bad answer); "skipped" that it wasn't asked. */
+  verdict: "allow" | "ask" | "error" | "skipped";
+  reason: string;
+  ms: number;
+  risks?: string[];
+  cached?: boolean;
 }
 
 export function sessionKind(labels: Record<string, string> | null): SessionKind {
@@ -107,7 +119,7 @@ export function scriptsField(subject: PermissionSubject | null): { scripts?: Scr
   return scripts.length ? { scripts } : {};
 }
 
-type Pending = Omit<ApprovalEntry, "time" | "decision" | "decided_by" | "reason" | "category">;
+type Pending = Omit<ApprovalEntry, "time" | "decision" | "decided_by" | "reason" | "category" | "ai">;
 
 export class ApprovalLog {
   private readonly pending = new Map<string, Pending>();
@@ -127,7 +139,7 @@ export class ApprovalLog {
       const line = `${JSON.stringify({ time, ...entry })}\n`;
       const dir = this.dir();
       if (entry.decision === "ask" && entry.requestId) {
-        const { decision: _decision, decided_by: _by, reason: _reason, category: _category, ...pending } = entry;
+        const { decision: _decision, decided_by: _by, reason: _reason, category: _category, ai: _ai, ...pending } = entry;
         this.pending.set(entry.requestId, pending);
         if (this.pending.size > PENDING_MAX) this.pending.delete(this.pending.keys().next().value!);
       }
