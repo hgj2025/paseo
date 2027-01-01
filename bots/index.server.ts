@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "./server/paseo";
 import { ensureBotHome, ensureBotsHome, migrateRenamedPluginData } from "./server/bot-home";
@@ -41,6 +42,7 @@ import { MAIN_CHAT_LABEL } from "./shared/chat";
 import { MainGuard, type ToolCall } from "./server/main-guard";
 import { type AiLogField, ApprovalLog, describeRequest, scriptsField, sessionKind, type ApprovalDecision } from "./server/approval-log";
 import { fileProbe, readLocalScript } from "./server/script-files";
+import { OwnScripts } from "./server/own-scripts";
 import { setPathProbe } from "./shared/effects";
 import { setScriptReader } from "./shared/shell-read-only";
 import { EDIT_REFUSED, LOOKUPS_REFUSED } from "./shared/coordination";
@@ -220,6 +222,8 @@ export default function contribute(server: PluginServerContext) {
   };
   const meter = new TurnMeter();
   const approvals = new ApprovalLog();
+  // Scripts a session made in the temp folders, which it may run as its own code; see server/own-scripts.ts.
+  const ownScripts = new OwnScripts();
   const reviewer = new AiReviewer({ runner: paseoReviewRunner(() => host.paseo) });
   // Reviewer agents a restart cut short are never archived by their own run.
   const reviewSweep = setInterval(() => {
@@ -494,13 +498,22 @@ export default function contribute(server: PluginServerContext) {
   // Irreversible requests never match a rule, so they always reach the person.
   server.addHook("agent.permission.before", async ({ agent, request }, context) => {
     host.attach(context.paseo);
-    const subject = permissionSubject(request, agent.cwd);
+    // Claude's shell stays in the folder a `cd` left it in; the request doesn't say which (see OwnScripts.folder).
+    const subject = permissionSubject(request, /^claude/.test(agent.provider ?? "") ? ownScripts.folder(agent.id, agent.cwd) : agent.cwd);
     const chat = subject ? await host.chatOf(agent.id) : null;
     const bot = chat ? await host.bot(chat.botId) : null;
     const worker = chat ? null : workerOrigin(agent.metadata);
     // Every decision about a bot's session goes to the approval log; writing it never waits.
     const loggedBotId = chat?.botId ?? worker?.botId ?? null;
+    // Every bot session (main chat, worker, routine run) judges its own temp scripts the same way.
+    if (subject && loggedBotId) {
+      ownScripts.settle(agent.id);
+      subject.owns = ownScripts.owns(agent.id);
+    }
+    const scripts = subject && loggedBotId ? ownScripts.plan(agent.id, request, subject, { roots: [agent.cwd], guarded: worker?.repo ? [worker.repo] : [], home: homedir() }) : null;
     const note = (decision: ApprovalDecision, by: string, reason: string | null = null, category?: Effect["kind"], ai?: AiLogField) => {
+      if (decision === "allow") ownScripts.allowed(scripts);
+      else if (decision === "ask") ownScripts.wait(request.id, scripts);
       if (!loggedBotId) return;
       try {
         approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), ...scriptsField(subject), decision, decided_by: by, reason, ...(category ? { category } : {}), ...(ai ? { ai } : {}), ...(request.id ? { requestId: request.id } : {}) });
@@ -598,6 +611,7 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.permission.after", async ({ requestId, resolution }) => {
     guard.answered(requestId, resolution.behavior === "allow");
     approvals.answered(requestId, resolution);
+    ownScripts.answered(requestId, resolution.behavior === "allow");
   });
   server.addHook("agent.turn.after", async (event, context) => {
     guard.turnEnded(event.agent.id);

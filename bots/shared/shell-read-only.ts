@@ -469,6 +469,14 @@ class Parser {
       }
       if (ch === '"') { this.double(word, started); started = true; continue; }
       if (ch === "`") throw new Unsafe();
+      // `$'a\nb'`: quoted text with C escapes, expanded by nothing.
+      if (ch === "$" && this.peek(1) === "'") {
+        const content = this.ansi();
+        word.quoted = true;
+        if (content) { if (!started) word.first = content[0]!; word.value += content; }
+        started = true;
+        continue;
+      }
       if (ch === "$") { this.dollar(word, false, started); started = true; continue; }
       const rest = this.text.slice(this.pos, this.pos + 4_096);
       // Globs, brace lists and `~` are expanded here before the program gets them.
@@ -482,6 +490,26 @@ class Parser {
       this.pos++;
     }
     return word;
+  }
+
+  /** The text of a `$'…'` string; escapes other than the plain ones aren't read. */
+  private ansi(): string {
+    this.pos += 2;
+    const simple: Record<string, string> = { n: "\n", t: "\t", r: "\r", a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" };
+    let out = "";
+    for (;;) {
+      const ch = this.peek();
+      if (ch === "") throw new Unsafe();
+      if (ch === "'") { this.pos++; return out; }
+      if (ch !== "\\") { out += ch; this.pos++; continue; }
+      const next = this.peek(1);
+      if (next in simple) { out += simple[next]!; this.pos += 2; continue; }
+      const hex = /^x([0-9a-fA-F]{1,2})/.exec(this.text.slice(this.pos + 1, this.pos + 4));
+      if (hex) { out += String.fromCharCode(Number.parseInt(hex[1]!, 16)); this.pos += 1 + hex[0].length; continue; }
+      const octal = /^[0-7]{1,3}/.exec(this.text.slice(this.pos + 1, this.pos + 4));
+      if (octal) { out += String.fromCharCode(Number.parseInt(octal[0], 8)); this.pos += 1 + octal[0].length; continue; }
+      throw new Unsafe();
+    }
   }
 
   private double(word: Word, started: boolean): void {
@@ -521,20 +549,24 @@ class Parser {
       if (!started && inDouble && variable) word.startVar = variable;
     };
     if (next === "(" && this.peek(2) === "(") {
-      // Arithmetic: a number, unless it hides a command substitution.
+      // Arithmetic: a number. A command substitution in it (`$(( $(cat n) + 1 ))`) runs, and is read like any other.
       let depth = 0;
-      let end = -1;
-      for (let i = this.pos + 3; i < this.text.length; i++) {
-        const ch = this.text[i]!;
-        if (ch === "`" || (ch === "$" && this.text[i + 1] === "(" && this.text[i + 2] !== "(")) throw new Unsafe();
+      this.pos += 3;
+      for (;;) {
+        const ch = this.peek();
+        if (ch === "" || ch === "`") throw new Unsafe();
+        if (ch === "$" && this.peek(1) === "(" && this.peek(2) !== "(") {
+          this.pos += 2;
+          word.subs.push(this.list(true));
+          continue;
+        }
+        this.pos++;
         if (ch === "(") depth++;
         else if (ch === ")") {
-          if (depth === 0) { if (this.text[i + 1] !== ")") throw new Unsafe(); end = i + 2; break; }
+          if (depth === 0) { if (this.peek() !== ")") throw new Unsafe(); this.pos++; break; }
           depth--;
         }
       }
-      if (end < 0) throw new Unsafe();
-      this.pos = end;
       expanded("$((…))", null);
       return;
     }

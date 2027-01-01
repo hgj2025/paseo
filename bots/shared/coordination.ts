@@ -24,7 +24,7 @@ export function runsFreely(modeId: string | null | undefined): boolean {
   return /bypass|full|yolo|dangerous/i.test(modeId ?? "");
 }
 
-interface EditRequest {
+export interface EditRequest {
   name?: string;
   title?: string | null;
   mcp?: { server?: string; tool?: string };
@@ -45,7 +45,7 @@ function editedPath(request: EditRequest): string | null {
 }
 
 /** What a patch tool does to each file it names. */
-interface FileChange {
+export interface FileChange {
   path: string;
   how: "edit" | "overwrite" | "remove";
 }
@@ -55,7 +55,7 @@ interface FileChange {
  * the files can't all be told. Codex sends the first file and the combined diff; a diff cut
  * short, or a request with no diff, may hide files.
  */
-function fileChanges(request: EditRequest): FileChange[] | "unknown" | null {
+export function fileChanges(request: EditRequest): FileChange[] | "unknown" | null {
   const detail = request.detail as { type?: unknown; filePath?: unknown; unifiedDiff?: unknown } | null | undefined;
   if (request.name === "CodexFileChange" || /^(apply_patch)$/i.test(request.name ?? "")) {
     if (detail?.type !== "edit" && detail?.type !== "write") return "unknown";

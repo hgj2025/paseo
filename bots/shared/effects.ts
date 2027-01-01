@@ -53,6 +53,34 @@ export interface Workspace {
   home?: string | null;
   /** Folders outside the roots that this chat leaves alone even when other writes outside go through: a worker's project checkout. */
   guarded?: readonly string[];
+  /**
+   * Whether a script in the temp folders (a real path) is one this session made and nobody changed since
+   * (server/own-scripts.ts): "copy" when it's a copy of the project's own code, "authored" when the session wrote it.
+   */
+  owns?: (path: string) => OwnedScript | null;
+}
+
+/** How a script in the temp folders came to be the session's: see Workspace.owns. */
+export type OwnedScript = "copy" | "authored";
+
+/**
+ * A script this command makes in the temp folders out of what it says or what this session already
+ * vouches for: `text` it writes out in full, `from` files it copies (the project's own code or the
+ * session's own scripts), or neither when what's written isn't known here (`git show`, `echo`).
+ */
+export interface ScriptCreation {
+  path: string;
+  text?: string;
+  from?: string[];
+}
+
+/** What a command writes, for server/own-scripts.ts: the scripts it makes, every path it writes, and whether it writes somewhere it can't place. */
+export interface CommandWrites {
+  made: ScriptCreation[];
+  written: string[];
+  unplaced: boolean;
+  /** The one folder the shell is in once the command is over, when that's known. */
+  cwd: string | null;
 }
 
 /** The file system, for the server: the client and the tests go by the words alone. */
@@ -109,6 +137,8 @@ const GIT_EXEC_KEYS = /^(core\.(pager|editor|fsmonitor|hookspath|sshcommand|askp
 const NUMBER_VARIABLE = /^(PPID|BASHPID|RANDOM|SRANDOM)$/;
 /** Stands in for one of those numbers until a path is placed; never in a real command. */
 const TEMP_MARK = "\u0001";
+/** Stands in for `$(basename …)` of something unknown: one name, never with a slash in it. Read only by locateTemp. */
+const NAME_MARK = "\u0002";
 /** A path below the temp folders here (or, on another machine, /tmp and /var/tmp) that a made-up number may name. */
 const TEMP_FOLDER = /^(\/private)?(\/tmp|\/var\/tmp|\/var\/folders\/[\w+-]+\/[\w+-]+\/T)(\/[^/]+)+\/?$/;
 const REMOTE_TEMP_FOLDER = /^\/(tmp|var\/tmp)(\/[^/]+)+\/?$/;
@@ -153,7 +183,7 @@ interface Ctx {
   links: { at: string[] | null };
   /** What earlier parts of the command did that later ones depend on: changed a git config. Shared with nested shells. */
   /** What earlier parts of the command did that changes how later ones read: git settings written, files written (real paths). */
-  marks: { gitConfig: boolean; written: Set<string>; env?: boolean };
+  marks: { gitConfig: boolean; written: Set<string>; env?: boolean; writes: string[]; unplaced: boolean; made: ScriptCreation[] };
   /** The command being judged, for the `&&` list it's in. */
   command?: Command;
   /** Full backups made earlier in an `&&` list (see noteBackup): what was copied, and where to. Shared by the whole command. */
@@ -161,27 +191,60 @@ interface Ctx {
   /**
    * Reading a script that's committed in the workspace's repository and unchanged (see trustedScript):
    * the project's own code, so what this can't read in it isn't asked about. Releases, deletes
-   * of paths it can place, and credentials still are.
+   * of paths it can place, and credentials still are. "authored": a script the session wrote in the temp
+   * folders (see ownScript), where only paths it can't place aren't asked about.
    */
-  trusted?: boolean;
+  trusted?: boolean | "authored";
   /** `GIT_DIR=… git …`: the variables set for this command only. */
   env?: Map<string, string[] | null>;
   /** The `&&`/`||` list running now and what its assignments leave behind once it's over. */
-  chain: { current: Chain | null; after: Map<string, { before: string[] | null | undefined; after: string[] | null }> };
+  chain: {
+    current: Chain | null;
+    after: Map<string, { before: string[] | null | undefined; after: string[] | null }>;
+    /** Every command of the list so far can't fail (`mkdir -p /tmp/x && cd /tmp/x && X=1`), so what comes next in it runs. */
+    sure?: boolean;
+    /** Where the list started, once a `cd` in it moved: the folder after the list, if that `cd` may not have run. */
+    cwds?: { before: string[] | null };
+  };
   out: Effect[];
 }
 
 /** What a shell command changes outside the workspace, run in `cwd`. */
 export function commandEffects(command: string, ws: Workspace, cwd: string | null): Effect[] {
-  const ctx: Ctx = { ws, remote: null, cwds: cwd ? [cwd] : null, depth: 0, files: new Map(), vars: new Map(), temps: new Map(), arms: new Map(), chain: { current: null, after: new Map() }, links: { at: [] }, marks: { gitConfig: false, written: new Set() }, backups: [], out: [] };
+  const ctx = startCtx(ws, cwd ? [cwd] : null);
   walk(command, ctx);
   return ctx.out;
+}
+
+/**
+ * The scripts a command makes in the temp folders (see ScriptCreation), and what else it writes.
+ * A script counts only when nothing else in the command writes it, a folder it's in, or a path
+ * this can't place, and the command makes no links.
+ */
+export function commandWrites(command: string, ws: Workspace, cwd: string | null): CommandWrites {
+  const ctx = startCtx(ws, cwd ? [cwd] : null);
+  walk(command, ctx);
+  const { writes, made, unplaced } = ctx.marks;
+  const clean = !unplaced && ctx.links.at?.length === 0;
+  const last = new Map<string, ScriptCreation>();
+  for (const creation of made) last.set(creation.path, creation);
+  const kept = [...last.values()].filter((creation) => {
+    if (!clean || writes.some((path) => path !== creation.path && withinFolder(path, creation.path))) return false;
+    if (writes.filter((path) => path === creation.path).length !== made.filter((other) => other.path === creation.path).length) return false;
+    // A copy only passes on what's vouched for: the project's own code, or a script of the session's that this command didn't touch.
+    return (creation.from ?? []).every((source) => !writes.some((path) => withinFolder(path, source)) && (isTempItem(source) ? Boolean(ctx.ws.owns?.(source)) : trustedScript(source, ctx) === true));
+  });
+  return { made: kept, written: [...new Set(writes)], unplaced, cwd: ctx.cwds?.length === 1 ? ctx.cwds[0]! : null };
+}
+
+function startCtx(ws: Workspace, cwds: string[] | null): Ctx {
+  return { ws, remote: null, cwds, depth: 0, files: new Map(), vars: new Map(), temps: new Map(), arms: new Map(), chain: { current: null, after: new Map() }, links: { at: [] }, marks: { gitConfig: false, written: new Set(), writes: [], unplaced: false, made: [] }, backups: [], out: [] };
 }
 
 /** Whether an absolute path, as written, may be written to inside the workspace (symlinks followed). */
 /** What writing a file does, as an editing tool would: "overwrite" replaces it (Write), "edit" changes it in place. */
 export function fileEdit(path: string, how: "overwrite" | "edit" | "remove", ws: Workspace): Effect[] {
-  const ctx: Ctx = { ws, remote: null, cwds: ["/"], depth: 0, files: new Map(), vars: new Map(), temps: new Map(), arms: new Map(), chain: { current: null, after: new Map() }, links: { at: [] }, marks: { gitConfig: false, written: new Set() }, backups: [], out: [] };
+  const ctx = startCtx(ws, ["/"]);
   change(ctx, how, literal(path), { overwrite: "writes over", edit: "edits", remove: "deletes" }[how]);
   return ctx.out;
 }
@@ -196,7 +259,7 @@ export function writesInside(path: string, ws: Workspace): boolean {
 }
 
 function add(ctx: Ctx, kind: EffectKind, reason: string): void {
-  if (kind === "unclear" && ctx.trusted) return;
+  if (kind === "unclear" && ctx.trusted && (ctx.trusted !== "authored" || UNPLACED.test(reason))) return;
   addAlways(ctx, kind, reason);
 }
 
@@ -212,6 +275,9 @@ function child(ctx: Ctx, patch: Partial<Ctx> = {}): Ctx {
 }
 
 /** `eval` or `source`: the text runs in this shell, so its assignments and `cd` stay. */
+/** What a script the session wrote is forgiven: a path it can't place. Running something built at run time still asks. */
+const UNPLACED = /\b(a path|files) it can't (pin down|name)\b/;
+
 function sameShell(text: string, ctx: Ctx, trusted = ctx.trusted): void {
   const inner = child(ctx, { vars: ctx.vars, temps: ctx.temps, trusted });
   walk(text, inner);
@@ -223,12 +289,21 @@ function walk(text: string, ctx: Ctx): void {
   const commands = parse(text);
   if (!commands) return fallback(text, ctx);
   for (const command of commands) {
-    if (command.chain !== ctx.chain.current) settleChain(ctx);
+    if (command.chain !== ctx.chain.current) {
+      settleChain(ctx);
+      ctx.chain.sure = true;
+    }
     ctx.chain.current = command.chain ?? null;
-    // Past an `||`, what the list assigned may not have happened.
-    if (command.orBefore) for (const [name, { after }] of ctx.chain.after) ctx.vars.set(name, after);
+    // Past an `||`, what the list assigned may not have happened, nor where it went.
+    if (command.orBefore) {
+      for (const [name, { after }] of ctx.chain.after) ctx.vars.set(name, after);
+      ctx.chain.sure = false;
+      if (ctx.chain.cwds) ctx.cwds = eitherFolder(ctx.chain.cwds.before, ctx.cwds);
+    }
+    const sure = Boolean(command.chain) && !command.closes && succeeds(command, ctx);
     if (command.closes) closeBlock(command, ctx);
     else simple(command, ctx);
+    if (command.chain) ctx.chain.sure = ctx.chain.sure && sure;
   }
   settleChain(ctx);
 }
@@ -248,6 +323,42 @@ function settleChain(ctx: Ctx): void {
   }
   ctx.chain.after.clear();
   ctx.chain.current = null;
+  const moved = ctx.chain.cwds;
+  ctx.chain.cwds = undefined;
+  if (moved) ctx.cwds = chain.background ? moved.before : ctx.chain.sure ? ctx.cwds : eitherFolder(moved.before, ctx.cwds);
+}
+
+function eitherFolder(a: string[] | null, b: string[] | null): string[] | null {
+  return a && b ? [...new Set([...a, ...b])] : null;
+}
+
+/**
+ * A command in an `&&` list that can't fail, so the rest of the list runs after it: an assignment
+ * of plain words, `mkdir -p` in the workspace, `rm -f` in the temp folders, and `cd` into a folder that's there or that the
+ * command made.
+ */
+function succeeds(command: Command, ctx: Ctx): boolean {
+  if (command.redirects.length || command.piped || command.pipes || [...command.assigns, ...command.words].some((word) => word.subs.length)) return false;
+  if (!command.words.length) return true;
+  const head = command.words[0]!;
+  if (!exact(head)) return false;
+  const args = command.words.slice(1).map((word) => argOf(word, ctx));
+  if (head.value === "true" || head.value === ":" || head.value === "echo") return true;
+  // `rm -rf /tmp/x/out`: with -f, a file that isn't there isn't an error.
+  if (head.value === "rm") {
+    const targets = args.filter((arg) => !arg.value.startsWith("-"));
+    return args.some((arg) => /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg.value)) && targets.length > 0 && targets.every((target) => !target.glob && (locate(target, ctx, "entry") ?? []).every((path) => isTempItem(path))) && targets.every((target) => locate(target, ctx, "entry") !== null);
+  }
+  if (head.value === "mkdir") {
+    const dirs = args.filter((arg) => !arg.value.startsWith("-"));
+    return args.some((arg) => /^-[a-z]*p[a-z]*$/.test(arg.value)) && dirs.length > 0 && dirs.every((dir) => !dir.glob && (locate(dir, ctx, "follow") ?? []).length === 1 && locate(dir, ctx, "follow")!.every((path) => inside(path, ctx, "write")));
+  }
+  if (head.value === "cd" || head.value === "pushd") {
+    if (args.length !== 1 || args[0]!.glob || ctx.remote || !probe) return false;
+    const paths = locate(args[0]!, ctx, "follow");
+    return paths?.length === 1 && (probe.kind(paths[0]!) === "dir" || ctx.marks.written.has(paths[0]!));
+  }
+  return false;
 }
 
 /** After an if/case: a variable every arm set (one of them always runs) has one of those values. */
@@ -300,7 +411,8 @@ function literal(value: string): Arg {
   return { value, texts: [value], glob: false };
 }
 
-function unknown(value = "$?"): Arg {
+/** A word whose value can't be known; shown in reasons as "worked out at run time" (not the shell's `$?`). */
+function unknown(value = "worked out at run time"): Arg {
   return { value, texts: null, glob: false };
 }
 
@@ -336,7 +448,7 @@ function substitutedTexts(word: Word, ctx: Ctx, numbers: boolean): string[] | nu
     if (!texts) return null;
     results = [...new Set(results.flatMap((result) => texts.map((text) => result + text)))];
     if (i < word.subs.length) {
-      const out = printed(word.subs[i]!, ctx);
+      const out = printed(word.subs[i]!, ctx) ?? (numbers && unknownName(word.subs[i]!) ? [NAME_MARK] : null);
       // Unquoted, what it prints is split at spaces and globbed.
       if (!out || out.some((text) => /[*?[\]]/.test(text) || (word.splits && /\s/.test(text)))) return null;
       results = [...new Set(results.flatMap((result) => out.map((text) => result + text)))];
@@ -525,6 +637,13 @@ function expandGlob(path: string, mode: "entry" | "follow"): string[] | null {
   return found;
 }
 
+/** `$(basename "$f")` of a word that can't be known: it prints one name. */
+function unknownName(commands: readonly Command[]): boolean {
+  const command = commands.length === 1 ? commands[0]! : null;
+  const head = command?.words[0];
+  return Boolean(command && head && exact(head) && head.value === "basename" && command.words.length === 2 && !command.assigns.length && !command.redirects.length && !command.piped && !command.pipes && !command.words[1]!.subs.length);
+}
+
 /** Where a word points: every place it can, or null when that can't be known. */
 function locate(arg: Arg, ctx: Ctx, mode: "entry" | "follow"): string[] | null {
   if (!arg.texts) return arg.temp && !arg.glob ? locateTemp(arg.temp, ctx) : null;
@@ -564,6 +683,21 @@ function locateTemp(texts: readonly string[], ctx: Ctx): string[] | null {
       const segments = absolute.split("/").filter((segment) => segment && segment !== ".");
       if (segments.includes("..")) return null;
       const path = `/${segments.join("/")}`;
+      const named = path.includes(NAME_MARK);
+      if (named) {
+        // `/tmp/x/t-$(basename "$f").txt`: a file named in the last part, next to other text, in a folder of the workspace.
+        const last = segments.at(-1)!;
+        if (ctx.remote || !probe || segments.slice(0, -1).some((segment) => segment.includes(NAME_MARK) || segment.includes(TEMP_MARK)) || !last.replaceAll(NAME_MARK, "").replaceAll(TEMP_MARK, "")) return null;
+        const folder = physical(`/${segments.slice(0, -1).join("/")}`, true);
+        if (!inside(`${folder}/_`, ctx, "write")) return null;
+        // What it could name that's there already mustn't be a link, which could point anywhere.
+        const pattern = new RegExp(`^${last.split(/[\u0001\u0002]/).map(escapeRegExp).join("[^/]*")}$`);
+        const entries = probe.list(folder);
+        if (entries === null && probe.kind(folder) !== "missing") return null;
+        if ((entries ?? []).some((name) => pattern.test(name) && probe!.real(`${folder}/${name}`) !== `${folder}/${name}`)) return null;
+        out.push(`${folder === "/" ? "" : folder}/${last.replaceAll(NAME_MARK, "0").replaceAll(TEMP_MARK, "0")}`);
+        continue;
+      }
       if (!(ctx.remote ? REMOTE_TEMP_FOLDER : TEMP_FOLDER).test(path.replaceAll(TEMP_MARK, "0"))) return null;
       if (ctx.remote) { out.push(path.replaceAll(TEMP_MARK, "0")); continue; }
       // The folders above the first made-up name as the file system has them; that name and below can't exist yet.
@@ -576,7 +710,7 @@ function locateTemp(texts: readonly string[], ctx: Ctx): string[] | null {
 }
 
 /** Credentials and login settings below a home folder: changing them is never a plain write. */
-const CREDENTIAL_IN_HOME = /^(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh)(\/|$)|^\.docker\/config\.json$|^\.netrc$|^\.paseo\/config\.json$/;
+const CREDENTIAL_IN_HOME = /^(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh)(\/|$)|^\.docker\/config\.json$|^\.netrc$|^\.paseo\/config\.json$|^\.codex\/(config\.toml|auth\.json)$/;
 /** The system's ssh and sudo settings. */
 const CREDENTIAL_SYSTEM = /^(\/private)?\/etc\/(ssh(\/|$)|sudoers[^/]*(\/|$))/;
 
@@ -586,6 +720,14 @@ function credentialPlace(path: string, ctx: Ctx): boolean {
   const other = /^\/home\/[^/]+(?=\/)/.exec(path)?.[0];
   if (other) homes.push(other);
   return homes.some((home) => path.startsWith(`${home}/`) && CREDENTIAL_IN_HOME.test(path.slice(home.length + 1)));
+}
+
+/** Where Paseo keeps the plugins it loads: changing one changes what the running daemon runs. */
+const PLUGIN_HOME = /^(\.local\/share\/paseo[^/]*|\.paseo)\/plugins(\/|$)/;
+
+function installedPlugin(path: string, ctx: Ctx): boolean {
+  const home = ctx.ws.home?.replace(/\/+$/, "");
+  return Boolean(home) && path.startsWith(`${home}/`) && PLUGIN_HOME.test(path.slice(home!.length + 1));
 }
 
 /** The credential or login setting a change reaches, by where it lands and by the word as written; null when none. */
@@ -639,10 +781,17 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false): void
   const paths = locate(arg, ctx, entry || how === "remove" || how === "move" ? "entry" : "follow");
   const label = what || { remove: "deletes", overwrite: "overwrites", replace: "copies over", edit: "changes", move: "moves" }[how];
   // `printf '[core]\n\tfsmonitor = x' >> .git/config`: git run later in the command runs what it says.
-  if (how !== "remove" && (!paths || paths.some((path) => GIT_SETTINGS_FILE.test(path)) || arg.texts?.some((text) => GIT_SETTINGS_FILE.test(text)))) ctx.marks.gitConfig = true;
-  if (how !== "remove" && how !== "move" && !ctx.remote) for (const path of paths ?? []) ctx.marks.written.add(path);
+  // In the project's own code a path it can't place is one more thing it can't read, not a git setting.
+  if (how !== "remove" && ((!paths && ctx.trusted !== true) || paths?.some((path) => GIT_SETTINGS_FILE.test(path)) || arg.texts?.some((text) => GIT_SETTINGS_FILE.test(text)))) ctx.marks.gitConfig = true;
+  if (how !== "remove" && how !== "move" && !ctx.remote) {
+    for (const path of paths ?? []) ctx.marks.written.add(path);
+    if (paths) ctx.marks.writes.push(...paths);
+    else ctx.marks.unplaced = true;
+  }
   const credential = credentialPath(arg, paths, ctx);
   if (credential) return add(ctx, "credential", `${label} ${credential}, which holds credentials or login settings`);
+  const plugin = ctx.remote ? undefined : paths?.find((path) => installedPlugin(path, ctx));
+  if (plugin) return addAlways(ctx, "release", `${label} ${plugin}, in a plugin the running daemon loads`);
   // `ln -s ~ /tmp/h && rm -rf /tmp/h/`: a link made in the same command can send any path anywhere.
   const links = ctx.links.at;
   if (links === null || (links.length && (!paths || paths.some((path) => links.some((link) => withinFolder(link, path)))))) {
@@ -741,6 +890,11 @@ function simpleCommand(command: Command, ctx: Ctx): void {
       ctx.chain.after.set(name, { before, after: null });
       continue;
     }
+    if (chain && !command.unconditional && !command.piped && !command.pipes && chain.base && ctx.chain.sure && !command.blocks?.length && !command.inFunction) {
+      // `cd /tmp/x && T=/a/tsx; $T …`: nothing before it in the list can fail, so it's set from here on.
+      ctx.vars.set(name, plain);
+      continue;
+    }
     if (chain && !command.unconditional && !command.piped && !command.pipes) {
       // `cd x && T=/a/tsx && $T …`: known for the rest of the list; after it, see settleChain.
       const before = ctx.vars.get(name);
@@ -798,6 +952,7 @@ function simpleCommand(command: Command, ctx: Ctx): void {
     const script = stdinScript(stdin, ctx);
     for (const redirect of command.redirects) if (redirect.op === ">" || redirect.op === ">|") rememberScript(argOf(redirect.target!, ctx), script, ctx);
   }
+  if (ctx.depth === 0 && !ctx.remote && !command.inFunction) noteMade(command, stdin, ctx);
   if (!exact(head)) {
     const ref = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))$/.exec(head.value);
     const values = ref && !head.subs.length ? ctx.vars.get((ref[1] ?? ref[2])!) : undefined;
@@ -849,8 +1004,17 @@ function moveTo(command: Command, args: readonly Arg[], ctx: Ctx): void {
   else if (!target) next = ctx.ws.home && !ctx.remote ? [ctx.ws.home] : null;
   else next = target.texts && !target.glob && ctx.cwds ? target.texts.flatMap((text) => ctx.cwds!.map((cwd) => joinPath(cwd, text)!)) : target.texts?.every((text) => text.startsWith("/")) ? target.texts.map(normalize) : null;
   // A cd that may not run (in a group, after && or ||) leaves either folder possible.
+  // In an `&&` list what comes after it runs only if it did; once the list is over, see settleChain.
+  const chain = command.chain;
+  // `cd /tmp/nope; rm -rf x`: a folder that isn't there leaves the shell where it was.
+  const missing = next && !ctx.remote && probe && next.some((path) => probe!.kind(physical(path, true)) !== "dir" && !ctx.marks.written.has(physical(path, true)));
   if (!next) ctx.cwds = null;
-  else if (command.unconditional) ctx.cwds = next;
+  else if (missing) ctx.cwds = ctx.cwds ? [...new Set([...ctx.cwds, ...next])] : null;
+  else if (command.unconditional && !chain?.background) ctx.cwds = next;
+  else if (chain && !command.orBefore && !command.piped && !command.pipes && !command.blocks?.length && !command.inFunction && (command.unconditional || chain.base)) {
+    ctx.chain.cwds ??= { before: ctx.cwds };
+    ctx.cwds = next;
+  }
   else ctx.cwds = ctx.cwds ? [...new Set([...ctx.cwds, ...next])] : null;
 }
 
@@ -869,6 +1033,41 @@ function stdinScript(stdin: Stdin, ctx: Ctx): string | null | undefined {
   const paths = locate(stdin.arg, ctx, "follow");
   if (!paths || paths.length !== 1) return null;
   return ctx.files.get(paths[0]!) ?? readScript(paths[0]!);
+}
+
+/**
+ * `cat > /tmp/x.py <<'EOF'`, `tee /tmp/x.sh <<EOF`, `git show HEAD~3:a.py > /tmp/a.py`, `echo … > /tmp/x.sh`,
+ * `cat a.py > /tmp/b.py`: a file in the temp folders this command writes out of what it says, its
+ * repository's history or the files it names. Nothing coming down a pipe, out of `$(…)` or from a download.
+ */
+function noteMade(command: Command, stdin: Stdin, ctx: Ctx): void {
+  const head = command.words[0]!;
+  if (!exact(head) || head.value.includes("/") || [...command.assigns, ...command.words].some((word) => word.subs.length)) return;
+  const program = head.value;
+  const args = command.words.slice(1).map((word) => argOf(word, ctx));
+  if (args.some((arg) => !arg.texts || arg.glob)) return;
+  const values = args.map((arg) => arg.texts![0]!);
+  let targets = command.redirects.filter((redirect) => redirect.op === ">" || redirect.op === ">|").map((redirect) => argOf(redirect.target!, ctx));
+  let content: Omit<ScriptCreation, "path"> | null = null;
+  if ((program === "cat" || program === "tee") && values.some((value) => value.startsWith("-"))) return;
+  if (program === "cat" && args.length) {
+    const from = args.map((arg) => locate(arg, ctx, "follow"));
+    if (from.every((paths) => paths?.length === 1)) content = { from: from.map((paths) => paths![0]!) };
+  } else if (program === "cat" || program === "tee") {
+    if (program === "tee") targets = args;
+    // A heredoc's text is what's written, with a newline after it; one the shell fills in isn't known here.
+    if (stdin.kind === "text" && stdin.text !== null) content = !stdin.expands || !/[$`\\]/.test(stdin.text) ? { text: stdin.text } : {};
+  } else if (program === "echo" || program === "printf") content = {};
+  else if (program === "git") {
+    const at = values[0] === "-C" ? 2 : 0;
+    const sub = values.slice(at);
+    if ((sub[0] === "show" && sub.length === 2 && !sub[1]!.startsWith("-")) || (sub[0] === "cat-file" && /^(-p|blob)$/.test(sub[1] ?? "") && sub.length === 3)) content = {};
+  }
+  if (!content) return;
+  for (const target of targets) {
+    const paths = target.glob ? null : locate(target, ctx, "follow");
+    if (paths?.length === 1 && isTempItem(paths[0]!)) ctx.marks.made.push({ path: paths[0]!, ...content });
+  }
 }
 
 /** A script named by argument: one this command wrote, or a local file the server reads; null when neither. */
@@ -1049,7 +1248,7 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
       if (script === null) return rest[0] ? unreadable(rest[0], `runs ${rest[0].value} in this shell, which it can't read`, ctx) : add(ctx, "unclear", "runs a file in this shell, which it can't read");
       const file = scriptFile(rest[0], ctx);
       const trusted = trustedScript(file, ctx);
-      if (trusted) projectRelease(rest[0]!, rest.slice(1), script, ctx);
+      if (trusted === true) projectRelease(rest[0]!, rest.slice(1), script, ctx);
       return sameShell(script, ctx, trusted);
     }
     case "bash": case "sh": case "zsh": case "dash": case "ksh": case "fish":
@@ -1086,7 +1285,10 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
     }
     case "touch": case "mkdir": case "mkfifo": case "mknod": case "chmod": case "chown": case "chgrp": case "chflags": case "xattr": case "setfacl": case "lchown": {
       const targets = operands(rest, /^-[mt]$|^--(mode|reference)$/);
+      // `mkdir -p /tmp/p && cp x /tmp/p/` or `chmod +x /tmp/x.sh`: no file's text changes.
+      const writes = ctx.marks.writes.length;
       for (const target of /^(chmod|chown|chgrp|chflags|lchown)$/.test(program) ? targets.slice(1) : targets) change(ctx, "edit", target);
+      if (/^(touch|mkdir|chmod)$/.test(program)) ctx.marks.writes.length = writes;
       return;
     }
     case "sed": case "gsed":
@@ -1274,6 +1476,8 @@ function other(head: Arg, rest: readonly Arg[], ctx: Ctx): void {
   if (DATA_ARGS.test(program) || KNOWN_PROGRAM.test(program)) return;
   // The project's own build and test tools, run in the workspace.
   if (PROJECT_TOOL.test(program) && inWorkspace(ctx)) return;
+  // `tsc --noEmit` only type-checks, wherever it is: a tsconfig runs nothing and, with no output, writes nothing.
+  if (/^(tsc|tsgo)$/.test(program) && !ctx.remote && has(rest, /^--noEmit$/) && !has(rest, /^(-b|--build|-w|--watch|--generateTrace|--listEmittedFiles)$/)) return;
   // The person-only guard (shared/person-only.ts) asks before a chat's first use of a signed-in browser.
   if (/^(ego-browser|agent-browser|browser-use)$/.test(program)) return;
   // A command the read-only check knows only reads, on its own (its redirects are judged here).
@@ -1342,10 +1546,10 @@ function pathProgram(script: string, head: Arg, rest: readonly Arg[], ctx: Ctx):
   const interpreter = shebang ? base(shebang[1] === "/usr/bin/env" || base(shebang[1]!) === "env" ? (shebang[2] ?? "") : shebang[1]!) : "sh";
   const file = scriptFile(head, ctx);
   const inner = scriptContext(file, ctx, head);
-  if (inner.trusted) projectRelease(head, rest, script, ctx);
+  if (inner.trusted === true) projectRelease(head, rest, script, ctx);
   if (/^(sh|bash|zsh|dash|ksh)$/.test(interpreter)) return walk(script, inner);
   if (/^python(3(\.\d+)?)?$/.test(interpreter)) return scriptInto(inner, "python", script, ctx.cwds, [head, ...rest], file);
-  if (/^(node|nodejs|tsx|bun|deno)$/.test(interpreter)) return scriptInto(inner, "javascript", script, ctx.cwds, undefined, file);
+  if (/^(node|nodejs|tsx|bun|deno)$/.test(interpreter)) return scriptInto(inner, "javascript", script, ctx.cwds, [head, ...rest], file);
   addAlways(ctx, "unclear", `runs ${head.value} with ${interpreter || "an interpreter it can't tell"}`);
 }
 
@@ -1358,15 +1562,34 @@ function pathProgram(script: string, head: Arg, rest: readonly Arg[], ctx: Ctx):
  * (a commit the bot made doesn't count). Not when the command set variables that change
  * what the script runs or loads (`PATH=…`).
  */
-function trustedScript(path: string | undefined, ctx: Ctx): boolean {
-  if (!path || ctx.remote || !probe?.committed || ctx.marks.env) return false;
+function trustedScript(path: string | undefined, ctx: Ctx): boolean | "authored" {
+  if (!path || ctx.remote || !probe || ctx.marks.env) return false;
   const real = physical(path, true);
-  if (isTempItem(real) || isTempItem(path)) return false;
+  if (isTempItem(real) || isTempItem(path)) return ownScript(real, ctx);
+  if (!probe.committed) return false;
   const roots = [...ctx.ws.roots, ...(ctx.ws.guarded ?? [])].map((root) => physical(root, true)).filter((root) => !isTempItem(`${root}/_`)).filter((root) => withinFolder(root, real));
   if (!roots.length) return false;
   // The workspace's own repository: one the bot made inside it (`git init sub`) doesn't count.
   const top = probe.committed(real);
   return top !== null && roots.some((root) => withinFolder(top, root));
+}
+
+/**
+ * A script in the temp folders counts like the project's own code when this session made it: written
+ * out in full earlier in this command (`cat > /tmp/x.py <<'EOF'`), or made by an earlier request and
+ * unchanged since (Workspace.owns). Not once the command writes it some other way, writes where it
+ * can't place, or makes a link.
+ */
+function ownScript(real: string, ctx: Ctx): boolean | "authored" {
+  if (!isTempItem(real) || ctx.marks.unplaced || ctx.links.at?.length !== 0) return false;
+  const writes = ctx.marks.writes.filter((path) => withinFolder(path, real));
+  if (!writes.length) {
+    const owned = ctx.ws.owns?.(real);
+    return owned === "copy" ? true : owned === "authored" ? "authored" : false;
+  }
+  const made = ctx.marks.made.filter((creation) => creation.path === real);
+  const text = made.at(-1)?.text;
+  return writes.every((path) => path === real) && writes.length === made.length && text !== undefined && ctx.files.get(real) === text ? "authored" : false;
 }
 
 /** Where a script's commands are read: trusted when it's the project's own code, whatever ran it; `$0` is its name as it was run. */
@@ -1479,7 +1702,7 @@ function shell(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx): v
     const script = namedScript(file, ctx);
     if (script === null) return unreadable(file, `runs ${file.value}, which it can't read`, ctx);
     const inner = scriptContext(scriptFile(file, ctx), ctx, file);
-    if (inner.trusted) projectRelease(file, args.slice(i + 1), script, ctx);
+    if (inner.trusted === true) projectRelease(file, args.slice(i + 1), script, ctx);
     return walk(script, inner);
   }
   const script = stdinScript(stdin, ctx);
@@ -1511,7 +1734,7 @@ function python(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
   if (script === undefined) return;
   if (script === null) return add(ctx, "unclear", "runs a Python script it can't read");
   const inner = file ? scriptContext(file, ctx) : ctx;
-  if (file && inner.trusted) projectRelease(args[i]!, args.slice(i + 1), script, ctx);
+  if (file && inner.trusted === true) projectRelease(args[i]!, args.slice(i + 1), script, ctx);
   scriptInto(inner, "python", script, ctx.cwds, argv, file);
   // Python looks for imports first in the script's folder, or for `-c` and stdin the current one; -I and -P don't.
   if (!values.slice(0, i).some((value) => /^-[a-zA-Z]*[IP]/.test(value))) localImports(script, file ? [file.replace(/\/[^/]*$/, "") || "/"] : ctx.cwds, ctx, 0);
@@ -1558,8 +1781,9 @@ function javascript(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
       if (script === null) return unreadable(args[at]!, `runs ${args[at]!.value}, which it can't read`, ctx);
       file = scriptFile(args[at], ctx);
       const inner = scriptContext(file, ctx);
-      if (inner.trusted) projectRelease(args[at]!, args.slice(at + 1), script, ctx);
-      return scriptInto(inner, "javascript", script, ctx.cwds, undefined, file);
+      if (inner.trusted === true) projectRelease(args[at]!, args.slice(at + 1), script, ctx);
+      // process.argv: node, the script, then the words after it.
+      return scriptInto(inner, "javascript", script, ctx.cwds, args.slice(at), file);
     }
   }
   if (script === undefined) return;
@@ -1698,13 +1922,23 @@ function copy(program: string, args: readonly Arg[], ctx: Ctx): void {
     const name = source.texts?.length === 1 && !source.glob ? base(source.texts[0]!.replace(/\/+$/, "")) : null;
     const target = !into ? destination : name ? mapPaths(destination, (text) => `${text.replace(/\/+$/, "")}/${name}`) : null;
     // A move renames onto the destination's own entry: `mv x zlink` replaces the link, not the file it points to.
-    if (target) change(ctx, replaces ? "replace" : "edit", target, program === "ln" ? "links over" : undefined, move);
-    else if (!destinationInside(destination, ctx)) add(ctx, !replaces ? "write" : ctx.trusted && !locate(destination, ctx, "follow") ? "unclear" : "delete", `${move ? "moves" : "copies"} files it can't name into ${destination.value}`);
+    if (target) {
+      change(ctx, replaces ? "replace" : "edit", target, program === "ln" ? "links over" : undefined, move);
+      if (/^(cp|gcp|install)$/.test(program) && !has(args, /^-[a-zA-Z]*[ls]|^--(link|symbolic-link)$/)) noteCopy(source, target, ctx);
+    } else if (!destinationInside(destination, ctx)) add(ctx, !replaces ? "write" : ctx.trusted && !locate(destination, ctx, "follow") ? "unclear" : "delete", `${move ? "moves" : "copies"} files it can't name into ${destination.value}`);
     if (program === "ln") {
       if (target) noteLink(target, ctx);
       else ctx.links.at = null;
     }
   }
+}
+
+/** `cp deploy/patrol.py /tmp/old/patrol.py`: one file copied into the temp folders (see commandWrites for which sources count). */
+function noteCopy(source: Arg, target: Arg, ctx: Ctx): void {
+  if (ctx.depth !== 0 || ctx.remote || !probe || ctx.command?.inFunction || source.glob || target.glob) return;
+  const from = locate(source, ctx, "follow");
+  const to = locate(target, ctx, "follow");
+  if (from?.length === 1 && to?.length === 1 && isTempItem(to[0]!) && probe.kind(from[0]!) === "file") ctx.marks.made.push({ path: to[0]!, from });
 }
 
 /** `ln -s ~ /tmp/h && rm -rf /tmp/h/`: a path through a link made earlier in the command goes wherever it points. */
@@ -1749,8 +1983,10 @@ function rsync(args: readonly Arg[], ctx: Ctx): void {
   if (has(args, /^--remove-(source|sent)-files$/)) for (const source of plain.slice(0, -1)) change(ctx, "move", source);
   if (REMOTE_PATH.test(destination.value) && sendsSecret(plain.slice(0, -1), ctx)) return add(ctx, "release", "sends a key or credential file to another machine");
   if (REMOTE_PATH.test(destination.value)) return add(ctx, deletes ? "delete" : "write", deletes ? "deletes files on another machine to match a copy" : "copies to another machine");
-  if (destinationInside(destination, ctx)) return;
   const at = locate(destination, ctx, "follow");
+  const plugin = at?.find((path) => installedPlugin(path, ctx));
+  if (plugin) return addAlways(ctx, "release", `copies into ${plugin}, a plugin the running daemon loads`);
+  if (destinationInside(destination, ctx)) return;
   if (!at && ctx.trusted) return add(ctx, "unclear", `copies into a path it can't pin down (${destination.value})`);
   // Deleting what a backup earlier in the list holds: judged as the copy it is.
   if (deletes && at?.length && at.every((path) => inside(path, ctx, "replace") || backedUp(path, ctx))) return change(ctx, "edit", destination, "copies into");
@@ -2758,6 +2994,9 @@ function workspaceFolders(root: string): string[] | null {
 
 function paseo(args: readonly Arg[], ctx: Ctx): void {
   const text = args.map((arg) => arg.value).join(" ");
+  // `paseo permit allow --help` only prints how it's used.
+  if (/^(permit\s+allow|agent\s+mode|terminal\s+send\S*)(\s+(--help|-h))+$/.test(text)) return;
+  if (/^plugin\s+(install|uninstall|add|remove|rm|enable|disable|update|upgrade|link)\b/.test(text)) return addAlways(ctx, "release", `changes which plugins the running daemon loads (paseo ${args.slice(0, 2).map((arg) => arg.value).join(" ")})`);
   if (/^(permit\s+allow|agent\s+mode|terminal\s+send\S*)\b/.test(text) || /--mode[\s=]+\S*(bypass|full|yolo|dangerous)/i.test(text)) return addAlways(ctx, "unclear", "lifts another session's approvals");
   if (/^((agent|workspace|schedule|host|project)\s+)?(kill|rm|delete|remove|archive|stop)\b/.test(text)) return add(ctx, "delete", `stops or removes something in Paseo (paseo ${args.slice(0, 2).map((arg) => arg.value).join(" ")})`);
   if (/^daemon\s+(restart|stop)\b/.test(text)) return add(ctx, "write", "restarts the Paseo daemon");

@@ -18,8 +18,8 @@ export type { Effect, EffectKind, Workspace };
 // requests are never approved by a rule and can't be saved as one.
 
 export type PermissionSubject =
-  | { kind: "command"; command: string; cwd: string }
-  | { kind: "tool"; tool: string; input: unknown; cwd: string };
+  | { kind: "command"; command: string; cwd: string; owns?: Workspace["owns"] }
+  | { kind: "tool"; tool: string; input: unknown; cwd: string; owns?: Workspace["owns"] };
 
 export type PermissionRule =
   | { id: string; kind: "command"; match: "exact" | "prefix"; command: string; cwd: string }
@@ -89,7 +89,8 @@ export function commandReason(command: string, cwd: string, workspace: Workspace
  * the request's own folder is it. Reading, secrets included, never needs the person.
  */
 export function approvalReason(subject: PermissionSubject, workspace?: Workspace, writes = approvalPolicy.askOutsideWrites): Effect | null {
-  const space = workspace ?? { roots: [subject.cwd] };
+  // The session's own scripts in the temp folders (server/own-scripts.ts), whichever workspace it's judged in.
+  const space = { ...(workspace ?? { roots: [subject.cwd] }), ...(subject.owns ? { owns: subject.owns } : {}) };
   if (subject.kind === "command") return commandReason(subject.command, subject.cwd, space, writes);
   const name = subject.tool.split(/__|\./).at(-1) ?? subject.tool;
   for (const [pattern, kind] of TOOL_KINDS) {

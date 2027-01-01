@@ -58,6 +58,12 @@ export function readLocalScript(path: string): string | null {
   }
 }
 
+/** The sha256 of what the checks last read at a path, when that was just now; null otherwise. */
+export function lastReadSha(path: string): string | null {
+  const read = reads.get(path);
+  return read && Date.now() - read.at < FRESH_MS ? read.sha256 : null;
+}
+
 /** The scripts read for a command's check: every word of it that, from `cwd`, names one just read. */
 export function scriptsReadFor(command: string, cwd: string): ScriptRead[] {
   const now = Date.now();

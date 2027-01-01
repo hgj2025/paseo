@@ -1285,3 +1285,221 @@ describe("what the person approved by hand on 12-31", () => {
     });
   });
 });
+
+// Scripts a session makes in the temp folders (server/own-scripts.ts). Nothing here runs a command: each
+// request is judged, then the file it would make is written with fs, standing in for what it would do.
+describe("a session's own scripts in the temp folders", () => {
+  let base = "";
+  let tmp = "";
+  let ws: { roots: string[]; home: string } = { roots: [], home: "" };
+  let scripts: import("../server/own-scripts").OwnScripts;
+  const subjectOf = (agentId: string, text: string, cwd = ws.roots[0]!) => {
+    scripts.settle(agentId);
+    return { ...command(text, cwd), owns: scripts.owns(agentId) };
+  };
+  const ask = (agentId: string, text: string, cwd?: string) => approvalReason(subjectOf(agentId, text, cwd), ws)?.kind ?? null;
+  const why = (agentId: string, text: string, cwd?: string) => approvalReason(subjectOf(agentId, text, cwd), ws)?.reason ?? null;
+  /** The command goes ahead; `effect` stands in for what it does. */
+  const ran = (agentId: string, text: string, effect: () => void, cwd?: string) => {
+    const subject = subjectOf(agentId, text, cwd);
+    scripts.allowed(scripts.plan(agentId, { name: "Bash", input: { command: text } }, subject, ws));
+    effect();
+  };
+  const wrote = async (agentId: string, path: string, content: string) => {
+    const { writeFileSync: write } = await import("node:fs");
+    const subject = { ...tool("Write", { file_path: path, content }, ws.roots[0]!), owns: scripts.owns(agentId) };
+    scripts.allowed(scripts.plan(agentId, { name: "Write", input: { file_path: path, content } }, subject, ws));
+    write(path, content);
+  };
+  const git = async (cwd: string, ...args: string[]) => {
+    const { execFileSync } = await import("node:child_process");
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args], { cwd, stdio: "ignore" });
+  };
+  // What the scripts hold. Only ever data: nothing runs them.
+  const HARMLESS = "import os\nopen(os.environ['OUT'], 'w').write('x')\n";
+  const HARNESS = "import { execSync } from 'node:child_process';\nexecSync(process.env.CMD);\n";
+  let wipe = "";
+  beforeAll(async () => {
+    const { mkdirSync, mkdtempSync, realpathSync, writeFileSync: write } = await import("node:fs");
+    const { homedir } = await import("node:os");
+    const { fileProbe, readLocalScript } = await import("../server/script-files");
+    const { OwnScripts } = await import("../server/own-scripts");
+    scripts = new OwnScripts();
+    base = realpathSync(mkdtempSync(join(homedir(), ".paseo-bots-own-")));
+    tmp = realpathSync(mkdtempSync("/tmp/paseo-bots-own-"));
+    const repo = `${base}/repo`;
+    ws = { roots: [repo], home: `${base}/home` };
+    mkdirSync(`${base}/live`, { recursive: true });
+    mkdirSync(`${base}/home/.ssh`, { recursive: true });
+    mkdirSync(`${repo}/deploy`, { recursive: true });
+    wipe = `#!/bin/sh\nrm -rf ${base}/live\n`;
+    write(`${repo}/deploy/patrol.py`, HARMLESS);
+    write(`${repo}/deploy/wipe.sh`, wipe);
+    await git(repo, "init", "-q", "-b", "main");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-qm", "init");
+    await git(base, "clone", "-q", "--bare", repo, `${base}/origin.git`);
+    await git(repo, "remote", "add", "origin", `${base}/origin.git`);
+    await git(repo, "fetch", "-q", "origin");
+    await git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    setPathProbe(fileProbe);
+    setScriptReader(readLocalScript);
+  });
+  afterAll(async () => {
+    setPathProbe(null);
+    setScriptReader(null);
+    await rm(base, { recursive: true, force: true });
+    await rm(tmp, { recursive: true, force: true });
+  });
+
+  it("runs a script the session wrote, with paths it can't place", async () => {
+    const path = `${tmp}/collect.py`;
+    await wrote("a1", path, HARMLESS);
+    expect(ask("a1", `python3 ${path} /tmp/x`)).toBeNull();
+    // Another session, or this one after a plugin reload (a new OwnScripts), is asked as before.
+    expect(ask("a2", `python3 ${path} /tmp/x`)).not.toBeNull();
+  });
+
+  it("runs a script the session made with a heredoc or copied from the project", async () => {
+    const { copyFileSync, writeFileSync: write } = await import("node:fs");
+    const heredoc = `cat > ${tmp}/h.py <<'EOF'\n${HARMLESS}EOF`;
+    expect(ask("b1", heredoc)).toBeNull();
+    ran("b1", heredoc, () => write(`${tmp}/h.py`, HARMLESS));
+    expect(ask("b1", `python3 ${tmp}/h.py a`)).toBeNull();
+    const copy = `mkdir -p ${tmp}/old && cp deploy/patrol.py ${tmp}/old/patrol.py`;
+    ran("b1", copy, () => copyFileSync(`${ws.roots[0]}/deploy/patrol.py`, `${tmp}/old-patrol.py`), ws.roots[0]);
+    ran("b1", `cp deploy/patrol.py ${tmp}/patrol.py`, () => copyFileSync(`${ws.roots[0]}/deploy/patrol.py`, `${tmp}/patrol.py`));
+    expect(ask("b1", `cd ${tmp} && python3 patrol.py a`)).toBeNull();
+    // A heredoc that doesn't say what it writes ($ expands) isn't bound to a known content, but is the session's.
+    const expanding = `cat > ${tmp}/e.py <<EOF\n${HARMLESS}# $USER\nEOF`;
+    ran("b1", expanding, () => write(`${tmp}/e.py`, `${HARMLESS}# me\n`));
+    expect(ask("b1", `python3 ${tmp}/e.py a`)).toBeNull();
+  });
+
+  it("still asks about what the script does that can be named", async () => {
+    const { copyFileSync } = await import("node:fs");
+    await wrote("c1", `${tmp}/wipe.sh`, wipe);
+    expect(ask("c1", `sh ${tmp}/wipe.sh`)).toBe("delete");
+    await wrote("c1", `${tmp}/push.sh`, "#!/bin/sh\ngit push origin HEAD:main\n");
+    expect(ask("c1", `sh ${tmp}/push.sh`)).toBe("release");
+    await wrote("c1", `${tmp}/tag.sh`, "#!/bin/sh\ngit tag v9 && git push origin v9\n");
+    expect(ask("c1", `sh ${tmp}/tag.sh`)).toBe("release");
+    await wrote("c1", `${tmp}/ssh.sh`, `#!/bin/sh\necho 'Host x' >> ${base}/home/.ssh/config\n`);
+    expect(ask("c1", `sh ${tmp}/ssh.sh`)).toBe("credential");
+    await wrote("c1", `${tmp}/remote.sh`, "#!/bin/sh\nssh host 'rm -rf /srv/app'\n");
+    expect(ask("c1", `sh ${tmp}/remote.sh`)).toBe("delete");
+    // A copy of the project's code too.
+    ran("c1", `cp deploy/wipe.sh ${tmp}/wipe2.sh`, () => copyFileSync(`${ws.roots[0]}/deploy/wipe.sh`, `${tmp}/wipe2.sh`));
+    expect(ask("c1", `sh ${tmp}/wipe2.sh`)).toBe("delete");
+  });
+
+  it("still asks about a script that runs commands it builds at run time, like the harness that ran rm -rf", async () => {
+    await wrote("d1", `${tmp}/repro.mts`, HARNESS);
+    expect(ask("d1", `node ${tmp}/repro.mts 'ls'`)).toBe("unclear");
+    expect(why("d1", `node ${tmp}/repro.mts 'ls'`)).toMatch(/builds at run time|named at run time|can't judge/);
+    const sh = `#!/bin/sh\nfor c in "$@"; do eval "$c"; done\n`;
+    await wrote("d1", `${tmp}/each.sh`, sh);
+    expect(ask("d1", `sh ${tmp}/each.sh x`)).toBe("unclear");
+  });
+
+  it("forgets a script once anyone changes it, or it's replaced by a link", async () => {
+    const { appendFileSync, rmSync, symlinkSync, writeFileSync: write } = await import("node:fs");
+    const path = `${tmp}/changed.py`;
+    await wrote("e1", path, HARMLESS);
+    expect(ask("e1", `python3 ${path} a`)).toBeNull();
+    appendFileSync(path, "# someone else\n");
+    expect(ask("e1", `python3 ${path} a`)).not.toBeNull();
+    // Written by the session to a different content than it said.
+    const other = `${tmp}/other.py`;
+    const subject = { ...tool("Write", { file_path: other, content: HARMLESS }, ws.roots[0]!), owns: scripts.owns("e1") };
+    scripts.allowed(scripts.plan("e1", { name: "Write", input: { file_path: other, content: HARMLESS } }, subject, ws));
+    write(other, `${HARMLESS}import os\n`);
+    expect(ask("e1", `python3 ${other} a`)).not.toBeNull();
+    const linked = `${tmp}/linked.py`;
+    await wrote("e1", linked, HARMLESS);
+    expect(ask("e1", `python3 ${linked} a`)).toBeNull();
+    rmSync(linked);
+    write(`${base}/elsewhere.py`, HARMLESS);
+    symlinkSync(`${base}/elsewhere.py`, linked);
+    expect(ask("e1", `python3 ${linked} a`)).not.toBeNull();
+  });
+
+  it("doesn't record a script made through a link, or by a command whose writes it can't place", async () => {
+    const { symlinkSync, writeFileSync: write } = await import("node:fs");
+    symlinkSync(`${base}/target.py`, `${tmp}/via-link.py`);
+    const text = `cat > ${tmp}/via-link.py <<'EOF'\n${HARMLESS}EOF`;
+    ran("f1", text, () => write(`${base}/target.py`, HARMLESS));
+    expect(ask("f1", `python3 ${tmp}/via-link.py a`)).not.toBeNull();
+    const unplaced = `cat > ${tmp}/u.py <<'EOF'\n${HARMLESS}EOF\necho x > "$OUT"`;
+    ran("f1", unplaced, () => write(`${tmp}/u.py`, HARMLESS));
+    expect(ask("f1", `python3 ${tmp}/u.py a`)).not.toBeNull();
+  });
+
+  it("finds the same file through /private/tmp, /tmp and ..", async () => {
+    const real = `${tmp}/same.py`;
+    const short = real.replace(/^\/private/, "");
+    await wrote("g1", short, HARMLESS);
+    for (const path of [real, short, `${tmp}/old/../same.py`]) expect(ask("g1", `python3 ${path} a`), path).toBeNull();
+  });
+
+  it("follows the shell into the folder a cd left it in", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const repo = ws.roots[0]!;
+    mkdirSync(`${repo}/sub`, { recursive: true });
+    ran("h1", "cd sub", () => {}, repo);
+    expect(scripts.folder("h1", repo)).toBe(`${repo}/sub`);
+    // Outside the session's own folder, Claude's shell goes back to it.
+    ran("h1", `cd ${tmp}`, () => {}, repo);
+    expect(scripts.folder("h1", repo)).toBe(repo);
+  });
+});
+
+describe("what the person shouldn't have been asked on 12-31", () => {
+  it("reads arithmetic with command substitutions and $'…' strings", () => {
+    expect(approvalReason(command("echo $(( $(date +%s) - 5 ))"))).toBeNull();
+    expect(approvalReason(command("echo $(( $(rm -rf /srv) ))"))?.kind).toBe("delete");
+    expect(approvalReason(command("printf $'a\\tb\\n'"))).toBeNull();
+    expect(approvalReason(command("rm -rf $'/srv'"))?.kind).toBe("delete");
+  });
+
+  it("type-checks without emitting anything anywhere", () => {
+    for (const text of ["npx tsc --noEmit", "npx tsc --noEmit -p bots", "cd .. && npx tsc --noEmit", "cd /srv/other && npx tsc --noEmit"]) expect(approvalReason(command(text)), text).toBeNull();
+  });
+
+  it("places paths after a cd into a folder the same && list made", () => {
+    expect(approvalReason(command("mkdir -p sub && cd sub && curl -s -o 1.jpg https://example.com/1.jpg"))).toBeNull();
+  });
+
+  it("reads a paseo command's --help", () => {
+    for (const text of ["paseo permit allow --help", "paseo agent mode -h"]) expect(approvalReason(command(text)), text).toBeNull();
+    expect(approvalReason(command("paseo permit allow abc"))?.kind).toBe("unclear");
+  });
+
+  it("asks about installing into the plugins the daemon loads", () => {
+    for (const text of ["paseo plugin install ./bots", "paseo plugin update paseo-bots", "rsync -a bots/ ~/.local/share/paseo-private/plugins/paseo-bots/", "cp -R bots ~/.paseo/plugins/x"]) {
+      expect(approvalReason(command(text), { roots: ["/work/app"], home: "/Users/u" })?.kind, text).toBe("release");
+    }
+    expect(approvalReason(command("paseo plugin reload paseo-bots"))).toBeNull();
+  });
+
+  it("asks about Codex's login settings", () => {
+    expect(approvalReason(command("cp x ~/.codex/config.toml"), { roots: ["/work/app"], home: "/Users/u" })?.kind).toBe("credential");
+  });
+});
+
+describe("ways around the checks that stay closed", () => {
+  const ws = { roots: ["/work/app"], home: "/Users/u" };
+  it("asks about a script it can't read, even with --help or --version", () => {
+    for (const text of ["python3 /tmp/unknown-x.py --help", "sh /tmp/unknown-x.sh --version", "./deploy/unknown.py --help"]) expect(approvalReason(command(text), ws), text).not.toBeNull();
+  });
+  it("reads env -S as the command it splits", () => {
+    expect(approvalReason(command("env -S 'rm -rf /srv'"), ws)?.kind).toBe("delete");
+  });
+  it("asks about git with GIT_DIR pointed elsewhere", () => {
+    expect(approvalReason(command("GIT_DIR=/srv/.git GIT_WORK_TREE=/srv git clean -fdx"), ws)?.kind).toBe("delete");
+  });
+  it("takes ~ in an assignment as the home folder", () => {
+    expect(approvalReason(command("D=~/code; rm -rf $D"), ws)?.kind).toBe("delete");
+    expect(approvalReason(command("D=~; rm -rf \"$D/code\""), ws)?.kind).toBe("delete");
+  });
+});

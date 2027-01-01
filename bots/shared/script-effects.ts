@@ -361,7 +361,24 @@ function variables(scope: Scope): Map<string, string[] | null> {
     : [/\b([A-Za-z_]\w*)\s*(\+|-|\*|\/|\||&|%)=/g, /\bfor\s+([\w, ]+?)\s+in\b/g, /\bas\s+([A-Za-z_]\w*)/g, /\blambda\s+([^:]*):/g, /^[ \t]*([\w, ]+,[\w ]*)=(?!=)/gm, /\(\s*([A-Za-z_]\w*)\s*:=/g, /\bglobal\s+([\w, ]+)/g];
   for (const pattern of others) for (const match of code.matchAll(pattern)) for (const name of match[1]!.split(/[,\s=:]+/)) if (/^[A-Za-z_$][\w$]*$/.test(name)) poison(name);
   if (scope.language === "python") parameters(scope);
+  else commandLine(scope);
   return vars;
+}
+
+/** `const [input, output] = process.argv.slice(2)`: words of the command line, when no other line gives those names a value. */
+function commandLine(scope: Scope): void {
+  const { code } = scope.source;
+  for (const match of code.matchAll(/^[ \t]*(?:const|let|var)\s*\[([^\]=.]*)\]\s*=\s*process\.argv\.slice\(\s*(\d+)\s*\)\s*(?:as\s+[^;\n]+)?;?[ \t]*$/gm)) {
+    const rest = code.slice(0, match.index) + code.slice(match.index + match[0].length);
+    match[1]!.split(",").forEach((part, i) => {
+      const name = part.trim();
+      if (!/^[A-Za-z_$][\w$]*$/.test(name)) return;
+      // Given a value anywhere else, it could be anything.
+      if (new RegExp(`(?<![\\w$.])${name.replace(/\$/g, "\\$")}\\s*(\\+|-|\\*|\\/|\\|\\||&&|\\?\\?)?=(?![=>])`).test(rest) || new RegExp(`[[{,(][^\\]\\})]*\\b${name.replace(/\$/g, "\\$")}\\b[^\\]\\})]*[\\]\\}]\\s*=(?!=)`).test(rest)) return;
+      const index = Number(match[2]) - 1 + i;
+      scope.vars.set(name, scope.host.argv?.[index] ?? null);
+    });
+  }
 }
 
 /**
