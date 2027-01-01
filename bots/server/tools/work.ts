@@ -2,11 +2,21 @@ import { z } from "zod";
 import { describeWork, isOpenWork, WorkStatusSchema, type WorkItem } from "../../shared/work";
 import { isInPlaceWorker } from "../../shared/workers";
 import { tidyWork } from "../tidy";
+import type { Pipeline } from "../pipeline";
 import type { WorkBoard } from "../work-board";
 import { listWorkers } from "../workers";
 import { defineTool, type ToolCaller } from "./mcp";
 
 let workBoard: WorkBoard | null = null;
+let pipeline: Pipeline | null = null;
+
+export function setPipeline(next: Pipeline | null): void {
+  pipeline = next;
+}
+
+export function currentPipeline(): Pipeline | null {
+  return pipeline;
+}
 
 export function setWorkBoard(next: WorkBoard | null): void {
   workBoard = next;
@@ -90,6 +100,22 @@ export const listWorkTool = defineTool({
       return all_bots ? `## ${entry.name} (id ${entry.id})\n${body}` : body;
     }));
     return sections.join("\n\n");
+  },
+});
+
+export const workStepTool = defineTool({
+  name: "work_step",
+  description: "Act on one branch in a work item's pipeline. submit: hand its committed work in for verification, when a stuck worker didn't. landed: say you landed it, once the user approved. drop: take a branch you gave up or replaced off the item. Approving a landing and skipping verification are the user's, on the work board.",
+  input: z.object({
+    work_id: z.string().min(1).max(40),
+    worker_id: z.string().min(1).max(200),
+    action: z.enum(["submit", "landed", "drop"]),
+    note: z.string().trim().min(1).max(300).describe("For landed, where it landed and what you checked; otherwise why."),
+  }),
+  available: local,
+  async run({ work_id, worker_id, action, note }, { bot, agentId, host }) {
+    if (!pipeline) throw new Error("The pipeline isn't available yet. Try again shortly.");
+    return pipeline.step(host.requirePaseo(), { botId: bot.id, chatId: agentId, workId: work_id, workerId: worker_id, action, note });
   },
 });
 

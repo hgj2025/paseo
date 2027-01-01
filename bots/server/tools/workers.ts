@@ -1,12 +1,14 @@
 import { existsSync } from "node:fs";
 import { z } from "zod";
 import { cleanSessionTitle, workerContext } from "../../shared/workers";
+import { isOpenLane, LANE_LIMITS } from "../../shared/pipeline";
 import { MAIN_MEMORY, memoryFilePath } from "../memory";
 import { formatBotPermissions, listBotPermissions } from "../bot-permissions";
 import { listWorkers, startWorker, workerSummary, type WorkerReports, type WorkerSummary } from "../workers";
 import type { PaseoApi } from "../paseo";
 import { defineTool, type ToolCaller } from "./mcp";
-import { currentWorkBoard } from "./work";
+import { startCommit } from "../lane-git";
+import { currentPipeline, currentWorkBoard } from "./work";
 
 // Coding work goes to workers: sessions in fresh git worktrees that push a
 // branch and open a pull request. Their results come back to the asking chat.
@@ -40,6 +42,7 @@ export const startWorkerTool = defineTool({
     branch: z.string().max(200).optional().describe("New branch name. Leave out to have one made from the task."),
     base: z.string().max(200).optional().describe("Branch to start from. Defaults to the base branch configured for this repository, else the repository's own."),
     work_id: z.string().max(40).optional().describe("The work item this is for. Leave out and a code change gets its own item."),
+    replaces: z.string().max(200).optional().describe("A worker on the same item whose branch this one takes over from; that branch is dropped."),
     provider: z.string().max(100).optional().describe("Agent provider for the worker, such as claude or codex. Defaults to yours."),
     mode: z.enum(["branch", "in_place"]).optional().describe("branch (default): a fresh worktree on a new branch, for code changes. in_place: the project's own folder, to investigate and report without changing anything."),
   }),
@@ -47,13 +50,17 @@ export const startWorkerTool = defineTool({
   async run(args, { bot, agentId, host }) {
     const board = currentWorkBoard();
     const item = args.work_id && board ? await board.require(bot.id, args.work_id) : null;
+    // Before anything starts: a worker the item has no room for would run untracked.
+    if (item && args.mode !== "in_place" && (item.lanes ?? []).filter((lane) => isOpenLane(lane) && lane.worker !== args.replaces).length >= LANE_LIMITS.open) throw new Error(`That item already has ${LANE_LIMITS.open} branches under way. Finish or drop one first, or use another item.`);
     const memory = memoryFilePath(bot.id, MAIN_MEMORY);
     const context = item ? workerContext({ item, memoryPath: existsSync(memory) ? memory : null }) : undefined;
     const started = await startWorker(host.requirePaseo(), bot, agentId, { ...args, context });
     // The worker is already running, so a board that can't be written is reported, not thrown.
     if (board && (args.work_id || args.mode !== "in_place")) {
       const target = args.work_id ? { workId: args.work_id } : { title: args.title?.trim() || cleanSessionTitle(args.task, bot.name).slice(0, 120), goal: args.task.slice(0, 500) };
-      await board.assign(bot.id, started.workerId, target).catch((error: unknown) => console.error("paseo-bots: couldn't put a worker on the work board", error));
+      const branch = args.mode === "in_place" ? undefined : { repo: started.repo, branch: started.branch, start: await startCommit(started.repo, started.base), ...(started.base ? { base: started.base } : {}), ...(args.replaces ? { replaces: args.replaces } : {}) };
+      if (branch) await remember(started.workerId, args.task);
+      await board.assign(bot.id, started.workerId, target, branch).catch((error: unknown) => console.error("paseo-bots: couldn't put a worker on the work board", error));
     }
     if (args.mode === "in_place") return `Started worker ${started.workerId} in ${started.repo}. Its findings will come to this chat when it finishes a turn.`;
     return `Started worker ${started.workerId} on branch ${started.branch} of ${started.repo}. Its result will come to this chat when it finishes a turn; you don't need to wait for it. The user can open it in Paseo to follow along.`;
@@ -107,6 +114,11 @@ export const checkWorkerTool = defineTool({
   },
 });
 
+/** Keeps what a worker was told for whoever checks its work. */
+async function remember(workerId: string, text: string): Promise<void> {
+  await currentPipeline()?.instructions.add(workerId, text).catch((error: unknown) => console.error("paseo-bots: couldn't keep a worker's instructions", error));
+}
+
 /**
  * A follow-up for a busy worker waits in line behind its turn; one sent now would steer or replace it.
  * Behind other queued follow-ups it waits too, so they arrive in order.
@@ -136,6 +148,7 @@ export const messageWorkerTool = defineTool({
         if (!existsSync(worker.cwd)) throw new Error("That worker's worktree is gone. Start a new one.");
         await (paseo.agents.ref(worker_id) as unknown as { unarchive(): Promise<void> }).unarchive();
       }
+      await remember(worker_id, message);
       const queued = await sendOrQueue(paseo, worker_id, worker.status === "running" || worker.status === "initializing", entry);
       if (queued) return queued;
       await paseo.agents.ref(worker_id).send(message);

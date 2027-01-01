@@ -12,6 +12,7 @@ import { serializeBoard, WORK_LIMITS, WorkBoard } from "../server/work-board";
 import { startWorker, WorkerReports } from "../server/workers";
 import { BOT_LABEL, promptSections } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
+import { newLane, LANE_LIMITS } from "../shared/pipeline";
 import { describeWork, unseenDecisions, type WorkItem } from "../shared/work";
 import { IN_PLACE_BRANCH, WORKER_LABEL, WORKER_METADATA, workerContext, workerPrompt } from "../shared/workers";
 import { fakeHost, makeBot } from "./helpers";
@@ -90,7 +91,7 @@ describe("work board", () => {
 });
 
 describe("workers on the board", () => {
-  it("follows an item from plan to worker report, and leaves done to the bot", async () => {
+  it("follows an item from plan to worker report, whose branch then moves with the pipeline", async () => {
     const f = fixture();
     await planWorkTool.run({ items: [{ title: "Login works", goal: "No 500s" }] }, f.caller());
     const [item] = await board.list("lead");
@@ -103,8 +104,8 @@ describe("workers on the board", () => {
       agent: { id: "worker-1", title: "Fix login", metadata: { [WORKER_METADATA]: { botId: "lead", chatId: "chat", branch: "b", repo } } },
       turnId: "t1", outcome: { kind: "completed" },
     }, f.paseo);
-    expect((await board.list("lead"))[0]).toMatchObject({ status: "review", links: ["https://github.com/a/b/pull/3"] });
-    expect(f.send.mock.calls[0]![0]).toContain(`Work item: Login works (id ${item!.id}, now review). Goal: No 500s`);
+    expect((await board.list("lead"))[0]).toMatchObject({ status: "doing", links: ["https://github.com/a/b/pull/3"], lanes: [{ worker: "worker-1", stage: "build" }] });
+    expect(f.send.mock.calls[0]![0]).toContain(`Work item: Login works (id ${item!.id}, now doing). Goal: No 500s`);
     await reports.stop();
   });
 
@@ -232,7 +233,7 @@ describe("what the board remembers", () => {
     const f = fixture();
     await planWorkTool.run({ items: [{ title: "Login" }] }, f.caller());
     const [item] = await board.list("lead");
-    await startWorkerTool.run({ task: "Fix login", work_id: item!.id }, f.caller());
+    await startWorkerTool.run({ task: "Fix login", work_id: item!.id, mode: "in_place" }, f.caller());
     await board.reported("lead", "worker-1", { pullRequest: null });
     await board.reported("lead", "worker-1", { pullRequest: null });
     await board.resumed("lead", "worker-1", "message_worker");
@@ -280,6 +281,13 @@ describe("what the board remembers", () => {
         history: Array.from({ length: L.history.open + 5 }, () => ({ at, from: "waiting_user", to: "waiting_user", by: "queued_follow_up" })),
         decisions: Array.from({ length: L.decisions.open + 5 }, () => ({ at, text: cjk(L.decisionChars) })),
         briefed: Object.fromEntries(workers.map((id) => [id, at])), createdAt: at, updatedAt: at,
+        lanes: Array.from({ length: LANE_LIMITS.open + LANE_LIMITS.closed }, (_, k) => ({
+          ...newLane({ worker: workers[k]!, repo: cjk(200), branch: cjk(200), base: cjk(200), start: "a".repeat(40) }, at),
+          stage: k < LANE_LIMITS.open ? "verify" : "done",
+          stuck: { kind: "question", text: cjk(LANE_LIMITS.stuckChars), at }, target: { sha: "a".repeat(40), patch: "b".repeat(40), files: 99 }, verifier: workers[0]!,
+          verdict: { result: "ISSUES", sha: "a".repeat(40), patch: "b".repeat(40), by: "model", summary: cjk(LANE_LIMITS.summaryChars), at, session: workers[0]! },
+          waived: { patch: "b".repeat(40), reason: cjk(300), at }, landed: { at, note: cjk(300) },
+        })),
       };
     };
     const items = [...Array.from({ length: L.open }, (_, n) => full(n, "waiting_user")), ...Array.from({ length: L.closed + 20 }, (_, n) => full(1_000 + n, "dropped"))];
@@ -297,7 +305,7 @@ describe("what the board remembers", () => {
     const padded = { ...big, note: "x".repeat(WORK_LIMITS.bytes - Buffer.byteLength(shell) - 200) };
     await old([padded]);
     const before = await readFile(path(), "utf8");
-    await expect(board.add("lead", [{ title: "One more", goal: "长".repeat(300) }])).rejects.toThrow(/Not saved: .* over the 8192 KB/);
+    await expect(board.add("lead", [{ title: "One more", goal: "长".repeat(300) }])).rejects.toThrow(/Not saved: .* over the 16384 KB/);
     expect(await readFile(path(), "utf8")).toBe(before);
     expect((await board.list("lead")).map((item) => item.id)).toEqual(["w-big"]);
     await board.update("lead", "w-big", { note: "short now" });
@@ -438,11 +446,11 @@ describe("how workers are told to verify and land", () => {
     expect(prompt).toContain("the CI result (passed, still failing after which fixes, or no CI)");
   });
 
-  it("has the bot review risky changes independently by default, in three grades, at most 3 rounds", () => {
+  it("leaves reviews to the pipeline, and approving a landing to the user", () => {
     const text = promptSections(makeBot({ cwd: "/code" }), { memory: "", memoryPath: null, recentWork: [], playbooks: [], skills: [], paseoTools: false, botTools: true, apps: [], openWork: [] }).find((section) => section.title === "Coordination")!.text;
-    expect(text).toContain("start a second worker with mode in_place on the first one's folder to review it independently, without being asked");
-    expect(text).toContain("important (a bug the change adds or makes worse), minor, or pre-existing");
-    expect(text).toContain("At most 3 rounds of review and fixes");
+    expect(text).toContain("don't start reviewers or relay findings yourself");
+    expect(text).toContain("Only the user can approve landing or skip verification");
+    expect(text).toContain("land exactly that commit");
     expect(text).toContain("It doesn't tell the worker or change the board");
   });
 });

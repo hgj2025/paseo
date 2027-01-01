@@ -3,7 +3,7 @@ import { Icon, Modal, SettingsAction, SettingsCard, SettingsRow, SettingsSection
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { newRepoId, remoteBotNote, type BotRepo } from "../../shared/bot";
-import { useBotHost, useHostWorkspaces } from "../data";
+import { useBotHost, useHostWorkspaces, useProviders } from "../data";
 import { MONO_FONT, MONO_PROPS, nativeTokens, useHover } from "../native";
 import { code, ui } from "../typography";
 import { useBotSettings } from "../useBotSettings";
@@ -13,6 +13,7 @@ import { Button, CardNote, InputField, SectionLink, SheetFooter, StatusBadge } f
 const MANAGED = "__managed__";
 const CUSTOM = "Custom";
 const FOLLOW_BOT_HOST = "";
+const OWN_MODEL = "";
 const ABSOLUTE_PATH = /^(\/|~(\/|$)|[A-Za-z]:[\\/]|\\\\)/;
 
 function folderBaseName(path: string): string {
@@ -410,9 +411,17 @@ function RepoEditorModal({
   const [role, setRole] = useState(initial?.role ?? "");
   const [verifyCommand, setVerifyCommand] = useState(initial?.verifyCommand ?? "");
   const [baseBranch, setBaseBranch] = useState(initial?.baseBranch ?? "");
+  const [verifyProvider, setVerifyProvider] = useState(initial?.verifyProvider ?? "");
 
   const effectiveHost = useBotHost(repoHostId || botHostId, localHost);
   const hostDirs = useHostWorkspaces(effectiveHost);
+  const providers = useProviders(effectiveHost);
+  const verifierOptions = [
+    { label: "Bot 自己的模型（新会话）", value: OWN_MODEL },
+    ...(providers.data ?? []).filter((entry) => entry.status === "ready").map((entry) => ({ label: entry.label ?? entry.provider, value: entry.provider })),
+  ];
+  // A provider that's away now, or a provider/model set by hand, stays as it is.
+  if (verifyProvider && !verifierOptions.some((option) => option.value === verifyProvider)) verifierOptions.push({ label: verifyProvider, value: verifyProvider });
 
   const dirOptions = useMemo(
     () =>
@@ -437,6 +446,7 @@ function RepoEditorModal({
       role: role.trim(),
       verifyCommand: verifyCommand.trim(),
       baseBranch: baseBranch.trim(),
+      ...(verifyProvider ? { verifyProvider } : {}),
     });
   };
 
@@ -508,6 +518,13 @@ function RepoEditorModal({
             initialValue={verifyCommand}
             placeholder="例如：npm run typecheck && npm run lint"
             onChangeText={setVerifyCommand}
+          />
+          <SettingsSelect
+            label="独立验收用谁"
+            hint="Worker 交出提交后，由另一个会话检查；换一家模型更容易发现问题，代码也会发给它"
+            value={verifyProvider || OWN_MODEL}
+            options={verifierOptions}
+            onValueChange={(next) => setVerifyProvider(next === OWN_MODEL ? "" : next)}
           />
         </SettingsCard>
         <View style={{ marginTop: 12 }}>

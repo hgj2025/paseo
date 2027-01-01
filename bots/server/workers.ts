@@ -13,6 +13,8 @@ import type { ManagedSessionSummary } from "../shared/rpc";
 import type { Stewardship } from "../shared/stewardship";
 import {
   IN_PLACE_BRANCH,
+  VERIFIER_METADATA,
+  VERIFIER_PROVIDER_METADATA,
   isInPlaceWorker,
   cleanSessionTitle,
   protectedBranch,
@@ -32,6 +34,7 @@ import { atomicWrite, ensureRealDirectory, readRegularText } from "./files";
 import type { BotsHost } from "./host";
 import type { PaseoApi } from "./paseo";
 import { shortTime, unseenDecisions, type WorkDecision } from "../shared/work";
+import type { Pipeline } from "./pipeline";
 import type { WorkBoard } from "./work-board";
 
 const run = promisify(execFile);
@@ -67,6 +70,8 @@ export interface StartWorkerInput {
   branch?: string;
   base?: string;
   provider?: string;
+  /** A worker on the same item whose branch this one takes over from. */
+  replaces?: string;
   /** Background from the bot (workerContext), put between the task and the rules. */
   context?: string;
 }
@@ -76,6 +81,8 @@ export interface StartedWorker {
   workspaceId: string;
   branch: string;
   repo: string;
+  /** The base it was asked to start from, when one was named. */
+  base?: string;
 }
 
 /**
@@ -153,7 +160,7 @@ export async function startWorker(paseo: PaseoApi, bot: Bot, chatId: string, inp
     prompt: workerPrompt({ botName: bot.name, task, repo, branch, base, verifyCommand: resolved.repo?.verifyCommand, context: input.context }),
     title,
   });
-  return { workerId: agent.id, workspaceId: workspace.id, branch, repo };
+  return { workerId: agent.id, workspaceId: workspace.id, branch, repo, ...(base ? { base } : {}) };
 }
 
 /** A worker in the project's folder itself: no worktree, no branch; it reports back like any worker. */
@@ -177,6 +184,35 @@ async function startInPlace(paseo: PaseoApi, bot: Bot, chatId: string, input: St
   return { workerId: agent.id, workspaceId: workspace.id, branch: origin.branch, repo: input.repo };
 }
 
+/**
+ * A session that checks a worker's change in its worktree, on the repository's verifying provider. When
+ * that provider can't start one, or `own` is set, the bot's own model does it in a session that hasn't seen the work.
+ */
+export async function startVerifier(paseo: PaseoApi, bot: Bot, input: { chatId: string; workerId: string; cwd: string; repo: string; title: string; prompt: string; key: string; own?: boolean }): Promise<{ id: string; by: string }> {
+  const wanted = input.own ? undefined : bot.repos.find((repo) => repo.path.trim() === input.repo)?.verifyProvider?.trim();
+  const workspace = await paseo.workspaces.open(input.cwd);
+  // The worktree is its workspace, as it is the author's, so builds and checks run without asking. The repository's own folder stays protected.
+  const origin: WorkerOrigin = { botId: bot.id, chatId: input.chatId, branch: IN_PLACE_BRANCH, repo: input.repo };
+  const start = async (spec: string | undefined) => {
+    const [provider = bot.provider, ...rest] = spec ? spec.split("/") : [bot.provider];
+    const model = rest.join("/") || (provider === bot.provider && bot.model ? bot.model : await resolveDefaultModel(paseo, provider));
+    const agent = await workspace.agents.create({
+      idempotencyKey: `bots-verify-${createHash("sha256").update(JSON.stringify([input.key, provider, model])).digest("hex")}`,
+      config: await workerConfig(paseo, bot, provider, model),
+      labels: { [WORKER_LABEL]: bot.id },
+      metadata: { [WORKER_METADATA]: origin, [VERIFIER_METADATA]: input.workerId, ...(spec ? { [VERIFIER_PROVIDER_METADATA]: spec } : {}) },
+      prompt: input.prompt,
+      title: `${bot.name}: ${input.title.slice(0, 80)}`,
+    });
+    return { id: agent.id, by: model };
+  };
+  if (!wanted) return start(undefined);
+  return start(wanted).catch((error: unknown) => {
+    console.error(`paseo-bots: couldn't start a verifier on ${wanted}; using the bot's own model`, error);
+    return start(undefined);
+  });
+}
+
 export interface WorkerSummary {
   id: string;
   title: string;
@@ -190,7 +226,7 @@ export interface WorkerSummary {
   archived: boolean;
 }
 
-async function lastReply(paseo: PaseoApi, agentId: string, turnId?: string | null): Promise<string> {
+export async function lastReply(paseo: PaseoApi, agentId: string, turnId?: string | null): Promise<string> {
   const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", projection: "projected", limit: 1, wholeTurns: true }).catch(() => null);
   const entries = (page?.entries ?? []).filter((entry) => !turnId || entry.turnId === turnId);
   const reply = [...entries].reverse().find(({ item }) => item.type === "assistant_message" && item.text.trim());
@@ -453,6 +489,8 @@ interface TurnEvent {
 export class WorkerReports {
   private readonly locks = new Map<string, Promise<unknown>>();
   private stopped = false;
+  /** Moves a worker's change on when a turn ends; set once at startup. */
+  pipeline: Pick<Pipeline, "turnEnded" | "turnStopped"> | null = null;
 
   constructor(private readonly host: BotsHost, private readonly directory = join(pluginDataPath(), "worker-reports"), private readonly board: WorkBoard | null = null) {}
 
@@ -629,7 +667,7 @@ export class WorkerReports {
   async finished(event: TurnEvent, paseo: PaseoApi): Promise<void> {
     if (this.stopped) return;
     // Someone stopped the worker: what was queued goes back to the chat instead of starting it again.
-    if (event.outcome.kind === "canceled") { await this.flushQueue(paseo, event.agent.id, "was stopped"); return; }
+    if (event.outcome.kind === "canceled") { await this.pipeline?.turnStopped(event.agent).catch((error: unknown) => console.error("paseo-bots: couldn't mark a stopped change", error)); await this.flushQueue(paseo, event.agent.id, "was stopped"); return; }
     const workerMeta = workerOrigin(event.agent.metadata);
     const origin = workerMeta ?? (await this.watchOf(event.agent.id));
     if (!origin) { await this.flushQueue(paseo, event.agent.id); return; }
@@ -642,13 +680,25 @@ export class WorkerReports {
     const identity = event.turnId ?? `at:${Date.now()}`;
     const id = createHash("sha256").update(JSON.stringify([event.agent.id, identity])).digest("hex");
     // Outside the lock, so a slow git can't hold up other reports; bounded by its own timeout.
-    const conflicts = workerMeta && !isInPlaceWorker(workerMeta) && !(await this.read(id).catch(() => null))
+    const conflicts = !this.pipeline && workerMeta && !isInPlaceWorker(workerMeta) && !(await this.read(id).catch(() => null))
       ? await this.conflictLines(paseo, workerMeta, event.agent.id).catch(() => [])
       : [];
     await this.exclusive(id, async () => {
       await this.ensure();
       const existing = await this.read(id);
       if (existing) { await this.deliver(existing, paseo); return; }
+      const step = this.pipeline && workerMeta
+        ? await this.pipeline.turnEnded({ agent: event.agent, botId: workerMeta.botId, chatId: workerMeta.chatId, reply, failed: event.outcome.kind === "failed" ? event.outcome.error.message : null, waiting }, paseo)
+        : null;
+      if (step?.quiet) {
+        // Nothing for the bot to decide. The record keeps a repeated event from moving the change twice.
+        const report: Report = { id, workerId: event.agent.id, chatId: origin.chatId, botId: origin.botId, createdAt: Date.now(), settled: true, text: "(handled by the pipeline)", ...(event.turnId ? { turnId: event.turnId } : {}) };
+        await atomicWrite(this.path(id), JSON.stringify(report));
+        if (archiveWorker) await this.archiveFinishedWorker(paseo, report).catch((error: unknown) => console.error(`paseo-bots: couldn't archive worker ${event.agent.id}`, error));
+        return;
+      }
+      // Once it has passed, its conflicts with the branches beside it decide the order they land in.
+      const clashes = step?.passed ? await this.conflictLines(paseo, { botId: origin.botId, chatId: origin.chatId, branch: step.passed.branch, repo: step.passed.repo }, step.passed.worker).catch(() => []) : conflicts;
       const outcome = event.outcome.kind === "failed" ? `stopped with an error: ${event.outcome.error.message.slice(0, 1000)}` : "finished a turn";
       const pr = pullRequestUrl(reply);
       const item = await this.board?.reported(origin.botId, event.agent.id, { pullRequest: pr }).catch((error: unknown) => {
@@ -668,11 +718,12 @@ export class WorkerReports {
           pr ? `Pull request: ${pr}` : "No pull request link in its reply yet.",
           ...(item ? [`Work item: ${item.title} (id ${item.id}, now ${item.status}).${item.goal ? ` Goal: ${item.goal.slice(0, 500).replaceAll("~~~", "~ ~ ~")}` : ""}`] : []),
           ...(item && !isInPlaceWorker(workerMeta) ? unseenLines(unseenDecisions(item, event.agent.id)) : []),
-          ...conflicts,
+          ...clashes,
+          ...(step?.lines ?? []),
           ...(body ? ["~~~worker-reply", body.replaceAll("~~~", "~ ~ ~"), "~~~"] : ["It ended without a written reply. If its work isn't finished, tell it how to go on; otherwise ask it for its conclusion."]),
           ...(waiting ? ["", `You queued ${waiting === 1 ? "a follow-up" : `${waiting} follow-ups`} for it; the next one is being sent now, so don't send it again. Its result comes in its next report.`] : []),
           "",
-          "Decide the next step: if the task isn't finished yet and the next step is clear (e.g. it asked whether to continue or tests failed with an obvious fix), advance it directly with message_worker / continue_session and briefly sync progress to the user here; otherwise check the evidence against the goal, update the work item with update_work, and give the user the outcome, key artifacts (like PR links), or the one decision you need.",
+          step?.lines.length ? "Do what the pipeline note above asks for, and keep what you tell the user to the outcome and what you need from them." : "Decide the next step: if the task isn't finished yet and the next step is clear (e.g. it asked whether to continue or tests failed with an obvious fix), advance it directly with message_worker / continue_session and briefly sync progress to the user here; otherwise check the evidence against the goal, update the work item with update_work, and give the user the outcome, key artifacts (like PR links), or the one decision you need.",
         ].join("\n"),
       };
       await atomicWrite(this.path(id), JSON.stringify(ReportSchema.parse(report)));

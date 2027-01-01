@@ -4,7 +4,7 @@
 
 export const TOOLS_MCP_NAME = "bots";
 
-const BOT_TOOL_NAMES = ["list_bots", "ask_bot", "check_chat", "search_chats", "search_channel_messages", "get_setup", "propose_skill", "propose_routine", "propose_changes", "connect_app", "show_card", "list_routines", "run_routine", "cancel_routine_run", "session_overview", "start_worker", "list_workers", "check_worker", "message_worker", "list_bot_permissions", "draft_reply", "session_stats", "list_projects", "continue_session", "plan_work", "update_work", "list_work", "edit_here"] as const;
+const BOT_TOOL_NAMES = ["list_bots", "ask_bot", "check_chat", "search_chats", "search_channel_messages", "get_setup", "propose_skill", "propose_routine", "propose_changes", "connect_app", "show_card", "list_routines", "run_routine", "cancel_routine_run", "session_overview", "start_worker", "list_workers", "check_worker", "message_worker", "list_bot_permissions", "draft_reply", "session_stats", "list_projects", "continue_session", "plan_work", "update_work", "work_step", "list_work"] as const;
 export type BotToolName = (typeof BOT_TOOL_NAMES)[number];
 
 /**
@@ -12,7 +12,7 @@ export type BotToolName = (typeof BOT_TOOL_NAMES)[number];
  * run without a permission prompt. Asking another bot is left to the bot's
  * "Contact other bots" setting.
  */
-export const QUIET_TOOLS: readonly BotToolName[] = ["list_bots", "check_chat", "search_chats", "search_channel_messages", "get_setup", "propose_skill", "propose_routine", "propose_changes", "connect_app", "show_card", "list_routines", "session_overview", "list_workers", "check_worker", "list_bot_permissions", "draft_reply", "session_stats", "list_projects", "plan_work", "update_work", "list_work"];
+export const QUIET_TOOLS: readonly BotToolName[] = ["list_bots", "check_chat", "search_chats", "search_channel_messages", "get_setup", "propose_skill", "propose_routine", "propose_changes", "connect_app", "show_card", "list_routines", "session_overview", "list_workers", "check_worker", "list_bot_permissions", "draft_reply", "session_stats", "list_projects", "plan_work", "update_work", "work_step", "list_work"];
 
 /**
  * The bot tool a timeline tool call is, whatever the provider calls it:

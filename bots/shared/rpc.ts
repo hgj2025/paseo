@@ -465,6 +465,20 @@ export const workListRpc = defineRpc({
   output: z.object({ items: z.array(WorkItemSchema) }),
 });
 
+/** The person's decision about one branch on a work item; `patch` is the change they were looking at. */
+export const workActRpc = defineRpc({
+  name: "bots.work.act",
+  input: z.object({
+    botId: BotId,
+    workId: z.string().min(1).max(40),
+    workerId: z.string().min(1).max(200),
+    action: z.enum(["approve", "return", "retry", "landed", "confirm", "broken", "waive", "drop"]),
+    text: z.string().max(5_000).optional(),
+    patch: z.string().max(100).optional(),
+  }),
+  output: z.object({ item: WorkItemSchema }),
+});
+
 /** All child sessions managed by this bot: workers, continued sessions, /bot handoffs and delegated bot chats. */
 export const managedSessionsRpc = defineRpc({
   name: "bots.managed-sessions.list",

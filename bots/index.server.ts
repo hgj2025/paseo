@@ -35,10 +35,10 @@ import { setDraftService } from "./server/tools/drafts";
 import { setTelemetry } from "./server/tools/stats";
 import { setSessionReports } from "./server/tools/projects";
 import { setWorkerReports } from "./server/tools/workers";
-import { setWorkBoard } from "./server/tools/work";
-import { setMainGuard } from "./server/tools/edit";
+import { setPipeline, setWorkBoard } from "./server/tools/work";
+import { Pipeline } from "./server/pipeline";
 import { MAIN_CHAT_LABEL } from "./shared/chat";
-import { MainGuard } from "./server/main-guard";
+import { MainGuard, type ToolCall } from "./server/main-guard";
 import { type AiLogField, ApprovalLog, describeRequest, scriptsField, sessionKind, type ApprovalDecision } from "./server/approval-log";
 import { fileProbe, readLocalScript } from "./server/script-files";
 import { setPathProbe } from "./shared/effects";
@@ -46,7 +46,7 @@ import { setScriptReader } from "./shared/shell-read-only";
 import { EDIT_REFUSED, LOOKUPS_REFUSED } from "./shared/coordination";
 import { RUNAWAY_REFUSED, TurnMeter } from "./shared/runaway";
 import { readHandover } from "./server/handover";
-import { tidyAll } from "./server/tidy";
+import { tidyAll, tidyWork } from "./server/tidy";
 import { PullRequestWatch } from "./server/pr-watch";
 import { WorkBoard } from "./server/work-board";
 import { TurnTelemetry } from "./server/telemetry";
@@ -68,6 +68,7 @@ import {
   importBotRpc,
   importTeamRpc,
   managedSessionsRpc,
+  workActRpc,
   workListRpc,
   memoryDeleteRpc,
   memoryJournalRpc,
@@ -196,8 +197,27 @@ export default function contribute(server: PluginServerContext) {
   const reports = new WorkerReports(host, undefined, board);
   setSessionReports(reports);
   setWorkerReports(reports);
+  const pipeline = new Pipeline(host, board, reports);
+  reports.pipeline = pipeline;
+  setPipeline(pipeline);
+  const sweepPipeline = (merged = false) => {
+    if (host.paseo) void pipeline.sweep(host.paseo, { merged }).catch((error: unknown) => console.error("paseo-bots: couldn't check on changes under way", error));
+  };
+  const pipelineTimer = setInterval(() => sweepPipeline(), 3 * 60_000);
+  pipelineTimer.unref();
   const guard = new MainGuard();
-  setMainGuard(guard);
+  /** Main chats told about editing the project, and when: undoing it may look like another edit. */
+  const strayed = new Map<string, number>();
+  const checkEdits = async (event: { agent: { id: string; cwd: string }; turnId: string | null }, paseo: NonNullable<typeof host.paseo>) => {
+    const chat = event.turnId ? await host.chatOf(event.agent.id) : null;
+    const bot = chat?.labels[MAIN_CHAT_LABEL] === "true" ? await host.bot(chat.botId) : null;
+    if (!chat || !bot || Date.now() - (strayed.get(event.agent.id) ?? 0) < 30 * 60_000) return;
+    const page = await paseo.agents.ref(event.agent.id).timeline.refetch({ direction: "tail", projection: "projected", limit: 1, wholeTurns: true });
+    const files = guard.strayEdits(bot, { cwd: event.agent.cwd, labels: chat.labels }, page.entries.filter((entry) => entry.turnId === event.turnId).map((entry) => entry.item as ToolCall));
+    if (!files.length) return;
+    strayed.set(event.agent.id, Date.now());
+    await reports.notice(paseo, bot.id, JSON.stringify(["stray-edit", event.agent.id, event.turnId]), `[Update from Paseo, not from your user.]\n\nThis chat changed project files itself:\n${files.slice(0, 20).map((file) => `- ${file}`).join("\n")}\n\nThat skips verification, so it doesn't count as done. Start a worker on a work item to make the change on its own branch; tell it which files hold the current version. Don't commit, land or undo anything here yourself. Tell the user what happened and that the files in place are unverified.`);
+  };
   const meter = new TurnMeter();
   const approvals = new ApprovalLog();
   const reviewer = new AiReviewer({ runner: paseoReviewRunner(() => host.paseo) });
@@ -211,7 +231,7 @@ export default function contribute(server: PluginServerContext) {
   setPathProbe(fileProbe);
   // Pull requests are often merged after the work was closed, and change while their items are open.
   const pullRequests = new PullRequestWatch(reports);
-  const tidy = () => { void tidyAll(host, board, pullRequests).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); };
+  const tidy = () => { sweepPipeline(true); void tidyAll(host, board, pullRequests).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); };
   const tidyTimer = setInterval(tidy, 30 * 60_000);
   tidyTimer.unref();
   // A reload restarts the 30 minutes, so look once soon after starting too.
@@ -418,6 +438,14 @@ export default function contribute(server: PluginServerContext) {
     return { workers: await listWorkers(context.paseo, botId) };
   });
   server.handle(workListRpc, async ({ botId }) => ({ items: await board.list(botId, true) }));
+  server.handle(workActRpc, async (input, context) => {
+    attach(context);
+    const paseo = host.requirePaseo();
+    const item = await pipeline.act(paseo, input);
+    const bot = item.status === "done" ? await host.bot(input.botId) : null;
+    if (bot) void tidyWork(paseo, bot, board).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error));
+    return { item };
+  });
   server.handle(managedSessionsRpc, async ({ botId }, context) => {
     attach(context);
     const bots = await host.bots();
@@ -582,6 +610,7 @@ export default function contribute(server: PluginServerContext) {
       return null;
     });
     await steward.onTurn(event, context.paseo, stats).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn for a steward", error));
+    await checkEdits(event, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't check a main chat's edits", error));
     // A worker's turn reports to the chat that started it; any finished turn may free a chat that has reports waiting.
     await reports.finished(event, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't report a worker's turn", error));
     await channels.onTurn(event, context.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't reply to a channel", error));
@@ -592,8 +621,9 @@ export default function contribute(server: PluginServerContext) {
     clearInterval(stewardTimer);
     clearInterval(reviewSweep);
     clearInterval(tidyTimer);
+    clearInterval(pipelineTimer);
+    setPipeline(null);
     clearTimeout(firstTidy);
-    setMainGuard(null);
     detachSteward();
     detachReports();
     detachModes();

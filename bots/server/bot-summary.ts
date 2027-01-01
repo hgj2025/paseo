@@ -1,7 +1,8 @@
 import { BOT_LABEL, type Bot } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
 import type { BotSummary, ManagedSessionSummary } from "../shared/rpc";
-import { isOpenWork, type WorkItem } from "../shared/work";
+import { slowestLane } from "../shared/pipeline";
+import { isOpenWork, workNeedsPerson, type WorkItem } from "../shared/work";
 import type { PaseoApi } from "./paseo";
 import type { WorkBoard } from "./work-board";
 
@@ -26,7 +27,13 @@ interface ActivityFields {
 }
 
 const isRunning = (status: string) => status === "running" || status === "initializing";
-const needsDecision = (item: Pick<WorkItem, "status">) => item.status === "waiting_user" || item.status === "review";
+/** What a waiting item wants from the person, in a few words. */
+function waitingFor(item: WorkItem): string {
+  const lane = slowestLane(item.lanes ?? []);
+  if (item.status === "waiting_user" || (!lane && item.status !== "review")) return "等你决定";
+  if (!lane) return "待核对";
+  return lane.stuck ? "卡住" : lane.stage === "land" ? "等你同意落地" : "等你复验";
+}
 const clip = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, SUMMARY_CHARS);
 
 function latest(values: readonly (string | null | undefined)[]): string | null {
@@ -73,7 +80,7 @@ export function summarizeBot(input: {
   const live = sessions.filter((session) => !session.archived);
   const open = work.filter(isOpenWork);
   const newest = (a: { updatedAt: string }, b: { updatedAt: string }) => b.updatedAt.localeCompare(a.updatedAt);
-  const waitingWork = open.filter(needsDecision).sort(newest);
+  const waitingWork = open.filter((item) => workNeedsPerson(item)).sort(newest);
   const approvals = live.filter((session) => session.waitingForPermission).sort(newest);
   const errors = live.filter((session) => !session.waitingForPermission && session.status === "error").length;
   const at = latest([main?.activityAt, ...sessions.map((session) => session.updatedAt)]);
@@ -85,7 +92,7 @@ export function summarizeBot(input: {
   const doing = open.filter((item) => item.status === "doing").sort(newest)[0];
   const running = live.filter((session) => isRunning(session.status)).sort(newest)[0];
   if (approval) text = `待批准：${approval.what}`;
-  else if (waiting) text = `${waiting.status === "review" ? "待验收" : "等你决定"}：${waiting.title}`;
+  else if (waiting) text = `${waitingFor(waiting)}：${waiting.title}`;
   else if (doing) text = `进行中：${doing.title}`;
   else if (running) text = `运行中：${running.workTitle || running.title}`;
 

@@ -1,9 +1,10 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChannelService, ChannelStore } from "../server/channels";
 import { BOT_LABEL } from "../shared/bot";
 import { CHANNEL_LABEL, channelInstructions, fillArgv, inboundText, incomingText, matchRoute, parseInbound, resolveTransport, RouteSchema, routesPrompt } from "../shared/channels";
@@ -191,7 +192,112 @@ describe("channel conversations", () => {
   });
 });
 
-const route = (patch: Record<string, unknown>) => RouteSchema.parse({ id: String(patch.name), enabled: true, action: "report", ...patch });
+/** A channel whose listener is a program in the test's own folder, started for real. */
+async function commandListener(name: string) {
+  const f = await fixture(name);
+  const folder = join(temporary, name, "bin");
+  await mkdir(folder, { recursive: true });
+  const program = join(folder, "listener");
+  const fields = { id: "id", thread: "thread", sender: "sender", text: "text" };
+  await f.store.save({ id: f.channel.id, name: "Command", botId: "lead", transport: { kind: "command", inbound: [program], fields, reply: [program] }, allowSenders: ["ou_me"], repos: [], instructions: "", enabled: true });
+  const children: ChildProcess[] = [];
+  const closes: Promise<void>[] = [];
+  const service = new ChannelService(f.host, f.store, f.startChat as never, join(temporary, name, "data-real"), f.replies, undefined, undefined, ([command, ...args], env) => {
+    const child = spawn(command!, args, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env } });
+    children.push(child);
+    closes.push(new Promise((resolve) => child.once("close", () => resolve())));
+    return child;
+  });
+  const closed = (index: number) => closes[index]!;
+  const install = async (script: string) => { await writeFile(program, `#!/bin/sh\n${script}\n`); await chmod(program, 0o755); };
+  return { ...f, service, program, children, closed, install };
+}
+
+describe("listener process", () => {
+  // Only timers are faked; the listener processes are real.
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it("reports a listener that can't start, retries once on the backoff, and listens again once it exists", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const f = await commandListener("missing-program");
+    await f.service.sync();
+    expect(f.children).toHaveLength(1);
+    await f.closed(0);
+    await vi.waitFor(() => expect(f.service.statusOf(f.channel.id)).toMatchObject({ running: false, error: expect.stringContaining("ENOENT") }));
+    expect(f.service.statusOf(f.channel.id).error).toContain(f.program);
+    expect(errors.mock.calls.some((call) => String(call[0]).includes("ENOENT"))).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await f.install(`printf '%s\\n' '{"id":"om_back","thread":"oc_1","sender":"ou_me","text":"back again"}'\nexec cat`);
+    vi.advanceTimersByTime(4_999);
+    expect(f.children).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    await vi.waitFor(() => expect(f.children).toHaveLength(2));
+    await vi.waitFor(() => expect(f.startChat).toHaveBeenCalledOnce());
+    expect(f.startChat.mock.calls[0]![1].prompt).toBe("back again");
+    expect(f.service.statusOf(f.channel.id)).toMatchObject({ running: true, error: null });
+    expect(vi.getTimerCount()).toBe(0);
+    await f.service.stop();
+    await f.closed(1);
+  });
+
+  it("keeps the backoff for a listener that exits after starting", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const f = await commandListener("exiting-program");
+    await f.install("echo 'listener broke' >&2\nexit 3");
+    await f.service.sync();
+    await f.closed(0);
+    await vi.waitFor(() => expect(f.service.statusOf(f.channel.id)).toEqual(expect.objectContaining({ running: false, error: "listener broke" })));
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(5_000);
+    await vi.waitFor(() => expect(f.children).toHaveLength(2));
+    await f.closed(1);
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+    vi.advanceTimersByTime(9_999);
+    expect(f.children).toHaveLength(2);
+    await f.service.stop();
+  });
+
+  it("drops a scheduled retry once the channel is turned off", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const f = await commandListener("disabled-retry");
+    await f.service.sync();
+    await f.closed(0);
+    await vi.waitFor(() => expect(f.service.statusOf(f.channel.id).running).toBe(false));
+    expect(vi.getTimerCount()).toBe(1);
+    const channel = (await f.store.get(f.channel.id))!;
+    await f.store.save({ id: channel.id, name: channel.name, botId: channel.botId, transport: channel.transport, allowSenders: channel.allowSenders, repos: channel.repos, instructions: channel.instructions, enabled: false });
+    await f.install("exec cat");
+    await f.service.sync();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(f.children).toHaveLength(1);
+    await f.service.stop();
+  });
+
+  it("drops a scheduled retry once the plugin stops", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const f = await commandListener("stopped-retry");
+    await f.install("exit 1");
+    await f.service.sync();
+    await f.closed(0);
+    await vi.waitFor(() => expect(f.service.statusOf(f.channel.id).running).toBe(false));
+    expect(vi.getTimerCount()).toBe(1);
+    await f.service.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(f.children).toHaveLength(1);
+  });
+});
+
+const route =(patch: Record<string, unknown>) => RouteSchema.parse({ id: String(patch.name), enabled: true, action: "report", ...patch });
 
 describe("routing rules", () => {
   const greeting = route({ name: "打招呼", keywords: ["你好", "在吗"], maxLength: 8, action: "reply", reply: "在的～" });

@@ -12,6 +12,11 @@ export const WORKER_LABEL = "paseo-bots.worker";
 /** Metadata on a worker: who asked. Lifecycle hooks carry metadata, not labels. */
 export const WORKER_METADATA = "paseo-bots.worker";
 
+/** Metadata on a session checking a worker's change: the worker. */
+export const VERIFIER_METADATA = "paseo-bots.verifier";
+/** Set on a verifier that runs on the repository's verifying provider, so the bot's own model can still take over. */
+export const VERIFIER_PROVIDER_METADATA = "paseo-bots.verifier-provider";
+
 export const WorkerOriginSchema = z.object({
   botId: z.string().min(1).max(200),
   chatId: z.string().min(1).max(200),
@@ -141,6 +146,7 @@ export function workerPrompt(input: { botName: string; task: string; repo: strin
     "3. Open a pull request if a forge CLI is available (for example `gh pr create --fill`); otherwise say the branch is ready.",
     `   Then wait for its CI: \`gh pr checks <url> --watch --fail-fast\`. If a check fails, read why (\`gh run view <run-id> --log-failed\`), fix it on this branch, push and wait again, at most ${CI_ROUNDS} rounds. If the pull request has no checks, say so.`,
     "4. End your reply with a concise summary: what changed, exact verification commands and outcomes, the CI result (passed, still failing after which fixes, or no CI), what you could not verify, and the pull request URL (or branch name).",
+    "5. Put one of these alone on the last line: `RESULT: DONE` when everything the task asks for is committed and your checks pass, which hands the commit to an independent verifier; or `RESULT: BLOCKED` when you need an answer or can't finish, with the question or reason above it.",
     "Never push to main or any other branch, never force-push, and never merge. If you hit a genuine product/architecture ambiguity or blocker, ask clearly and stop.",
   ].join("\n");
 }

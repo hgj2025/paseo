@@ -1,4 +1,4 @@
-import { botToolName, supportsToolGrants } from "./bot-tools";
+import { supportsToolGrants } from "./bot-tools";
 import type { Bot } from "./bot";
 import { approvalPolicy } from "./approval-policy";
 import { type Effect as PathEffect, fileEdit, realParent, type Workspace } from "./effects";
@@ -30,11 +30,6 @@ interface EditRequest {
   mcp?: { server?: string; tool?: string };
   detail?: unknown;
   input?: unknown;
-}
-
-/** Whether a request is the bot asking to change files itself; only the person answers that. */
-export function isDirectEditRequest(request: EditRequest): boolean {
-  return request.mcp?.tool === "edit_here" || botToolName(request.name ?? "") === "edit_here" || /\bedit_here\b/.test(`${request.name ?? ""} ${request.title ?? ""}`);
 }
 
 const EDIT_TOOLS = /^(edit|write|multiedit|notebookedit|apply_patch|create_file|edit_file|write_file)$/i;
@@ -327,7 +322,7 @@ export function explainsRefusals(provider: string): boolean {
   return supportsToolGrants(provider);
 }
 
-export const EDIT_REFUSED = "Not refused by the user: this is the main chat, which coordinates and doesn't change project files. Give the change to a worker with start_worker (or message_worker if one already has this task). Only if the user asked for the change to be made right here, call edit_here first.";
+export const EDIT_REFUSED = "Not refused by the user: this is the main chat, which coordinates and doesn't change project files. Give the change to a worker with start_worker (or message_worker if one already has this task). That holds for a one-line change and when the user asks for it right here: every change goes through the same build, verify, land and live steps.";
 export const LOOKUPS_REFUSED = `Not refused by the user: you've run ${LOOKUPS_PER_TURN} more commands in this turn, and their output stays in this chat for good. If you're still digging, hand the question to a worker with start_worker and mode in_place. If you're nearly done, run the command again; it will go through.`;
 
 /** Whether a main chat should be replaced before its next message. */

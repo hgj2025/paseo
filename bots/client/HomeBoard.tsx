@@ -10,28 +10,20 @@ import { automationRows } from "../shared/automations";
 import { localTimeZone } from "../shared/routines";
 import { channelListRpc, draftListRpc, routineStatusRpc, workersListRpc, workListRpc } from "../shared/rpc";
 import { chatBucket, relativeTime, sidebarTitle } from "../shared/sidebar";
-import type { WorkItem, WorkStatus } from "../shared/work";
-import { CLOSED_PREVIEW, groupWork, workItemTarget } from "../shared/work-groups";
+import type { WorkItem } from "../shared/work";
+import { CLOSED_PREVIEW, groupWork } from "../shared/work-groups";
 import type { BotChat } from "./chat-directory";
 import { useBotChats, useBotHost, type LocalHost } from "./data";
 import { errorText } from "./native";
-import { CardNote, PressableRow, RowText, StatusBadge, type BadgeVariant } from "./panel/controls";
+import { CardNote, PressableRow, RowText, StatusBadge } from "./panel/controls";
 import { ui } from "./typography";
+import { WorkRow } from "./WorkPipeline";
 
 // The parts of a bot's home that also sit in the main chat's side panel: what needs the
 // person, the grouped work board and the routines. The home and the panel read the same
 // query keys, so opening both doesn't poll twice.
 
 type Colors = PluginTheme["colors"];
-
-const WORK_BADGES: Record<WorkStatus, { label: string; variant: BadgeVariant }> = {
-  waiting_user: { label: "等你决定", variant: "warning" },
-  review: { label: "验收中", variant: "muted" },
-  doing: { label: "进行中", variant: "muted" },
-  todo: { label: "待开始", variant: "muted" },
-  done: { label: "完成", variant: "success" },
-  dropped: { label: "已放弃", variant: "muted" },
-};
 
 /** Why a chat needs the person, in one line. */
 function needReason(chat: BotChat): string {
@@ -69,7 +61,7 @@ export function useHomeBoard(bot: Bot, localHost: LocalHost) {
   const boardCount = workGroups.doing.length + workGroups.todo.length + workGroups.stale.length + workGroups.closed.length;
   const needCount = needs.length + workGroups.needsYou.length + pendingDrafts.length + waitingWorkers.length;
   const automations = automationRows(bot.routines, (id) => routineRecords.data?.routines[id]?.lastRunAt, routineRecords.data?.timeZone ?? localTimeZone(), new Date());
-  return { host, local, chats, all, needs, pendingDrafts, workers, workerList, waitingWorkers, work, workGroups, boardCount, needCount, automations };
+  return { botId: bot.id, host, local, chats, all, needs, pendingDrafts, workers, workerList, waitingWorkers, work, workGroups, boardCount, needCount, automations };
 }
 
 interface SectionProps {
@@ -85,42 +77,18 @@ interface OpenProps {
   onOpenMainChat?(): void;
 }
 
-function useOpenWorkItem({ onOpenAgent, onOpenMainChat }: OpenProps) {
-  return (item: WorkItem) => {
-    const target = workItemTarget(item);
-    if (target.kind === "agent" && onOpenAgent) onOpenAgent(target.id);
-    else onOpenMainChat?.();
-  };
-}
-
-/** Within its group the status is already said, so only mixed groups show a badge. */
-function WorkRow({ colors, item, badge = true, dense, onOpen }: { colors: Colors; item: WorkItem; badge?: boolean; dense?: boolean; onOpen(item: WorkItem): void }) {
-  return (
-    <PressableRow colors={colors} dense={dense} accessibilityLabel={`打开 ${item.title}`} onPress={() => onOpen(item)}>
-      {() => (
-        <>
-          <RowText colors={colors} label={item.title} hint={[item.note || item.goal, item.links.at(-1)].filter(Boolean).join(" · ")} hintLines={dense ? 1 : 2} />
-          {badge ? <StatusBadge colors={colors} label={WORK_BADGES[item.status].label} variant={WORK_BADGES[item.status].variant} /> : null}
-          <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{relativeTime(item.updatedAt)}</Text>
-        </>
-      )}
-    </PressableRow>
-  );
-}
-
-function GroupLabel({ colors, label }: { colors: Colors; label: string }) {
-  return <Text style={{ fontSize: ui(12), fontWeight: "500", color: colors.foregroundMuted, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4 }}>{label}</Text>;
+function GroupLabel({ colors, label, dense }: { colors: Colors; label: string; dense?: boolean }) {
+  return <Text style={{ fontSize: ui(12), fontWeight: "500", color: colors.foregroundMuted, paddingHorizontal: dense ? 12 : 16, paddingTop: 12, paddingBottom: 4 }}>{label}</Text>;
 }
 
 export function NeedsYouSection({ colors, data, dense, ...open }: SectionProps & OpenProps) {
-  const openWorkItem = useOpenWorkItem(open);
   const { needs, workGroups, pendingDrafts, waitingWorkers, needCount, chats } = data;
   const empty = needs.length === 0 && workGroups.needsYou.length === 0 && pendingDrafts.length === 0 && waitingWorkers.length === 0;
   return (
-    <SettingsSection title={`需要你${needCount ? ` · ${needCount}` : ""}`} info="等你批的权限、出错的对话、等你决定或验收的工作、等你确认的回复。">
+    <SettingsSection title={`需要你${needCount ? ` · ${needCount}` : ""}`} info="等你批的权限、出错的对话、等你决定或同意落地的工作、等你确认的回复。">
       <SettingsCard>
         {empty ? <CardNote colors={colors} text={chats.isLoading ? "加载中…" : "都处理完了"} /> : null}
-        {workGroups.needsYou.map((item) => <WorkRow key={item.id} colors={colors} item={item} dense={dense} onOpen={openWorkItem} />)}
+        {workGroups.needsYou.map((item) => <WorkRow key={item.id} colors={colors} botId={data.botId} item={item} dense={dense} actions onOpenAgent={open.onOpenAgent} onOpenMainChat={open.onOpenMainChat} />)}
         {needs.map((chat) => (
           <PressableRow key={chat.id} colors={colors} dense={dense} accessibilityLabel={`打开 ${displayTitle(chat.title)}`} onPress={() => open.onOpenChat(chat.id)}>
             {() => (
@@ -149,19 +117,18 @@ export function NeedsYouSection({ colors, data, dense, ...open }: SectionProps &
 
 /** In progress, planned, stalled (folded) and closed (five, then "show n more"). Nothing shows without board items. */
 export function WorkBoardSection({ colors, data, dense, ...open }: SectionProps & OpenProps) {
-  const openWorkItem = useOpenWorkItem(open);
   const [showStale, setShowStale] = useState(false);
   const [showAllClosed, setShowAllClosed] = useState(false);
   const { work, workGroups, boardCount, local } = data;
   if (!local || (!work.isError && boardCount === 0)) return null;
-  const row = (item: WorkItem, badge = true) => <WorkRow key={item.id} colors={colors} item={item} badge={badge} dense={dense} onOpen={openWorkItem} />;
+  const row = (item: WorkItem, badge = true) => <WorkRow key={item.id} colors={colors} botId={data.botId} item={item} badge={badge} dense={dense} onOpenAgent={open.onOpenAgent} onOpenMainChat={open.onOpenMainChat} />;
   return (
-    <SettingsSection title="工作看板" info="主对话正在统筹的事。换新的主对话也不会丢。等你决定和待验收的在上面「需要你」里。">
+    <SettingsSection title="工作看板" info="主对话正在统筹的事。换新的主对话也不会丢。独立验收由程序安排；轮到你时会出现在上面「需要你」里。">
       <SettingsCard>
         {work.isError ? <CardNote colors={colors} text={errorText(work.error)} /> : null}
-        {workGroups.doing.length ? <GroupLabel colors={colors} label={`进行中 · ${workGroups.doing.length}`} /> : null}
+        {workGroups.doing.length ? <GroupLabel colors={colors} dense={dense} label={`进行中 · ${workGroups.doing.length}`} /> : null}
         {workGroups.doing.map((item) => row(item, false))}
-        {workGroups.todo.length ? <GroupLabel colors={colors} label={`已计划 · ${workGroups.todo.length}`} /> : null}
+        {workGroups.todo.length ? <GroupLabel colors={colors} dense={dense} label={`已计划 · ${workGroups.todo.length}`} /> : null}
         {workGroups.todo.map((item) => row(item, false))}
         {workGroups.stale.length ? (
           <PressableRow colors={colors} dense={dense} accessibilityLabel={showStale ? "收起长期无活动" : "展开长期无活动"} onPress={() => setShowStale(!showStale)}>
@@ -169,7 +136,7 @@ export function WorkBoardSection({ colors, data, dense, ...open }: SectionProps 
           </PressableRow>
         ) : null}
         {showStale ? workGroups.stale.map((item) => row(item)) : null}
-        {workGroups.closed.length ? <GroupLabel colors={colors} label={`已关闭 · ${workGroups.closed.length}`} /> : null}
+        {workGroups.closed.length ? <GroupLabel colors={colors} dense={dense} label={`已关闭 · ${workGroups.closed.length}`} /> : null}
         {(showAllClosed ? workGroups.closed : workGroups.closed.slice(0, CLOSED_PREVIEW)).map((item) => row(item))}
         {workGroups.closed.length > CLOSED_PREVIEW ? (
           <PressableRow colors={colors} dense={dense} accessibilityLabel={showAllClosed ? "收起已关闭" : "显示更多已关闭"} onPress={() => setShowAllClosed(!showAllClosed)}>

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { Bot } from "../shared/bot";
 import { isOpenWork } from "../shared/work";
-import { WORKER_LABEL, workerOrigin } from "../shared/workers";
+import { isInPlaceWorker, WORKER_LABEL, workerOrigin } from "../shared/workers";
 import type { BotsHost } from "./host";
 import type { PaseoApi } from "./paseo";
 import type { PullRequestWatch } from "./pr-watch";
@@ -16,18 +16,29 @@ const run = promisify(execFile);
 const LOOK_BACK_MS = 30 * 86_400_000;
 const git = async (cwd: string, args: string[]) => (await run("git", ["-C", cwd, ...args], { timeout: 60_000 })).stdout.trim();
 
-/** Whether merging `cwd`'s commits into the base would change nothing, which also covers squash merges. */
-export async function isMerged(cwd: string, base?: string): Promise<boolean> {
+const baseName = async (cwd: string, base?: string) => (base ?? (await git(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]))).replace(/^origin\//, "");
+
+/** Whether merging `cwd`'s commits into `target` would change nothing, which also covers squash merges. */
+async function holds(cwd: string, target: string): Promise<boolean> {
+  const [merged, current] = await Promise.all([git(cwd, ["merge-tree", "--write-tree", target, "HEAD"]), git(cwd, ["rev-parse", `${target}^{tree}`])]);
+  return merged === current;
+}
+
+/** Whether the remote's base branch has `cwd`'s commits. A worktree is only removed on this: a local merge can still be undone. */
+export async function isMerged(cwd: string, base?: string, fetch = true): Promise<boolean> {
   try {
-    await git(cwd, ["fetch", "--quiet", "origin"]).catch(() => "");
-    const branch = base ?? (await git(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])).replace(/^origin\//, "");
-    const target = `refs/remotes/origin/${branch.replace(/^origin\//, "")}`;
-    const [merged, current] = await Promise.all([git(cwd, ["merge-tree", "--write-tree", target, "HEAD"]), git(cwd, ["rev-parse", `${target}^{tree}`])]);
-    return merged === current;
+    if (fetch) await git(cwd, ["fetch", "--quiet", "origin"]).catch(() => "");
+    return await holds(cwd, `refs/remotes/origin/${await baseName(cwd, base)}`);
   } catch {
     // A conflict, no remote, or an old git: not known to be merged.
     return false;
   }
+}
+
+/** Which copy of the base branch has `cwd`'s commits. Some work lands in a local branch and is never pushed. */
+export async function landedIn(cwd: string, base?: string, fetch = true): Promise<"remote" | "local" | null> {
+  if (await isMerged(cwd, base, fetch)) return "remote";
+  return (await baseName(cwd, base).then((name) => holds(cwd, `refs/heads/${name}`)).catch(() => false)) ? "local" : null;
 }
 
 export interface Tidied { archived: string[]; removed: string[]; kept: string[] }
@@ -39,7 +50,7 @@ export async function tidyWork(paseo: PaseoApi, bot: Bot, board: WorkBoard, merg
   const items = await board.list(bot.id, true);
   const busy = new Set(items.filter(isOpenWork).flatMap((item) => item.workers));
   const since = Date.now() - LOOK_BACK_MS;
-  const closed = items.filter((item) => !isOpenWork(item) && Date.parse(item.updatedAt) >= since).flatMap((item) => item.workers);
+  const closed = items.filter((item) => !isOpenWork(item) && Date.parse(item.updatedAt) >= since).flatMap((item) => [...item.workers, ...(item.lanes ?? []).flatMap((lane) => lane.verifier ?? [])]);
   for (const id of new Set(closed)) {
     if (busy.has(id)) continue;
     const agent = (await paseo.agents.ref(id).refresh().catch(() => null))?.agent;
@@ -56,8 +67,8 @@ export async function tidyWork(paseo: PaseoApi, bot: Bot, board: WorkBoard, merg
       result.archived.push(title);
     }
     const origin = workerOrigin(agent.metadata);
-    // A worker in the project's own folder has no worktree to remove.
-    if (!origin || !agent.workspaceId || agent.cwd === origin.repo) continue;
+    // A worker in the project's own folder has no worktree to remove, and a verifier's is its author's.
+    if (!origin || !agent.workspaceId || agent.cwd === origin.repo || isInPlaceWorker(origin)) continue;
     const workspaces = await paseo.workspaces.list({ filter: { includeBackground: true } }).catch(() => null);
     if (!workspaces?.entries.some((workspace) => workspace.id === agent.workspaceId)) continue;
     const base = bot.repos.find((repo) => repo.path.trim() === origin.repo)?.baseBranch?.trim() || undefined;

@@ -104,6 +104,16 @@ export interface NativeTokens {
   statusDotDanger: string;
 }
 
+/**
+ * One step up from `border`. Paseo's borders are see-through now: the same ink, stronger, lands on
+ * its borderAccent. Mixing one as if it were solid loses the alpha and comes out near black.
+ */
+function borderAccent(colors: Colors, dark: boolean): string {
+  const border = parseColor(colors.border);
+  if (border && border[3] < 1) return withAlpha(colors.border, Math.min(1, Math.round(border[3] * (dark ? 1.7 : 1.46) * 1000) / 1000));
+  return dark ? mix(colors.border, colors.foreground, 0.95) : mix(colors.border, colors.surface0, 0.7);
+}
+
 const cache = new WeakMap<Colors, NativeTokens>();
 
 export function nativeTokens(colors: Colors): NativeTokens {
@@ -117,7 +127,7 @@ export function nativeTokens(colors: Colors): NativeTokens {
     surfaceSidebarSelected: dark ? colors.surface2 : surface3,
     surface3,
     surface4: mix(colors.surface2, colors.foreground, dark ? 0.76 : 0.85),
-    borderAccent: dark ? mix(colors.border, colors.foreground, 0.95) : mix(colors.border, colors.surface0, 0.7),
+    borderAccent: borderAccent(colors, dark),
     foregroundExtraMuted: mix(colors.foregroundMuted, colors.surface0, 0.65),
     accentBright: mix(colors.accent, "#ffffff", dark ? 0.37 : 0.75),
     interactionHighlight: dark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.06)",

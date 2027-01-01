@@ -8,7 +8,7 @@ import { ApprovalLog, describeRequest, redactCredentials, scriptsField, sessionK
 import { readLocalScript } from "../server/script-files";
 import { readHandover } from "../server/handover";
 import { MainGuard } from "../server/main-guard";
-import { isMerged, tidyWork } from "../server/tidy";
+import { isMerged, landedIn, tidyWork } from "../server/tidy";
 import { WorkBoard } from "../server/work-board";
 import { BOT_LABEL, promptSections } from "../shared/bot";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
@@ -18,7 +18,7 @@ import { askingModeId } from "../shared/model-choice";
 import { controlsPaseo, MAIN_TURN_MAX_REQUESTS, mainChatOptions, TURN_MAX_TOOLS, TurnMeter } from "../shared/runaway";
 import { permissionSubject, shouldAutoApproveMainChat } from "../shared/rules";
 import { setScriptReader } from "../shared/shell-read-only";
-import { WORKER_LABEL, WORKER_METADATA } from "../shared/workers";
+import { IN_PLACE_BRANCH, WORKER_LABEL, WORKER_METADATA } from "../shared/workers";
 import { makeBot } from "./helpers";
 
 // Not under the system temp folder: the guard leaves that one alone.
@@ -79,13 +79,18 @@ describe("a project bot's main chat", () => {
     expect(decide(edit(join(base, "home/plugin-data/paseo-bots/bot-1/MEMORY.md")))).toBe(null);
     expect(decide(shell("npm test > /tmp/out.txt"))).toBe(null);
   });
-  it("can edit after the person agreed, until the turn ends", () => {
-    const { guard, decide } = setup();
-    expect(decide({ kind: "tool", name: "mcp__bots__edit_here" })).toBe("ask");
-    guard.allowEdits("chat");
-    expect(decide(edit("a.ts"))).toBe(null);
-    guard.turnEnded("chat");
-    expect(decide(edit("a.ts"))).toBe("deny");
+  it("finds project edits its mode let through without asking", () => {
+    const { guard } = setup();
+    const bot = makeBot({ cwd: repo, modeId: "auto" });
+    const call = (detail: object, status = "completed") => ({ type: "tool_call", name: "x", status, detail });
+    const found = (labels: Record<string, string>, ...calls: ReturnType<typeof call>[]) => guard.strayEdits(bot, { cwd: repo, labels }, calls);
+    const main = { [MAIN_CHAT_LABEL]: "true" };
+    const file = join(repo, "a.ts");
+    expect(found(main, call({ type: "edit", filePath: file }), call({ type: "write", filePath: file }))).toEqual([file]);
+    expect(found(main, call({ type: "shell", command: "sed -i '' s/a/b/ a.ts", cwd: repo }))).toEqual([file]);
+    // Refused, only read, landing, scratch, or someone else's chat.
+    expect(found(main, call({ type: "edit", filePath: file }, "failed"), call({ type: "read", filePath: file }), call({ type: "shell", command: "git merge --ff-only topic", cwd: repo }), call({ type: "write", filePath: "/tmp/x.py" }))).toEqual([]);
+    expect(found({}, call({ type: "edit", filePath: file }))).toEqual([]);
   });
   it("is told every so often to hand long digging over, where the reason reaches the model", () => {
     const { guard, decide } = setup();
@@ -104,7 +109,6 @@ describe("a project bot's main chat", () => {
       expect(shouldAutoApproveMainChat(labels, permissionSubject(shell(command), repo)!), command).toBe(approved);
     }
     expect(decide(edit("a.ts"))).toBe("deny");
-    expect(decide({ kind: "tool", name: "bots_edit_here" })).toBe("ask");
   });
   it("leaves other chats, bots without a project and folders without git alone", () => {
     expect(setup({}, "claude", false).decide(edit("a.ts"))).toBe(null);
@@ -246,18 +250,25 @@ describe("finished work", () => {
     writeFileSync(join(work, "a"), "2");
     git(work, "commit", "-qam", "two");
     expect(await isMerged(work, "main")).toBe(false);
+    expect(await landedIn(work, "main")).toBe(null);
     git(work, "checkout", "-q", "main");
-    git(work, "merge", "-q", "--squash", "topic"); git(work, "commit", "-qm", "squashed"); git(work, "push", "-q", "origin", "main");
+    git(work, "merge", "-q", "--squash", "topic"); git(work, "commit", "-qm", "squashed");
     git(work, "checkout", "-q", "topic");
+    // Landed here only: a worktree still isn't removed for it.
+    expect(await landedIn(work, "main")).toBe("local");
+    expect(await isMerged(work, "main")).toBe(false);
+    git(work, "push", "-q", "origin", "main");
+    expect(await landedIn(work, "main")).toBe("remote");
     expect(await isMerged(work, "main")).toBe(true);
     expect(await isMerged(work, "missing")).toBe(false);
+    expect(await landedIn(work, "missing")).toBe(null);
   });
 
   it("archives closed sessions, removes only merged worktrees, and leaves busy or shared ones", async () => {
     const board = new WorkBoard(() => join(base, "board"));
     const bot = makeBot({ cwd: repo });
     const agent = (id: string, patch = {}) => ({ id, title: id, status: "idle", cwd: `/wt/${id}`, workspaceId: `wks-${id}`, labels: { [WORKER_LABEL]: bot.id }, metadata: { [WORKER_METADATA]: { botId: bot.id, chatId: "c", branch: `b-${id}`, repo } }, ...patch });
-    const agents: Record<string, ReturnType<typeof agent>> = { merged: agent("merged"), open: agent("open"), busy: agent("busy", { status: "running" }), shared: agent("shared"), dirty: agent("dirty"), alien: agent("alien", { labels: {} }), look: agent("look", { cwd: repo }) };
+    const agents: Record<string, ReturnType<typeof agent>> = { merged: agent("merged"), open: agent("open"), busy: agent("busy", { status: "running" }), shared: agent("shared"), dirty: agent("dirty"), alien: agent("alien", { labels: {} }), look: agent("look", { cwd: repo }), verifier: agent("verifier", { metadata: { [WORKER_METADATA]: { botId: bot.id, chatId: "c", branch: IN_PLACE_BRANCH, repo } } }) };
     const [done, live] = await board.add(bot.id, [{ title: "done" }, { title: "live" }]);
     for (const id of Object.keys(agents)) await board.assign(bot.id, id, { workId: done!.id });
     await board.assign(bot.id, "shared", { workId: live!.id });
@@ -268,7 +279,7 @@ describe("finished work", () => {
       workspaces: { list: async () => ({ entries: Object.keys(agents).map((id) => ({ id: `wks-${id}` })) }), ref: (id: string) => ({ archive: () => removeWorkspace(id) }) },
     } as never;
     const result = await tidyWork(paseo, bot, board, async (cwd) => cwd !== "/wt/open");
-    expect(result).toEqual({ archived: ["merged", "open", "dirty", "look"], removed: ["b-merged"], kept: ["b-open", "b-dirty"] });
+    expect(result).toEqual({ archived: ["merged", "open", "dirty", "look", "verifier"], removed: ["b-merged"], kept: ["b-open", "b-dirty"] });
     expect(removeWorkspace.mock.calls.map(([id]) => id)).toEqual(["wks-merged", "wks-dirty"]);
   });
 });

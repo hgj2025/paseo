@@ -81,6 +81,14 @@ Give a bot a working folder or repositories and its main chat coordinates the pr
 
 The **work board** on the bot's home lists what's open, with items waiting on you first. It's kept on the host, so it survives a new main chat. A bot allowed to contact others can read every board on its host, which is how one bot reports across projects.
 
+The main chat only coordinates: it never changes project files, not even one line. Edits it asks for are refused, and if its mode lets one through, Bots tells it to hand the change to a worker. Each branch a worker makes goes through four steps, shown on its item: **开发** (build), **验收** (verify), **落地** (land) and **复验** (check live). Bots moves the steps, not a model:
+
+- When a worker hands in a commit, a new session that didn't write it checks it. Findings go back to the worker; after three failed rounds the item comes to you. Changes to documents only skip this step.
+- If a landed change doesn't work, press **有问题** and say what's wrong: it goes back to its worker and through every step again.
+- A pass belongs to the exact change. A rebase keeps it; any other edit is checked again.
+- Bots are told to land only after you press **同意落地**, and an item can't be marked done before its branches are through. Approving, skipping a check and confirming the live result are buttons in the app; a chat message or channel can't do them. This guards the board, not git: a bot that may run any command could still merge, so protect the branch if you need a hard stop.
+- **独立验收用谁** in a repository's settings picks the provider that checks. The code is sent to that provider. Without one, or when it can't start or ends without a verdict (out of quota, say), the bot's own model checks in a new session. A provider alone uses its default model; `provider/model` in the settings file picks one.
+
 - A repository's **base branch** is where its workers start. Set it when the branch you work on isn't the repository's default.
 - Workers run with the bot's own approval mode and thinking level. A bot that skips approvals has workers that skip them too.
 - Bots answers a bot's requests for you except deleting outside its workspace, releases, and commands it can't read; see [Approvals](docs/approvals.md).

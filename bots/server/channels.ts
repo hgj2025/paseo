@@ -225,6 +225,8 @@ export class ChannelService {
   private readonly listeners = new Map<string, { child: ChildProcess; signature: string }>();
   private readonly status = new Map<string, ChannelStatus>();
   private readonly backoff = new Map<string, number>();
+  /** The pending restart of a listener that ended, per channel. */
+  private readonly retries = new Map<string, NodeJS.Timeout>();
   private readonly modeWarned = new Set<string>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private stopped = false;
@@ -306,6 +308,7 @@ export class ChannelService {
       }
       wanted.set(channel.id, channel);
     }
+    for (const id of [...this.retries.keys()]) if (!wanted.has(id)) this.cancelRetry(id);
     for (const [id, listener] of this.listeners) {
       const channel = wanted.get(id);
       if (!channel || JSON.stringify(channel.transport) !== listener.signature) {
@@ -318,6 +321,7 @@ export class ChannelService {
   }
 
   private listen(channel: Channel): void {
+    this.cancelRetry(channel.id);
     const transport = resolveTransport(channel.transport);
     let child: ChildProcess;
     try {
@@ -338,18 +342,45 @@ export class ChannelService {
         if (message) void this.receive(channel.id, message).catch((error: unknown) => console.error("paseo-bots: couldn't take a channel message", error));
       });
     }
-    child.on("error", (error) => { stderr = `${stderr}\n${error.message}`; });
-    child.on("exit", (code) => {
+    // A program that can't start (spawn ENOENT) emits only "error" and "close", never "exit";
+    // a normal run emits "exit" then "close". Whichever comes first ends this listener, once.
+    let ended = false;
+    const end = (code: number | null) => {
+      if (ended) return;
+      ended = true;
       if (this.listeners.get(channel.id) !== entry) return;
       this.listeners.delete(channel.id);
       const error = redactSecrets(stderr.trim().split("\n").slice(-3).join("\n")) || `The listener stopped (exit ${code ?? "signal"}).`;
       this.setStatus(channel.id, { running: false, error });
       if (this.stopped) return;
-      console.error(`paseo-bots: the ${channel.name} listener stopped: ${error}`);
+      console.error(`paseo-bots: the ${channel.name} listener ${child.pid === undefined ? "couldn't start" : "stopped"}: ${error}`);
       const delay = Math.min(60_000, (this.backoff.get(channel.id) ?? 2_500) * 2);
       this.backoff.set(channel.id, delay);
-      setTimeout(() => { void this.sync().catch(() => {}); }, delay).unref();
+      this.scheduleRetry(channel.id, delay);
+    };
+    child.on("error", (error) => {
+      stderr = `${stderr}\n${error.message}`;
+      if (child.pid === undefined) end(null);
     });
+    child.on("exit", (code) => end(code));
+    child.on("close", (code) => end(code));
+  }
+
+  private scheduleRetry(channelId: string, delay: number): void {
+    this.cancelRetry(channelId);
+    const timer = setTimeout(() => {
+      this.retries.delete(channelId);
+      void this.sync().catch(() => {});
+    }, delay);
+    timer.unref();
+    this.retries.set(channelId, timer);
+  }
+
+  private cancelRetry(channelId: string): void {
+    const timer = this.retries.get(channelId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.retries.delete(channelId);
   }
 
   /** Takes one incoming message: drops other senders and repeats, saves it, then delivers. */
@@ -791,6 +822,7 @@ export class ChannelService {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    for (const id of [...this.retries.keys()]) this.cancelRetry(id);
     for (const { child } of this.listeners.values()) child.kill();
     this.listeners.clear();
     await Promise.allSettled([...this.locks.values()]);

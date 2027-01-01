@@ -1,4 +1,4 @@
-import type { WorkItem } from "./work";
+import { workNeedsPerson, type WorkItem } from "./work";
 
 // How a bot's home lays out its work board, after Orca: what needs the person, what's under
 // way, what's planned, what has gone quiet, and what's closed.
@@ -21,10 +21,10 @@ export function groupWork(items: readonly WorkItem[], now: number = Date.now()):
   const groups: WorkGroups = { needsYou: [], doing: [], todo: [], stale: [], closed: [] };
   const newest = [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   for (const item of newest) {
-    if (item.status === "waiting_user" || item.status === "review") groups.needsYou.push(item);
+    if (workNeedsPerson(item, now)) groups.needsYou.push(item);
     else if (item.status === "done" || item.status === "dropped") groups.closed.push(item);
     else if (now - (Date.parse(item.updatedAt) || 0) > STALE_WORK_MS) groups.stale.push(item);
-    else if (item.status === "doing") groups.doing.push(item);
+    else if (item.status === "doing" || item.status === "review") groups.doing.push(item);
     else groups.todo.push(item);
   }
   return groups;

@@ -47,7 +47,7 @@ describe("summarizeBot", () => {
 
   it("falls back from a decision to work in progress to a running session", () => {
     const decision = summarizeBot({ sessions: [session("run", { status: "running" })], work: [item("a", "doing"), item("b", "review", "2026-12-29T07:30:00.000Z"), item("c", "waiting_user")], main: null });
-    expect(decision.text).toBe("待验收：item b");
+    expect(decision.text).toBe("待核对：item b");
     const doing = summarizeBot({ sessions: [session("run", { status: "running" })], work: [item("old", "doing", "2026-12-28T00:00:00.000Z"), item("new", "doing")], main: null });
     expect(doing.text).toBe("进行中：item new");
     const running = summarizeBot({ sessions: [session("run", { status: "running", workTitle: "Fix login" })], work: [item("t", "todo")], main: null });

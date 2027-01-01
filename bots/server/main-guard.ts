@@ -5,17 +5,20 @@ import type { Bot } from "../shared/bot";
 import { CHANNEL_LABEL } from "../shared/channels";
 import { MAIN_CHAT_LABEL, ROUTINE_LABEL } from "../shared/chat";
 import { approvalPolicy } from "../shared/approval-policy";
-import { coordinates, EDIT_REFUSED, editedFile, editsOutside, explainsRefusals, isDirectEditRequest, isMemoryPath, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, toolEditEffect, workerReason } from "../shared/coordination";
+import { coordinates, EDIT_REFUSED, editedFile, editsOutside, explainsRefusals, isMemoryPath, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, toolEditEffect, workerReason } from "../shared/coordination";
 import { drivesSignedInBrowser, personOnly } from "../shared/person-only";
 import { ASKED_BY_LABEL } from "../shared/handoff";
-import { type Effect, irreversibleReason, isSafeReadOnlyCommand, withinFolder, type PermissionSubject, type Workspace } from "../shared/rules";
+import { type Effect, irreversibleReason, isSafeReadOnlyCommand, permissionSubject, withinFolder, type PermissionSubject, type Workspace } from "../shared/rules";
 import { controlsPaseo } from "../shared/runaway";
 import type { WorkerOrigin } from "../shared/workers";
 import { pluginDataPath } from "./bot-home";
 
 export type GuardDecision = { type: "allow" } | { type: "deny"; message: string } | { type: "ask" };
 
-type GuardRequest = Parameters<typeof isDirectEditRequest>[0] & { id?: string };
+type GuardRequest = Parameters<typeof projectEdit>[0] & { id?: string };
+
+/** A finished tool call, as the timeline keeps it. */
+export interface ToolCall { type: string; name?: string; status?: string; detail?: unknown }
 
 /** Worktrees can't be cut outside a repository, so there the main chat has to do the work itself. */
 function inRepository(path: string): boolean {
@@ -35,7 +38,6 @@ const SCRATCH = [tmpdir(), "/tmp", `/private${tmpdir()}`, "/private/tmp"];
  * and command comes through here whatever the provider.
  */
 export class MainGuard {
-  private readonly editing = new Set<string>();
   private readonly lookups = new Map<string, number>();
   /** Chats whose use of a signed-in browser the person agreed to, until the plugin restarts. */
   private readonly browsing = new Set<string>();
@@ -47,9 +49,6 @@ export class MainGuard {
   /** The temp folders, which every session may change. */
   get scratch(): readonly string[] { return SCRATCH; }
 
-  /** The person agreed to let this chat edit until its turn ends. */
-  allowEdits(chatId: string): void { this.editing.add(chatId); }
-
   /** The person answered a request. */
   answered(requestId: string, allowed: boolean): void {
     const chatId = this.asked.get(requestId);
@@ -58,7 +57,6 @@ export class MainGuard {
   }
 
   turnEnded(chatId: string): void {
-    this.editing.delete(chatId);
     this.lookups.delete(chatId);
     for (const [requestId, chat] of this.asked) if (chat === chatId) this.asked.delete(requestId);
   }
@@ -111,24 +109,47 @@ export class MainGuard {
     return notes || SCRATCH.some((folder) => file !== folder && withinFolder(folder, file));
   }
 
+  private projectRoots(bot: Bot): string[] {
+    return [bot.cwd ?? "", ...bot.repos.map((repo) => repo.path.trim()), join(dirname(dirname(this.paths.data())), "worktrees")].filter(Boolean);
+  }
+
+  /** The project file a coordinating bot's request would change, if any. */
+  private changesProject(bot: Bot, request: GuardRequest, subject: PermissionSubject): string | null {
+    if (!coordinates(bot)) return null;
+    const target = projectEdit(request, subject, { roots: this.projectRoots(bot), own: [this.paths.data(), ...SCRATCH], home: this.paths.home() });
+    return target && inRepository(target) ? target : null;
+  }
+
+  /**
+   * Project files a main chat changed in a turn without being refused. Some modes approve edits
+   * themselves, and then no request comes through decide().
+   */
+  strayEdits(bot: Bot, chat: { cwd: string; labels: Record<string, string> }, calls: readonly ToolCall[]): string[] {
+    if (chat.labels[MAIN_CHAT_LABEL] !== "true") return [];
+    const files = calls.flatMap((call) => {
+      if (call.type !== "tool_call" || call.status !== "completed") return [];
+      const request = { kind: "tool", name: call.name ?? "", detail: call.detail };
+      const subject = permissionSubject(request, chat.cwd);
+      return (subject && this.changesProject(bot, request, subject)) || [];
+    });
+    return [...new Set(files)];
+  }
+
   /** Null leaves the request to the other rules; "ask" is for the person alone. */
   decide(bot: Bot, chat: { id: string; provider: string; cwd: string; labels: Record<string, string> }, request: GuardRequest, subject: PermissionSubject): GuardDecision | null {
     if (chat.labels[MAIN_CHAT_LABEL] !== "true") return null;
     const project = coordinates(bot);
-    if (project && (isDirectEditRequest(request) || controlsPaseo(request))) return { type: "ask" };
+    if (project && controlsPaseo(request)) return { type: "ask" };
     const data = this.paths.data();
     const home = this.paths.home();
-    const roots = [bot.cwd ?? "", ...bot.repos.map((repo) => repo.path.trim()), join(dirname(dirname(data)), "worktrees")].filter(Boolean);
-    if (project && !this.editing.has(chat.id)) {
-      const target = projectEdit(request, subject, { roots, own: [data, ...SCRATCH], home });
-      if (target && inRepository(target)) return { type: "deny", message: EDIT_REFUSED };
-    }
+    const roots = this.projectRoots(bot);
+    if (this.changesProject(bot, request, subject)) return { type: "deny", message: EDIT_REFUSED };
     // Writing outside the bot's folders is the person's while ASK_OUTSIDE_WRITES is on; a Write over a file
     // outside, like a command deleting there (shouldAutoApproveMainChat), asks either way.
     const edit = toolEditEffect(request, subject, this.mainWorkspace(bot, chat.cwd), home);
     const outside = (edit !== null && edit.kind !== "write") || (approvalPolicy.askOutsideWrites && editsOutside(request, subject, [chat.cwd, data, ...SCRATCH, ...roots], home));
     if (outside || this.needsPerson(chat.id, request, subject)) return { type: "ask" };
-    if (project && !this.editing.has(chat.id) && subject.kind === "command" && explainsRefusals(chat.provider)) {
+    if (project && subject.kind === "command" && explainsRefusals(chat.provider)) {
       const count = (this.lookups.get(chat.id) ?? 0) + 1;
       this.lookups.set(chat.id, count);
       // A reminder every so often, not a limit.

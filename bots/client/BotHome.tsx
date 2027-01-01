@@ -170,7 +170,7 @@ export function BotHome({
         </View>
         <Text numberOfLines={1} style={{ fontSize: ui(13), color: colors.foregroundMuted, marginTop: 2 }}>
           {needCount ? `${needCount} 件事需要你` : "没有需要你的事"}
-          {` · ${running.length + activeWorkers.length} 件进行中 · ${modelSummary}`}
+          {` · ${running.length + activeWorkers.length} 个会话在运行 · ${modelSummary}`}
           {repoCount > 0 ? ` · ${repoCount} 仓` : ""}
         </Text>
       </View>

@@ -165,6 +165,8 @@ export const BotRepoSchema = z.object({
   verifyCommand: z.string().default(""),
   /** Branch workers start from; empty uses the repository's default. */
   baseBranch: z.string().default(""),
+  /** Who checks changes here: a provider ("antigravity") or provider/model. Empty uses the bot's own model in a new session. */
+  verifyProvider: z.string().optional(),
 });
 export type BotRepo = z.infer<typeof BotRepoSchema>;
 
