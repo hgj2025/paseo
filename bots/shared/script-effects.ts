@@ -359,10 +359,49 @@ function variables(scope: Scope): Map<string, string[] | null> {
   const others = scope.language === "javascript"
     ? [/\b([A-Za-z_$][\w$]*)\s*(\+|-|\*|\/|\|\||&&|\?\?)=/g, /\bfor\s*\(\s*(?:const|let|var)?\s*([A-Za-z_$][\w$]*)/g, /\bfunction\s*[\w$]*\s*\(([^)]*)\)/g, /\(([^()]*)\)\s*=>/g, /\b([A-Za-z_$][\w$]*)\s*=>/g, /\b(?:const|let|var)\s*[[{]([^=]*)[\]}]\s*=/g]
     : [/\b([A-Za-z_]\w*)\s*(\+|-|\*|\/|\||&|%)=/g, /\bfor\s+([\w, ]+?)\s+in\b/g, /\bas\s+([A-Za-z_]\w*)/g, /\blambda\s+([^:]*):/g, /^[ \t]*([\w, ]+,[\w ]*)=(?!=)/gm, /\(\s*([A-Za-z_]\w*)\s*:=/g, /\bglobal\s+([\w, ]+)/g];
-  for (const pattern of others) for (const match of code.matchAll(pattern)) for (const name of match[1]!.split(/[,\s=:]+/)) if (/^[A-Za-z_$][\w$]*$/.test(name)) poison(name);
+  for (const pattern of others) {
+    for (const match of code.matchAll(pattern)) {
+      // `for f in ["a.ts", "b.ts"]:` takes each of the values in turn.
+      const values = scope.language === "python" && pattern.source.startsWith("\\bfor") ? loopValues(scope, match[1]!, match.index + match[0].length) : null;
+      if (values) {
+        const before = vars.get(match[1]!);
+        if (before !== null) vars.set(match[1]!, [...new Set([...(before ?? []), ...values])]);
+        continue;
+      }
+      for (const name of match[1]!.split(/[,\s=:]+/)) if (/^[A-Za-z_$][\w$]*$/.test(name)) poison(name);
+    }
+  }
   if (scope.language === "python") parameters(scope);
   else commandLine(scope);
   return vars;
+}
+
+/** The values of `for name in [a, b]:` (or a tuple), when there's one name and each item can be known. */
+function loopValues(scope: Scope, name: string, at: number): string[] | null {
+  if (!/^[A-Za-z_]\w*$/.test(name)) return null;
+  const { code } = scope.source;
+  const open = at + (code.slice(at).length - code.slice(at).trimStart().length);
+  const close = { "[": "]", "(": ")" }[code[open] ?? ""];
+  if (!close) return null;
+  let depth = 0;
+  let end = -1;
+  for (let i = open; i < code.length; i++) {
+    if ("([{".includes(code[i]!)) depth++;
+    else if (")]}".includes(code[i]!) && --depth === 0) { end = i; break; }
+  }
+  if (end < 0 || code[end] !== close || !/^[ \t]*:/.test(code.slice(end + 1))) return null;
+  const out: string[] = [];
+  let from = open + 1;
+  for (const part of splitTop(code.slice(open + 1, end), ",")) {
+    const to = from + part.length;
+    if (part.trim()) {
+      const value = evaluate(scope, from, to);
+      if (!value) return null;
+      out.push(...value);
+    }
+    from = to + 1;
+  }
+  return out.length && out.length <= 16 ? out : null;
 }
 
 /** `const [input, output] = process.argv.slice(2)`: words of the command line, when no other line gives those names a value. */

@@ -183,7 +183,7 @@ interface Ctx {
   links: { at: string[] | null };
   /** What earlier parts of the command did that later ones depend on: changed a git config. Shared with nested shells. */
   /** What earlier parts of the command did that changes how later ones read: git settings written, files written (real paths). */
-  marks: { gitConfig: boolean; written: Set<string>; env?: boolean; writes: string[]; unplaced: boolean; made: ScriptCreation[] };
+  marks: { gitConfig: boolean; written: Set<string>; env?: boolean; writes: string[]; unplaced: boolean; made: ScriptCreation[]; changed?: string[] };
   /** The command being judged, for the `&&` list it's in. */
   command?: Command;
   /** Full backups made earlier in an `&&` list (see noteBackup): what was copied, and where to. Shared by the whole command. */
@@ -772,6 +772,25 @@ type Change = "remove" | "overwrite" | "replace" | "edit" | "move";
  * "replace" a copy or move landing on it (never allowed on memory notes),
  * "edit" an append or a change in place, "move" taking a file away to put it elsewhere.
  */
+/** Whether every folder a `..` leaves on the way to a `/dev/` file is a folder now, one nothing earlier in the command changed. */
+function devThroughFolders(arg: Arg, changed: readonly string[], ctx: Ctx): boolean {
+  if (ctx.remote || !probe || ctx.links.at?.length !== 0) return false;
+  for (const text of arg.texts ?? []) {
+    const starts = text.startsWith("/") ? ["/"] : ctx.cwds;
+    if (!starts?.length) return false;
+    for (const start of starts) {
+      let current = physical(start, true);
+      for (const segment of text.split("/").filter((part) => part && part !== ".")) {
+        if (segment === "..") {
+          if (probe.kind(current) !== "dir" || changed.some((path) => withinFolder(path, current))) return false;
+          current = current.slice(0, current.lastIndexOf("/")) || "/";
+        } else current = probe.real(current === "/" ? `/${segment}` : `${current}/${segment}`);
+      }
+    }
+  }
+  return true;
+}
+
 /** Whether a `..` follows a named folder: `a/../b`, `/tmp/x/..`. */
 function upThroughFolder(text: string): boolean {
   const parts = text.split("/");
@@ -782,6 +801,8 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false): void
   if (arg.texts?.every((text) => DEV.test(text))) return;
   const paths = locate(arg, ctx, entry || how === "remove" || how === "move" ? "entry" : "follow");
   const label = what || { remove: "deletes", overwrite: "overwrites", replace: "copies over", edit: "changes", move: "moves" }[how];
+  const changedBefore = ctx.marks.changed ?? [];
+  ctx.marks.changed = [...changedBefore, ...(paths ?? [])];
   // `printf '[core]\n\tfsmonitor = x' >> .git/config`: git run later in the command runs what it says.
   // In the project's own code a path it can't place is one more thing it can't read, not a git setting.
   if (how !== "remove" && ((!paths && ctx.trusted !== true) || paths?.some((path) => GIT_SETTINGS_FILE.test(path)) || arg.texts?.some((text) => GIT_SETTINGS_FILE.test(text)))) ctx.marks.gitConfig = true;
@@ -800,7 +821,8 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false): void
     return add(ctx, "delete", `${label} ${arg.value} through a link the command made, which can point anywhere`);
   }
   // `/tmp/x/../y` goes wherever /tmp/x links to, not to /tmp/y. A leading `../` leaves the current folder, which is real.
-  if (how !== "edit" && arg.texts?.some(upThroughFolder)) {
+  // `> ~/.paseo/../../../dev/stdout`: the folders are real ones now, and nothing before it in the command changes them.
+  if (how !== "edit" && arg.texts?.some(upThroughFolder) && !(paths?.length && paths.every((path) => DEV.test(path)) && devThroughFolders(arg, changedBefore, ctx))) {
     return add(ctx, "delete", `${label} ${arg.value}, through a "..", which goes wherever the folder before it links to`);
   }
   if (!paths) {
@@ -975,7 +997,9 @@ function simpleCommand(command: Command, ctx: Ctx): void {
       }
       return;
     }
-    // `"$HOME/.local/bin/tool"`: a path the environment sets, to a program named in full.
+    // `"$HOME/.local/bin/tool"`: a path the environment sets, to a program named in full. `~/.local/bin/tool` too.
+    const home = /^~\//.test(head.value) ? argOf(head, ctx).texts : null;
+    if (home?.length === 1 && home[0]!.startsWith("/") && !head.subs.length && !/[*?[\]{}]/.test(home[0]!)) return run([literal(home[0]!), ...rest], stdin, ctx);
     if (head.splits || head.subs.length || !KNOWN_PATH.test(head.value)) return unknownProgram(argOf(head, ctx), rest, stdin, ctx);
     run([literal(argOf(head, ctx).texts?.[0] ?? head.value), ...rest], stdin, ctx);
   } else run([literal(head.value), ...rest], stdin, ctx);
@@ -1149,6 +1173,7 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
   // A file it can't read asks, and is still judged by its name, so `$W/bin/rm -rf /srv` is a delete.
   // `$T --flag` with T unset runs nothing: there's no program named `--flag`.
   if (head.value.startsWith("-")) return;
+  if (agyLooks(head, rest, ctx)) return;
   if (head.value.includes("/") && !SYSTEM_PROGRAM.test(head.value) && !projectBin(head, program, ctx)) {
     const script = namedScript(head, ctx);
     if (script !== null) return pathProgram(script, head, rest, ctx);
@@ -1190,6 +1215,8 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
 
   switch (program) {
     case "cd": case "pushd": case "popd": case "true": case "false": case ":": case "echo": case "printf": case "test": case "[": case "[[":
+    // Shell keywords that only steer the script: `for …; do [ -z "$x" ] && break; done`.
+    case "break": case "continue": case "return": case "exit": case "shift":
       return;
     case "env": {
       let i = 0;
@@ -1242,8 +1269,20 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
     }
     case "parallel":
       return add(ctx, "unclear", "runs commands in parallel from its input");
-    case "eval":
-      return rest.every((arg) => arg.texts?.length === 1) ? sameShell(rest.map((arg) => arg.texts![0]).join(" "), ctx) : add(ctx, "unclear", BUILT);
+    case "eval": {
+      if (rest.every((arg) => arg.texts?.length === 1)) return sameShell(rest.map((arg) => arg.texts![0]).join(" "), ctx);
+      // `for c in "go version" "node --version"; do eval "$c"; done`: each value it can have, checked as a command.
+      // Only when none of them sets a variable or moves the shell, which would stay in this shell.
+      const texts = rest.length === 1 && !rest[0]!.glob ? rest[0]!.texts : null;
+      if (!texts || texts.length > 16) return add(ctx, "unclear", BUILT);
+      for (const text of texts) {
+        const inner = child(ctx);
+        walk(text, inner);
+        const same = inner.cwds === ctx.cwds && inner.vars.size === ctx.vars.size && [...inner.vars].every(([name, value]) => ctx.vars.get(name) === value);
+        if (!same) return add(ctx, "unclear", BUILT);
+      }
+      return;
+    }
     case "source": case ".": {
       // Runs the file in this shell: judged by what's in it, or asked about when it can't be read.
       const script = rest[0] ? namedScript(rest[0], ctx) : null;
@@ -1418,20 +1457,73 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
   }
 }
 
+/**
+ * `agy --version`, `agy usage`: Antigravity's CLI only prints, with these words and nothing else.
+ * By name, or at the two places it's installed in the home folder.
+ */
+function agyLooks(head: Arg, rest: readonly Arg[], ctx: Ctx): boolean {
+  if (base(head.value) !== "agy" || !rest.every((arg) => arg.texts?.length === 1 && !arg.glob)) return false;
+  const words = rest.map((arg) => arg.texts![0]!).join(" ");
+  if (!/^(--help|--version|usage|usage --help)$/.test(words)) return false;
+  if (head.value === "agy") return true;
+  const home = ctx.remote ? /^(\/home\/[\w.-]+|\/root)\//.exec(head.value)?.[1] : ctx.ws.home;
+  return Boolean(home) && !head.value.split("/").includes("..") && (head.value === `${home}/.local/bin/agy` || head.value === `${home}/.local/share/agy-bwg/bin/agy`);
+}
+
 /** The project's installed tools: `node_modules/.bin/vitest`. */
 const PROJECT_BIN = /^(\.?\/)?([\w.@-]+\/)*node_modules\/\.bin\/[^/]+$/;
 
-/** `node_modules/.bin/vitest` in the workspace is the project's vitest. */
+/**
+ * `node_modules/.bin/vitest` of the project is the project's vitest: the workspace's own, or
+ * the installed package's in a project folder above the workspace or in the project's own
+ * checkout. Never one in the temp folders, where anything can be put, nor another folder the bot
+ * could have written.
+ */
 function projectBin(head: Arg, program: string, ctx: Ctx): boolean {
   if (!PROJECT_BIN.test(head.value) || !(PROJECT_TOOL.test(program) || /^(tsx|ts-node)$/.test(program)) || ctx.remote) return false;
   const paths = locate(head, ctx, "entry");
-  return Boolean(paths?.length) && paths!.every((path) => inside(path, ctx, "write") || installedBin(path, program));
+  if (!paths?.length) return false;
+  // A Claude session's shell may be anywhere below the folder it's judged in (OwnScripts.folder), so
+  // `../node_modules/.bin/tsc` may reach any folder up to as many levels above the workspace root.
+  const ups = /^((\.\.\/)+)/.exec(head.value)?.[1]!.length ?? 0;
+  const rest = head.value.slice(ups);
+  const others: string[] = [];
+  if (ups && !rest.split("/").includes("..")) {
+    for (const root of ctx.ws.roots) {
+      const real = physical(root, true);
+      if (isTempItem(`${real}/_`) || !ctx.cwds?.some((cwd) => withinFolder(real, physical(cwd, true)))) continue;
+      let above = real;
+      for (let level = 0; level < ups / 3 && above !== "/"; level++) {
+        above = above.slice(0, above.lastIndexOf("/")) || "/";
+        others.push(normalize(`${above}/${rest}`));
+      }
+    }
+  }
+  return [...paths, ...others].every((path) => projectTool(path, program, ctx, ups > 0));
 }
 
-/**
- * Another checkout's `node_modules/.bin/tsx` that links into its own `node_modules/tsx/`:
- * the installed package's program. Not in the temp folders, where anything can be put.
- */
+/** A program file that's the project's, or, for a path that climbs from a folder that isn't sure, one that isn't there and that nothing in the command makes: that runs nothing. */
+function projectTool(path: string, program: string, ctx: Ctx, climbs: boolean): boolean {
+  if (isTempItem(path) || isTempItem(physical(path, true))) return false;
+  if (climbs && probe?.kind(path) === "missing") {
+    let there = path;
+    while (there !== "/" && probe.kind(there) === "missing") there = there.slice(0, there.lastIndexOf("/")) || "/";
+    return !ctx.marks.unplaced && ctx.links.at?.length === 0 && !ctx.marks.writes.some((written) => withinFolder(there, written));
+  }
+  const modules = path.slice(0, path.lastIndexOf("/.bin/"));
+  const home = physical(modules.slice(0, modules.lastIndexOf("/")) || "/", true);
+  for (const root of ctx.ws.roots) {
+    const real = physical(root, true);
+    if (isTempItem(`${real}/_`)) continue;
+    if (withinFolder(real, home)) return true;
+    // A project folder above the workspace: `repo/` with its package.json, for a workspace in `repo/bots`.
+    if (withinFolder(home, real) && probe?.kind(`${home}/package.json`) === "file" && installedBin(path, program)) return true;
+  }
+  // The project's own checkout, whose tools a worker's worktree shares.
+  return Boolean(ctx.ws.guarded?.some((folder) => withinFolder(physical(folder, true), home))) && installedBin(path, program);
+}
+
+/** A `node_modules/.bin/tsx` that links into its own `node_modules/tsx/`: the installed package's program. */
 function installedBin(path: string, program: string): boolean {
   const modules = path.slice(0, path.lastIndexOf("/.bin/"));
   if (!modules.endsWith("/node_modules") || isTempItem(modules) || isTempItem(physical(modules, true))) return false;
@@ -2378,7 +2470,8 @@ function git(args: readonly Arg[], ctx: Ctx): void {
   // origin/HEAD and where the branch left it decide which scripts are the project's own (trustedScript).
   const operandValues = operands(rest).map((arg) => arg.texts?.[0] ?? arg.value);
   if (sub === "update-ref" && operandValues.some((value) => /^refs\/remotes\//.test(value))) add(ctx, "unclear", REMOTE_MOVED);
-  if (sub === "symbolic-ref" && operandValues.some((value) => /^refs\/remotes\//.test(value))) add(ctx, "unclear", REMOTE_MOVED);
+  // `git symbolic-ref -q refs/remotes/origin/HEAD` with one name only reads where it points.
+  if (sub === "symbolic-ref" && (operandValues.length >= 2 || has(rest, /^(-d|--delete)$/)) && operandValues.some((value) => /^refs\/remotes\//.test(value))) add(ctx, "unclear", REMOTE_MOVED);
   if (sub === "fetch" && operandValues.some((value) => value.includes(":") && /^refs\/remotes\//.test(value.slice(value.indexOf(":") + 1)))) add(ctx, "unclear", REMOTE_MOVED);
   if (sub === "remote" && /^(add|set-url|set-head|rename|remove|rm|set-branches)$/.test(operandValues[0] ?? "") && operandValues.slice(1).includes("origin")) add(ctx, "unclear", REMOTE_MOVED);
   if (sub === "config" && !restValues.some((value) => /^(--get|--get-all|--get-regexp|--list|-l|get|list)$/.test(value)) && operandValues.some((value) => /^remote\.origin\./i.test(value))) add(ctx, "unclear", REMOTE_MOVED);

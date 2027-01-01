@@ -1627,3 +1627,112 @@ describe("ways around the checks that stay closed", () => {
     expect(approvalReason(command("D=~; rm -rf \"$D/code\""), ws)?.kind).toBe("delete");
   });
 });
+
+describe("what the person shouldn't have been asked on 01-01", () => {
+  // A made-up file system: nothing here is a real path, and nothing is run, only read as text.
+  const links: Record<string, string> = {
+    "/w/app/node_modules/.bin/vitest": "/w/app/node_modules/vitest/vitest.mjs",
+    "/w/app/node_modules/.bin/tsc": "/w/app/node_modules/typescript/bin/tsc",
+    "/w/mono/node_modules/.bin/vitest": "/w/mono/node_modules/vitest/vitest.mjs",
+    "/w/main/node_modules/.bin/tsx": "/w/main/node_modules/tsx/dist/cli.mjs",
+    "/w/other/node_modules/.bin/vitest": "/w/other/node_modules/vitest/vitest.mjs",
+    "/v/app/node_modules/.bin/vitest": "/v/app/node_modules/vitest/vitest.mjs",
+    "/w/app/lnk": "/usr/share",
+  };
+  const dirs = new Set(["/", "/w", "/w/app", "/w/app/bots", "/w/app/d", "/w/app/node_modules", "/w/app/node_modules/.bin", "/w/mono", "/w/mono/pkg", "/w/mono/node_modules", "/w/mono/node_modules/.bin", "/w/main", "/w/main/node_modules", "/w/main/node_modules/.bin", "/w/other", "/w/other/node_modules", "/w/other/node_modules/.bin", "/v", "/v/app", "/v/app/bots", "/v/node_modules", "/v/node_modules/.bin", "/v/app/node_modules", "/v/app/node_modules/.bin", "/tmp", "/tmp/evil", "/tmp/evil/node_modules", "/tmp/evil/node_modules/.bin", "/Users", "/Users/u", "/Users/u/.paseo", "/Users/u/code", "/private", "/private/tmp", "/dev", "/usr", "/usr/share", "/etc"]);
+  const files = new Set(["/w/app/node_modules/vitest/vitest.mjs", "/w/app/node_modules/typescript/bin/tsc", "/w/mono/package.json", "/w/mono/node_modules/vitest/vitest.mjs", "/w/main/node_modules/tsx/dist/cli.mjs", "/w/other/node_modules/vitest/vitest.mjs", "/v/node_modules/.bin/vitest", "/v/app/node_modules/vitest/vitest.mjs", "/tmp/evil/node_modules/.bin/vitest", "/tmp/evil/node_modules/.bin/foo", "/Users/u/code/x", "/etc/hosts", "/dev/null", "/dev/stdout"]);
+  const real = (path: string) => Object.entries(links).reduce((out, [from, to]) => (out === from || out.startsWith(`${from}/`) ? to + out.slice(from.length) : out), path);
+  beforeAll(() => {
+    setPathProbe({
+      real,
+      kind: (path) => (dirs.has(path) ? "dir" : files.has(path) || links[path] ? "file" : "missing"),
+      list: () => null,
+    });
+    setScriptReader(() => null);
+  });
+  afterAll(() => {
+    setPathProbe(null);
+    setScriptReader(null);
+  });
+  const ws = { roots: ["/w/app", "/tmp", "/private/tmp"], guarded: ["/w/main"], home: "/Users/u" };
+  const ask = (text: string, cwd = "/w/app", space: Parameters<typeof approvalReason>[1] = ws) => approvalReason(command(text, cwd), space)?.kind ?? null;
+
+  it("takes the shell's own keywords for what they are", () => {
+    expect(ask('for p in 1 2; do [ -z "$p" ] && break; continue; done')).toBeNull();
+    expect(ask("f() { return 0; }; f; shift; exit 0")).toBeNull();
+    expect(ask("for i in 1; do rm -rf ~/code; break; done")).toBe("delete");
+  });
+
+  it("reads where `git symbolic-ref` with one name points", () => {
+    expect(ask("git symbolic-ref -q refs/remotes/origin/HEAD")).toBeNull();
+    expect(ask("git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/x")).toBe("unclear");
+  });
+
+  it("writes to /dev/stdout and /dev/null through folders that are real", () => {
+    expect(ask("echo x > /Users/u/.paseo/../../../dev/stdout")).toBeNull();
+    expect(ask("ls 2>/Users/u/.paseo/../../../private/tmp/../../dev/null")).toBeNull();
+    expect(ask("echo x > /Users/u/.paseo/../../../etc/hosts")).toBe("delete");
+    // A link on the way goes wherever it points, and a folder the command changes first may be one.
+    expect(ask("echo x > /w/app/lnk/../dev/null")).toBe("delete");
+    expect(ask("rm -rf /w/app/d && mv /tmp/x /w/app/d && echo x > /w/app/d/../../../dev/null")).toBe("delete");
+    expect(ask("ln -s / /w/app/n; echo x > /w/app/d/../../../dev/null")).toBe("delete");
+  });
+
+  it("follows a Python loop over a list it can read", () => {
+    expect(ask("python3 - <<'EOF'\nfor f in ['/tmp/a.txt', 'b.txt']:\n    s = open(f).read()\n    open(f, 'w').write(s)\nEOF")).toBeNull();
+    expect(ask("python3 - <<'EOF'\nfor f in ('/tmp/a.txt', '/Users/u/code/x'):\n    os.remove(f)\nEOF")).toBe("delete");
+    expect(ask("python3 - <<'EOF'\nimport sys\nfor f in sys.argv[1:]:\n    open(f, 'w').write('x')\nEOF")).toBe("delete");
+    expect(ask("python3 - <<'EOF'\nfor f in ['/tmp/a.txt']:\n    pass\nf = input()\nopen(f, 'w').write('x')\nEOF")).toBe("delete");
+  });
+
+  it("doesn't take the shell's $? for a path", () => {
+    expect(ask("cat > /tmp/x.sh <<EOF\necho rc=$?\nEOF")).toBeNull();
+    expect(ask("make_it; echo rc=$? > /tmp/rc.txt")).toBe("unclear");
+    expect(ask("echo rc=$? > /tmp/rc.txt; echo rc=$?")).toBeNull();
+    expect(ask("cat > /Users/u/code/x <<'EOF'\n$?\nEOF")).toBe("delete");
+  });
+
+  it("checks each command a loop hands to eval", () => {
+    expect(ask('for c in "go version" "node --version"; do (eval "$c" 2>&1 | head -n 1) || true; done')).toBeNull();
+    expect(ask('for c in "ls" "rm -rf ~/code"; do eval "$c"; done')).toBe("delete");
+    expect(ask('for c in "cd /" "ls"; do eval "$c"; done; rm -rf x')).toBe("unclear");
+  });
+
+  it("reads agy's help, version and usage", () => {
+    for (const text of ["agy --help", "agy --version", "agy usage", "agy usage --help", "~/.local/bin/agy --version", "/Users/u/.local/share/agy-bwg/bin/agy --version 2>&1", "orb -m dev bash -lc '/home/r/.local/bin/agy --version'"]) expect(ask(text), text).toBeNull();
+    for (const text of ["agy", "agy run x", "agy usage --reset", "/tmp/agy --version", "/Users/u/x/agy --version", "orb -m dev bash -lc '/home/../.local/bin/agy --version'"]) expect(ask(text), text).toBe("unclear");
+  });
+
+  it("runs the project's own test tools from its node_modules", () => {
+    for (const [text, cwd] of [
+      ["../node_modules/.bin/vitest run tests/rules.test.ts", "/w/app/bots"],
+      ["node_modules/.bin/vitest run", "/w/app"],
+      ["/w/app/node_modules/.bin/tsc -p .", "/w/app"],
+      // Seen from the worktree's top after a `cd bots` the plugin didn't see: the folder above has none.
+      ["../node_modules/.bin/vitest run", "/w/app"],
+      ["../node_modules/.bin/tsc --noEmit -p .", "/w/app"],
+      ["/w/main/node_modules/.bin/tsx --version", "/w/app"],
+    ]) expect(ask(text!, cwd), text).toBeNull();
+    // A project folder above the workspace, with its package.json.
+    expect(ask("../node_modules/.bin/vitest run", "/w/mono/pkg", { roots: ["/w/mono/pkg"], home: "/Users/u" })).toBeNull();
+  });
+
+  it("doesn't take a node_modules/.bin it can't vouch for as the project's", () => {
+    // In the temp folders anything can be put there.
+    expect(ask("/tmp/evil/node_modules/.bin/vitest run")).toBe("unclear");
+    expect(ask("cd /tmp/evil && node_modules/.bin/vitest run")).toBe("unclear");
+    expect(ask("T=/tmp/evil/node_modules/.bin/vitest; $T run")).toBe("unclear");
+    // Another folder the bot could have written, and a program that isn't a project tool.
+    expect(ask("/w/other/node_modules/.bin/vitest run")).toBe("unclear");
+    expect(ask("/tmp/evil/node_modules/.bin/foo")).toBe("unclear");
+    // Made by the command itself, just before.
+    expect(ask("mkdir -p ../node_modules/.bin && cp /tmp/e ../node_modules/.bin/vitest && ../node_modules/.bin/vitest run", "/w/app/bots")).toBe("unclear");
+    // The shell may be a folder further down: `..` then reaches a folder above the workspace, which holds a file that isn't the package's.
+    expect(ask("../node_modules/.bin/vitest run", "/v/app/bots", { roots: ["/v/app"], home: "/Users/u" })).toBe("unclear");
+  });
+
+  it("still asks about deletes it can place outside", () => {
+    expect(ask("D=~/x; rm -rf $D")).toBe("delete");
+    expect(ask("cd .. && rm -rf ../../..")).toBe("delete");
+  });
+});
