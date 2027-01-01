@@ -68,10 +68,13 @@ export function protectedBranch(name: string): boolean {
   return PROTECTED.test(name);
 }
 
+/** A session title with nothing left to show. */
+export const UNNAMED_SESSION = "未命名子会话";
+
 /** Strips boilerplate prompt prefixes so worker/child session titles read cleanly in trees and cards. */
 export function cleanSessionTitle(raw: string | null | undefined, botName?: string): string {
   let text = (raw ?? "").trim().split("\n")[0]?.trim() ?? "";
-  if (!text) return "未命名子会话";
+  if (!text) return UNNAMED_SESSION;
   // Strip leading bot name prefix like "总管: " or "总管："
   if (botName) {
     const escaped = botName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -93,7 +96,7 @@ export function cleanSessionTitle(raw: string | null | undefined, botName?: stri
   // Drop trailing clause after em-dash when a concise lead phrase exists.
   const dash = text.indexOf("——");
   if (dash >= 6) text = text.slice(0, dash).trim();
-  return text || raw?.trim() || "未命名子会话";
+  return text || raw?.trim() || UNNAMED_SESSION;
 }
 
 /** Of a work item's decisions, how many a worker's first message carries. */

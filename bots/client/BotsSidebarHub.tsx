@@ -11,8 +11,9 @@ import { Avatar, AvatarTheme } from "./Avatar";
 import { RenameDialog } from "./BotDialogs";
 import { useAllManagedSessions, useChatInvalidation } from "./data";
 import { hostIsOffline, relativeTime } from "../shared/sidebar";
-import { botLatestAt, botNeedsYou, botRowSelection, botSummaryLine, runsElsewhere, runsElsewhereNote, sessionTitle, sidebarRowFill, splitChildSessions } from "../shared/sidebar-hub";
+import { botLatestAt, botNeedsYou, botRowSelection, botSummaryLine, runsElsewhere, runsElsewhereNote, sessionDetail, sessionTitle, sessionTone, sidebarRowFill, splitChildSessions } from "../shared/sidebar-hub";
 import { nativeTokens } from "./native";
+import { tonePalette } from "./session-tone";
 import { confirmDialog } from "./native";
 import { NewBotFlow } from "./NewBotFlow";
 import { SearchField } from "./panel/controls";
@@ -69,13 +70,6 @@ function folderLabel(cwd: string | null | undefined): string | null {
 
 function isRunning(status: string): boolean {
   return status === "running" || status === "initializing";
-}
-
-function sessionDotColor(session: ManagedSessionSummary, palette: { warning: string; danger: string; success: string; muted: string }): string {
-  if (session.waitingForPermission) return palette.warning;
-  if (session.status === "error") return palette.danger;
-  if (isRunning(session.status)) return palette.success;
-  return palette.muted;
 }
 
 function kindShortLabel(kind: ManagedSessionSummary["kind"]): string | null {
@@ -215,13 +209,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
   // In light themes the sidebar is surface2 itself, so rows need the sidebar's own selected surface.
   const tokens = nativeTokens(colors);
   const fills = { selected: tokens.surfaceSidebarSelected, hover: tokens.interactionHighlight };
-  const palette = {
-    accent: colors.accent ?? colors.primary ?? colors.foreground,
-    warning: colors.warning ?? "#f59e0b",
-    danger: colors.destructive ?? "#ef4444",
-    success: colors.success ?? "#22c55e",
-    muted: colors.foregroundMuted,
-  };
+  const palette = { accent: colors.accent ?? colors.primary ?? colors.foreground, ...tonePalette(colors) };
 
   const openBotHome = (bot: Bot) => {
     openScreen(chatScreen({ botId: bot.id, chatId: null, home: true }, bot.name));
@@ -652,7 +640,7 @@ function ChildSessionRow({ session, selected, colors, fills, palette, onPress }:
   onPress(): void;
 }) {
   const kindTag = kindShortLabel(session.kind);
-  const detail = session.waitingForPermission ? session.permissionSummary || "待批准" : session.archived ? "已归档" : session.subtitle || kindTag;
+  const detail = sessionDetail(session, kindTag);
   const active = selected || session.waitingForPermission || (!session.archived && isRunning(session.status));
   return (
     <Pressable
@@ -661,7 +649,7 @@ function ChildSessionRow({ session, selected, colors, fills, palette, onPress }:
       onPress={onPress}
       style={(state) => [styles.workerRow, { backgroundColor: sidebarRowFill({ selected, hovered: isInteractiveState(state) }, fills) }]}
     >
-      <View style={[styles.dot, { backgroundColor: session.archived ? palette.muted : sessionDotColor(session, palette) }, session.archived && { opacity: 0.5 }]} />
+      <View style={[styles.dot, { backgroundColor: palette[sessionTone(session)] }, session.archived && { opacity: 0.5 }]} />
       <View style={styles.rowMain}>
         <View style={styles.botTitleLine}>
           <Text numberOfLines={1} style={[styles.workerTitle, styles.rowMain, { color: active ? colors.foreground : colors.foregroundMuted }]}>

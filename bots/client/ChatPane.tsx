@@ -10,6 +10,8 @@ import { quoteMessage, type MessageBookmark } from "../shared/bookmarks";
 import type { ModelChoice } from "../shared/model-choice";
 import type { ManagedSessionSummary } from "../shared/rpc";
 import { relativeTime } from "../shared/sidebar";
+import { sessionTone } from "../shared/sidebar-hub";
+import { tonePalette } from "./session-tone";
 import { Avatar } from "./Avatar";
 import { Composer } from "./chat/Composer";
 import { ChatStream } from "./chat/Stream";
@@ -258,6 +260,7 @@ function ManagedSessionsStrip({ colors, sessions, onOpen, onFollowUp }: {
   onFollowUp?(session: ManagedSessionSummary): void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const tones = tonePalette(colors);
   const urgentList = sessions.filter((s) => s.waitingForPermission || s.status === "error");
   const runningCount = sessions.filter((s) => !s.waitingForPermission && (s.status === "running" || s.status === "initializing")).length;
   const firstUrgent = urgentList[0] ?? null;
@@ -314,7 +317,7 @@ function ManagedSessionsStrip({ colors, sessions, onOpen, onFollowUp }: {
           {sessions.map((session) => {
             const urgent = session.waitingForPermission || session.status === "error";
             const active = session.status === "running" || session.status === "initializing";
-            const dotColor = urgent ? colors.statusDanger : active ? colors.accent : colors.foregroundMuted;
+            const dotColor = tones[sessionTone(session)];
             const statusText = session.waitingForPermission ? "需要你" : session.status === "error" ? "出错" : active ? "进行中" : relativeTime(session.updatedAt);
             return (
               <View

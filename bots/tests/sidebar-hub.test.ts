@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { automationRows, nextRunLabel } from "../shared/automations";
 import type { Routine } from "../shared/bot";
 import type { BotSummary, ManagedSessionSummary } from "../shared/rpc";
-import { botLatestAt, botNeedsYou, botSummaryLine, RECENT_SESSION_LIMIT, botRowSelection, runsElsewhere, runsElsewhereNote, sessionTitle, sidebarRowFill, splitChildSessions } from "../shared/sidebar-hub";
+import { botLatestAt, botNeedsYou, botSummaryLine, RECENT_SESSION_LIMIT, botRowSelection, runsElsewhere, runsElsewhereNote, sessionDetail, sessionTitle, sessionTone, sidebarRowFill, splitChildSessions } from "../shared/sidebar-hub";
 import type { WorkItem, WorkStatus } from "../shared/work";
 import { groupWork, workItemTarget } from "../shared/work-groups";
 
@@ -38,9 +38,48 @@ describe("child sessions under a bot", () => {
     expect(visible.length + older.length).toBe(sessions.length);
   });
 
-  it("titles a worker after its work item when it has one", () => {
-    expect(sessionTitle(session("w", { workTitle: "修复登录" }))).toBe("修复登录");
+  it("titles three workers on one work item by their own task names, with the item on the second line", () => {
+    const workTitle = "借鉴 Claude Projects：PR 盯守到可合并";
+    const workers = [
+      session("a", { title: "修 PR 重复变化不通知 + patrol.py 误判删除", subtitle: "paseo · bots/a", status: "running", workTitle }),
+      session("b", { title: "冲突预检超时", subtitle: "paseo · bots/b", workTitle }),
+      session("c", { title: "看板上限", subtitle: null, workTitle }),
+    ];
+    const titles = workers.map((worker) => sessionTitle(worker));
+    expect(titles).toEqual(["修 PR 重复变化不通知 + patrol.py 误判删除", "冲突预检超时", "看板上限"]);
+    expect(new Set(titles).size).toBe(3);
+    expect(workers.map((worker) => sessionDetail(worker))).toEqual([
+      `${workTitle} · paseo · bots/a`,
+      `${workTitle} · paseo · bots/b`,
+      workTitle,
+    ]);
+  });
+
+  it("falls back to the work item when a worker has no name of its own", () => {
+    expect(sessionTitle(session("w", { title: "未命名子会话", workTitle: "修复登录" }))).toBe("修复登录");
+    expect(sessionTitle(session("w", { title: " ", workTitle: "修复登录" }))).toBe("修复登录");
     expect(sessionTitle(session("w", { workTitle: "  " }))).toBe("session w");
+    // The work item isn't repeated under the title it already is.
+    expect(sessionDetail(session("w", { title: "未命名子会话", workTitle: "修复登录", subtitle: "paseo · b" }))).toBe("paseo · b");
+  });
+
+  it("leaves other sessions and archived workers as they were", () => {
+    expect(sessionTitle(session("s", { kind: "session", workTitle: "修复登录" }))).toBe("修复登录");
+    expect(sessionDetail(session("s", { kind: "session", workTitle: "修复登录", subtitle: "paseo" }))).toBe("paseo");
+    expect(sessionDetail(session("h", { kind: "bot_chat", subtitle: null }), "委派")).toBe("委派");
+    const archived = session("w", { archived: true, status: "error", workTitle: "修复登录", subtitle: "paseo · b" });
+    expect(sessionTitle(archived)).toBe("修复登录");
+    expect(sessionDetail(archived)).toBe("已归档");
+    expect(sessionDetail(session("p", { waitingForPermission: true, permissionSummary: "Bash", workTitle: "x" }))).toBe("Bash");
+  });
+
+  it("gives the same status the same dot in the sidebar and the 子会话 list", () => {
+    expect(sessionTone(session("r", { status: "running" }))).toBe("success");
+    expect(sessionTone(session("i", { status: "initializing" }))).toBe("success");
+    expect(sessionTone(session("p", { status: "running", waitingForPermission: true }))).toBe("warning");
+    expect(sessionTone(session("e", { status: "error" }))).toBe("danger");
+    expect(sessionTone(session("a", { status: "error", archived: true }))).toBe("muted");
+    expect(sessionTone(session("q"))).toBe("muted");
   });
 });
 
