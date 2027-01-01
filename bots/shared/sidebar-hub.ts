@@ -1,13 +1,8 @@
 import type { BotSummary, ManagedSessionSummary } from "./rpc";
 import { UNNAMED_SESSION } from "./workers";
 
-// What a bot's rows in Paseo's main sidebar show: the bot line, and its child sessions
-// under "主对话" with the older ones folded away.
-
-/** Sessions with nothing pressing still show when they moved within this long. */
-export const RECENT_SESSION_MS = 24 * 60 * 60 * 1000;
-/** At most this many quiet sessions show before the fold; pressing ones always do. */
-export const RECENT_SESSION_LIMIT = 5;
+// What a bot's rows in Paseo's main sidebar show: the bot line, 主对话, and the child
+// sessions that are working right now.
 
 const isRunning = (status: string) => status === "running" || status === "initializing";
 
@@ -17,8 +12,7 @@ export function isPressing(session: ManagedSessionSummary): boolean {
 }
 
 /**
- * A session's row title. A live worker goes by its own task name, the one the main chat's
- * 子会话 list shows, so several workers on one work item stay apart; the work item's title
+ * A session's row title. A live worker goes by its own task name, so several workers on one work item stay apart; the work item's title
  * only stands in when the worker has no name. Other sessions and archived workers go by
  * the work item they're on, when there is one.
  */
@@ -42,7 +36,7 @@ export function sessionDetail(session: ManagedSessionSummary, kindTag: string | 
   return where ? `${work} · ${where}` : work;
 }
 
-/** Which status colour a session's dot takes; the sidebar and the 子会话 list share it. */
+/** Which status colour a session's dot takes in the sidebar. */
 export type SessionTone = "warning" | "danger" | "success" | "muted";
 
 export function sessionTone(session: ManagedSessionSummary): SessionTone {
@@ -53,29 +47,13 @@ export function sessionTone(session: ManagedSessionSummary): SessionTone {
 }
 
 /**
- * Pressing sessions, then recent quiet ones up to the limit, keep the server's order; the
- * rest go behind "hide older", newest first. Nothing is dropped.
+ * The child sessions listed under a bot: only what's working, in the server's order. That's
+ * running, waiting for approval, or stopped on an error, for workers and the bot's other
+ * background sessions alike. Idle, finished and archived ones don't show here; their results
+ * are on the bot's home, which opens them.
  */
-export function splitChildSessions(
-  sessions: readonly ManagedSessionSummary[],
-  now: number = Date.now(),
-): { visible: ManagedSessionSummary[]; older: ManagedSessionSummary[] } {
-  const visible: ManagedSessionSummary[] = [];
-  const older: ManagedSessionSummary[] = [];
-  let quiet = 0;
-  for (const session of sessions) {
-    if (isPressing(session)) {
-      visible.push(session);
-      continue;
-    }
-    const recent = now - (Date.parse(session.updatedAt) || 0) <= RECENT_SESSION_MS;
-    if (recent && quiet < RECENT_SESSION_LIMIT) {
-      visible.push(session);
-      quiet += 1;
-    } else older.push(session);
-  }
-  older.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  return { visible, older };
+export function workingSessions(sessions: readonly ManagedSessionSummary[]): ManagedSessionSummary[] {
+  return sessions.filter(isPressing);
 }
 
 /** Approvals, errors and work waiting on the person. Older hosts send no summary, so their sessions are counted instead. */

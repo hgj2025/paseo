@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { automationRows, nextRunLabel } from "../shared/automations";
 import type { Routine } from "../shared/bot";
 import type { BotSummary, ManagedSessionSummary } from "../shared/rpc";
-import { botLatestAt, botNeedsYou, botSummaryLine, RECENT_SESSION_LIMIT, botRowSelection, runsElsewhere, runsElsewhereNote, sessionDetail, sessionTitle, sessionTone, sidebarRowFill, splitChildSessions } from "../shared/sidebar-hub";
+import { botLatestAt, botNeedsYou, botSummaryLine, botRowSelection, runsElsewhere, runsElsewhereNote, sessionDetail, sessionTitle, sessionTone, sidebarRowFill, workingSessions } from "../shared/sidebar-hub";
 import type { WorkItem, WorkStatus } from "../shared/work";
 import { groupWork, workItemTarget } from "../shared/work-groups";
 
@@ -21,21 +21,33 @@ function item(id: string, status: WorkStatus, updatedAt: string): WorkItem {
 }
 
 describe("child sessions under a bot", () => {
-  it("keeps pressing sessions and a few recent quiet ones, and folds the rest newest first", () => {
-    const quiet = Array.from({ length: RECENT_SESSION_LIMIT + 2 }, (_, index) => session(`q${index}`, { updatedAt: hoursAgo(index + 1) }));
+  it("lists only working sessions, in the server's order", () => {
     const sessions = [
+      session("idle", { updatedAt: hoursAgo(0.1) }),
       session("perm", { waitingForPermission: true, updatedAt: hoursAgo(200) }),
+      session("done", { status: "closed" }),
       session("run", { status: "running", updatedAt: hoursAgo(100) }),
-      ...quiet,
-      session("stale", { updatedAt: hoursAgo(48) }),
-      session("archived-recent", { archived: true, status: "error", updatedAt: hoursAgo(0.5) }),
-      session("archived-old", { archived: true, updatedAt: hoursAgo(72) }),
+      session("init", { status: "initializing" }),
+      session("err", { status: "error" }),
+      session("archived-idle", { archived: true }),
+      session("archived-error", { archived: true, status: "error", updatedAt: hoursAgo(0.5) }),
+      session("archived-running", { archived: true, status: "running" }),
+      session("archived-perm", { archived: true, waitingForPermission: true }),
     ];
-    const { visible, older } = splitChildSessions(sessions, NOW);
-    expect(visible.map((s) => s.id)).toEqual(["perm", "run", "q0", "q1", "q2", "q3", "q4"]);
-    // Nothing is dropped, and an archived error isn't pressing.
-    expect(older.map((s) => s.id)).toEqual(["archived-recent", "q5", "q6", "stale", "archived-old"]);
-    expect(visible.length + older.length).toBe(sessions.length);
+    expect(workingSessions(sessions).map((s) => s.id)).toEqual(["perm", "run", "init", "err"]);
+  });
+
+  it("shows the bot's other background sessions only while they're working", () => {
+    const sessions = [
+      session("channel-idle", { kind: "session" }),
+      session("channel-running", { kind: "session", status: "running" }),
+      session("handoff-idle", { kind: "handoff" }),
+      session("delegated-waiting", { kind: "bot_chat", waitingForPermission: true }),
+      session("delegated-done", { kind: "bot_chat", status: "idle" }),
+    ];
+    expect(workingSessions(sessions).map((s) => s.id)).toEqual(["channel-running", "delegated-waiting"]);
+    // Nothing working leaves only 主对话 under the bot: no fold of older sessions either.
+    expect(workingSessions([session("a"), session("b", { archived: true })])).toEqual([]);
   });
 
   it("titles three workers on one work item by their own task names, with the item on the second line", () => {
@@ -73,7 +85,7 @@ describe("child sessions under a bot", () => {
     expect(sessionDetail(session("p", { waitingForPermission: true, permissionSummary: "Bash", workTitle: "x" }))).toBe("Bash");
   });
 
-  it("gives the same status the same dot in the sidebar and the 子会话 list", () => {
+  it("gives each status its own dot", () => {
     expect(sessionTone(session("r", { status: "running" }))).toBe("success");
     expect(sessionTone(session("i", { status: "initializing" }))).toBe("success");
     expect(sessionTone(session("p", { status: "running", waitingForPermission: true }))).toBe("warning");

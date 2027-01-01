@@ -707,8 +707,6 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       }}
       onResetMain={() => select({ botId: selectedBot.id, chatId: null, main: true })}
       onSetDefaultModel={(choice) => patchBot(selectedBot.id, choice)}
-      onOpenManaged={(session) => openManagedSession(selectedBot, session)}
-      onFollowUpManaged={(session) => followUpManagedSession(selectedBot, session)}
       onOpenAgent={(() => {
         const openAgent = navigation?.openAgent;
         const botHost = resolveHost(selectedBot.hostId);
@@ -943,14 +941,12 @@ interface SelectedChatProps {
   onStarted(chatId: string): void;
   onSetDefaultModel(choice: ModelChoice): void;
   onResetMain(): void;
-  onOpenManaged?(session: ManagedSessionSummary): void;
-  onFollowUpManaged?(session: ManagedSessionSummary): void;
   onOpenAgent?(agentId: string): void;
   onOpenChat(chatId: string): void;
   onOpenBotChat?(botId: string, chatId: string): void;
 }
 
-function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, onBack, onBotMenu, onTogglePanel, onStarted, onSetDefaultModel, onResetMain, onOpenManaged, onFollowUpManaged, onOpenAgent, onOpenChat, onOpenBotChat }: SelectedChatProps) {
+function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, onBack, onBotMenu, onTogglePanel, onStarted, onSetDefaultModel, onResetMain, onOpenAgent, onOpenChat, onOpenBotChat }: SelectedChatProps) {
   const host = useBotHost(bot.hostId, localHost);
   const botChats = useBotChats(host, bot.id);
   const managedSessions = useManagedSessions(host, bot.id);
@@ -1072,8 +1068,6 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       onSetDefaultModel={onSetDefaultModel}
       onResetMain={selection.main || chat.agent?.labels?.[MAIN_CHAT_LABEL] === "true" ? () => void handleResetMain() : undefined}
       managedSessions={managedSessions.data ?? []}
-      onOpenManaged={onOpenManaged}
-      onFollowUpManaged={onFollowUpManaged}
       onOpenAgent={onOpenAgent}
       panelOpen={panelOpen}
       hostHeader={hostHeader}

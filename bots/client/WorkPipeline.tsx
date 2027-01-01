@@ -1,15 +1,16 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, Modal, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
+import { ExternalLink, Icon, Modal, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { cleared, isApproved, isOpenLane, laneLine, RAIL, slowestLane, type Lane } from "../shared/pipeline";
 import { workActRpc } from "../shared/rpc";
 import { relativeTime } from "../shared/sidebar";
 import { shortTime, type WorkItem, type WorkStatus } from "../shared/work";
 import { workItemTarget } from "../shared/work-groups";
-import { confirmDialog, errorText } from "./native";
+import { hasOutput, workOutput, type WorkOutput } from "../shared/work-output";
+import { confirmDialog, errorText, useHover } from "./native";
 import { Button, DrillRow, FormTextArea, PressableRow, RowText, StatusBadge, type BadgeVariant } from "./panel/controls";
 import { ui } from "./typography";
 
@@ -32,13 +33,45 @@ const WORK_BADGES: Record<WorkStatus, { label: string; variant: BadgeVariant }> 
 const checker = (lane: Lane) => lane.verifier || lane.verdict?.session || null;
 const openLanes = (item: WorkItem) => (item.lanes ?? []).filter(isOpenLane);
 
-function badgeOf(item: WorkItem): { label: string; variant: BadgeVariant } {
-  const lane = slowestLane(item.lanes ?? []);
-  if (!lane || item.status === "waiting_user") return WORK_BADGES[item.status];
-  if (lane.stuck) return { label: "卡住", variant: "error" };
-  if (lane.stage === "land") return isApproved(lane) ? { label: "落地中", variant: "muted" } : { label: "等你同意", variant: "warning" };
-  if (lane.stage === "live") return { label: "等你复验", variant: "warning" };
-  return { label: lane.stage === "verify" ? "验收中" : "开发中", variant: "muted" };
+function OpenSession({ colors, onPress }: { colors: Colors; onPress(): void }) {
+  const { hovered, hoverProps } = useHover();
+  const tint = hovered ? colors.foreground : colors.foregroundMuted;
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel="打开做这项的会话，可在里面继续跟进" onPress={onPress} hitSlop={4} {...hoverProps} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+      <Text style={{ fontSize: ui(12), color: tint }}>打开会话</Text>
+      <Icon name="ArrowUpRight" size={12} color={tint} />
+    </Pressable>
+  );
+}
+
+/** The item's own state while it waits on a decision or has no pipeline to go by; otherwise the pipeline's. */
+function badgeOf(item: WorkItem, output: WorkOutput): { label: string; variant: BadgeVariant } {
+  if (!output.status || item.status === "waiting_user") return WORK_BADGES[item.status];
+  return { label: output.status.label, variant: output.status.tone };
+}
+
+/**
+ * What the item produced, under its row: pull requests (to the browser), branch and commit, and the
+ * session that did it. Opening that session is also how the person follows up with the worker.
+ */
+function OutputLine({ colors, output, dense, onOpenAgent }: { colors: Colors; output: WorkOutput; dense?: boolean; onOpenAgent?(agentId: string): void }) {
+  const muted = { fontSize: ui(12), color: colors.foregroundMuted } as const;
+  const code = [output.branch, output.sha].filter(Boolean).join(" · ");
+  const session = output.sessionId;
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 12, rowGap: 4, paddingHorizontal: dense ? 12 : 16, paddingBottom: dense ? 8 : 12, marginTop: -4 }}>
+      {output.pullRequests.map((pr) => (
+        <ExternalLink key={pr.url} href={pr.url} accessibilityLabel={`在 GitHub 打开 ${pr.label}`}>{pr.label}</ExternalLink>
+      ))}
+      {code ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 }}>
+          <Icon name="GitBranch" size={12} color={colors.foregroundMuted} />
+          <Text numberOfLines={1} selectable style={{ ...muted, flexShrink: 1 }}>{code}</Text>
+        </View>
+      ) : null}
+      {session && onOpenAgent ? <OpenSession colors={colors} onPress={() => onOpenAgent(session)} /> : null}
+    </View>
+  );
 }
 
 /** 开发 ─ 验收 ─ 落地 ─ 复验, with where the change is now. */
@@ -160,7 +193,8 @@ export function WorkRow({ colors, botId, item, badge = true, dense, actions, ...
   const [shown, setShown] = useState(false);
   const lanes = openLanes(item);
   const lane = slowestLane(lanes);
-  const mark = badgeOf(item);
+  const output = workOutput(item);
+  const mark = badgeOf(item, output);
   const hint = lane ? `${laneLine(lane)}${lanes.length > 1 ? ` · 共 ${lanes.length} 个分支` : ""}` : [item.note || item.goal, item.links.at(-1)].filter(Boolean).join(" · ");
   const side = dense ? 12 : 16;
   return (
@@ -180,6 +214,7 @@ export function WorkRow({ colors, botId, item, badge = true, dense, actions, ...
           </View>
         )}
       </PressableRow>
+      {hasOutput(output) ? <OutputLine colors={colors} output={output} dense={dense} onOpenAgent={open.onOpenAgent} /> : null}
       {actions && lane && lanes.length === 1 && laneChoices(lane, false).length ? (
         <View style={{ paddingHorizontal: side, paddingBottom: side }}>
           <LaneActions colors={colors} botId={botId} item={item} lane={lane} />

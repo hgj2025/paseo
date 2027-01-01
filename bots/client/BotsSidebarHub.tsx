@@ -11,7 +11,7 @@ import { Avatar, AvatarTheme } from "./Avatar";
 import { RenameDialog } from "./BotDialogs";
 import { useAllManagedSessions, useChatInvalidation } from "./data";
 import { hostIsOffline, relativeTime } from "../shared/sidebar";
-import { botLatestAt, botNeedsYou, botRowSelection, botSummaryLine, runsElsewhere, runsElsewhereNote, sessionDetail, sessionTitle, sessionTone, sidebarRowFill, splitChildSessions } from "../shared/sidebar-hub";
+import { botLatestAt, botNeedsYou, botRowSelection, botSummaryLine, runsElsewhere, runsElsewhereNote, sessionDetail, sessionTitle, sessionTone, sidebarRowFill, workingSessions } from "../shared/sidebar-hub";
 import { nativeTokens } from "./native";
 import { tonePalette } from "./session-tone";
 import { confirmDialog } from "./native";
@@ -145,8 +145,6 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
   const managedQuery = useAllManagedSessions(settings.status === "ready" && bots.length > 0, localHostId || undefined);
   const byBotId = managedQuery.data?.byBotId ?? {};
   const summaryByBotId = managedQuery.data?.summaryByBotId ?? NO_SUMMARIES;
-  // Folds of older child sessions start closed and aren't saved.
-  const [olderOpen, setOlderOpen] = useState<Record<string, boolean>>({});
 
   const hostLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -409,9 +407,7 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                 const needsYou = botNeedsYou(sessions, summary);
                 const summaryLine = botSummaryLine(sessions, summary);
                 const latestAt = botLatestAt(sessions, summary);
-                const { visible: recentSessions, older: olderSessions } = splitChildSessions(sessions);
-                const showOlder = olderOpen[bot.id] === true;
-                const visibleSessions = showOlder ? [...recentSessions, ...olderSessions] : recentSessions;
+                const visibleSessions = workingSessions(sessions);
                 const repoCount = bot.repos?.length ?? 0;
                 const elsewhere = runsElsewhere(bot.hostId, localHostId);
                 const hostTag = elsewhere ? (hostLabels.get(bot.hostId!) ?? "另一台主机") : null;
@@ -499,27 +495,9 @@ function SidebarHubContent({ theme, layout, active, navigation, dismiss, openScr
                           </Text>
                           {summary?.mainAt ? <Text style={[styles.timeText, { color: colors.foregroundMuted }]}>{relativeTime(summary.mainAt)}</Text> : null}
                         </Pressable>
-                        {recentSessions.map((session) => (
+                        {visibleSessions.map((session) => (
                           <ChildSessionRow key={session.id} session={session} selected={activeAgentId === session.id} colors={colors} fills={fills} palette={palette} onPress={() => openManagedSession(bot, session)} />
                         ))}
-                        {olderSessions.length > 0 ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityState={{ expanded: showOlder }}
-                            onPress={() => setOlderOpen((current) => ({ ...current, [bot.id]: !showOlder }))}
-                            style={(state) => [styles.workerRow, { backgroundColor: sidebarRowFill({ selected: false, hovered: isInteractiveState(state) }, fills) }]}
-                          >
-                            <Icon name={showOlder ? "ChevronDown" : "ChevronRight"} size={12} color={colors.foregroundMuted} />
-                            <Text style={[styles.moreText, { color: colors.foregroundMuted }]}>
-                              {showOlder ? "隐藏更早的" : `更早的 ${olderSessions.length} 个`}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                        {showOlder
-                          ? olderSessions.map((session) => (
-                              <ChildSessionRow key={session.id} session={session} selected={activeAgentId === session.id} colors={colors} fills={fills} palette={palette} onPress={() => openManagedSession(bot, session)} />
-                            ))
-                          : null}
                       </View>
                     ) : null}
                   </View>
@@ -1003,9 +981,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     flex: 1,
     minWidth: 0,
-  },
-  moreText: {
-    fontSize: 11,
   },
   dot: {
     width: 6,

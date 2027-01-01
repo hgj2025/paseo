@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View, type LayoutRectangle } from "react-native";
 import type { toWire } from "../shared/attachments";
@@ -9,9 +9,6 @@ import { displayTitle, MAIN_CHAT_LABEL, MAIN_CHAT_TITLE } from "../shared/chat";
 import { quoteMessage, type MessageBookmark } from "../shared/bookmarks";
 import type { ModelChoice } from "../shared/model-choice";
 import type { ManagedSessionSummary } from "../shared/rpc";
-import { relativeTime } from "../shared/sidebar";
-import { sessionTone } from "../shared/sidebar-hub";
-import { tonePalette } from "./session-tone";
 import { Avatar } from "./Avatar";
 import { Composer } from "./chat/Composer";
 import { ChatStream } from "./chat/Stream";
@@ -58,10 +55,8 @@ export interface ChatPaneProps {
   isMain?: boolean;
   /** Starts a fresh context for the main chat (archives the old one). */
   onResetMain?(): void;
-  /** Managed child sessions shown in a collapsible summary drawer under the header when viewing 主对话. */
+  /** The bot's child sessions; a running delegated bot chat keeps 主对话 from being renewed. */
   managedSessions?: readonly ManagedSessionSummary[];
-  onOpenManaged?(session: ManagedSessionSummary): void;
-  onFollowUpManaged?(session: ManagedSessionSummary): void;
   onOpenAgent?(agentId: string): void;
 }
 
@@ -76,7 +71,7 @@ export interface OutgoingMessage {
   continues?: string;
 }
 
-export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, hostHeader = false, isMain = false, onResetMain, managedSessions = [], onOpenManaged, onFollowUpManaged, onOpenAgent, onBack, onBotMenu, onTogglePanel, onStart, onSetDefaultModel, onOpenChat, onOpenBotChat }: ChatPaneProps) {
+export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, hostHeader = false, isMain = false, onResetMain, managedSessions = [], onOpenAgent, onBack, onBotMenu, onTogglePanel, onStart, onSetDefaultModel, onOpenChat, onOpenBotChat }: ChatPaneProps) {
   const running = chat.agent?.status === "running" || chat.agent?.status === "initializing";
   // Sent messages show at once; each goes when the timeline has its own copy.
   const pendingKey = composerDraftKey(host.key, bot.id, chatId);
@@ -130,14 +125,6 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         onResetMain={mainMode && chatId !== null && onResetMain ? onResetMain : undefined}
         onBookmarks={() => setBookmarksOpen(true)}
       />
-      {mainMode && managedSessions.length > 0 ? (
-        <ManagedSessionsStrip
-          colors={colors}
-          sessions={managedSessions}
-          onOpen={onOpenManaged}
-          onFollowUp={onFollowUpManaged}
-        />
-      ) : null}
       {(chatId === null && pending.length === 0) || (empty && !revealBookmark) ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 24 }}>
           <Avatar avatar={bot.avatar} size={56} />
@@ -247,119 +234,6 @@ function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onBack
       {/* On desktop the open panel owns its close button, so the toggle hides (workspace-explorer-toggle.tsx). */}
       {compact || !panelOpen ? (
         <HeaderButton colors={colors} compact={compact} icon="PanelRight" label="Bot 设置" expanded={panelOpen} onPress={onTogglePanel} />
-      ) : null}
-    </View>
-  );
-}
-
-/** Collapsible Orca-style child-session bar under 主对话 header: quiet 1-line summary by default, expands into a clean structured task list. */
-function ManagedSessionsStrip({ colors, sessions, onOpen, onFollowUp }: {
-  colors: Colors;
-  sessions: readonly ManagedSessionSummary[];
-  onOpen?(session: ManagedSessionSummary): void;
-  onFollowUp?(session: ManagedSessionSummary): void;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const tones = tonePalette(colors);
-  const urgentList = sessions.filter((s) => s.waitingForPermission || s.status === "error");
-  const runningCount = sessions.filter((s) => !s.waitingForPermission && (s.status === "running" || s.status === "initializing")).length;
-  const firstUrgent = urgentList[0] ?? null;
-  const summaryParts = [
-    urgentList.length ? `${urgentList.length} 需要你` : null,
-    runningCount ? `${runningCount} 进行中` : null,
-    !urgentList.length && !runningCount ? "全部空闲" : null,
-  ].filter(Boolean);
-
-  return (
-    <View style={{ borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: colors.surface0 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, minHeight: 34, paddingVertical: 4 }}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={expanded ? "收起子会话列表" : "展开子会话列表"}
-          accessibilityState={{ expanded }}
-          onPress={() => setExpanded((v) => !v)}
-          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 3, paddingHorizontal: 6, marginLeft: -6, borderRadius: 6, backgroundColor: pressed ? colors.surface1 : "transparent" })}
-        >
-          <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foregroundMuted} />
-          <Text style={{ fontSize: ui(12), fontWeight: "500", color: colors.foreground }}>
-            {`子会话 (${sessions.length})`}
-          </Text>
-          <Text style={{ fontSize: ui(12), color: urgentList.length ? colors.statusDanger : colors.foregroundMuted }}>
-            {summaryParts.join(" · ")}
-          </Text>
-        </Pressable>
-        {!expanded && firstUrgent ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`处理 ${firstUrgent.title}`}
-            onPress={() => onOpen?.(firstUrgent)}
-            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 1, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, borderWidth: 1, borderColor: colors.statusDanger, backgroundColor: pressed ? colors.surface2 : colors.surface1 })}
-          >
-            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.statusDanger }} />
-            <Text numberOfLines={1} style={{ fontSize: ui(11), color: colors.foreground, flexShrink: 1 }}>
-              {firstUrgent.title}
-            </Text>
-            <Icon name="ArrowUpRight" size={11} color={colors.statusDanger} />
-          </Pressable>
-        ) : null}
-        <View style={{ flex: 1 }} />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={expanded ? "收起" : "查看全部子会话"}
-          onPress={() => setExpanded((v) => !v)}
-          style={({ pressed }) => ({ paddingHorizontal: 6, paddingVertical: 3, borderRadius: 6, backgroundColor: pressed ? colors.surface1 : "transparent" })}
-        >
-          <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>{expanded ? "收起" : "展开"}</Text>
-        </Pressable>
-      </View>
-      {expanded ? (
-        <ScrollView style={{ maxHeight: 220 }} contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 8, gap: 4 }}>
-          {sessions.map((session) => {
-            const urgent = session.waitingForPermission || session.status === "error";
-            const active = session.status === "running" || session.status === "initializing";
-            const dotColor = tones[sessionTone(session)];
-            const statusText = session.waitingForPermission ? "需要你" : session.status === "error" ? "出错" : active ? "进行中" : relativeTime(session.updatedAt);
-            return (
-              <View
-                key={session.id}
-                style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, borderWidth: 1, borderColor: urgent ? colors.statusDanger : colors.border, backgroundColor: colors.surface1 }}
-              >
-                <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor, flexShrink: 0 }} />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`打开子会话 ${session.title}`}
-                  onPress={() => onOpen?.(session)}
-                  style={{ flex: 1, minWidth: 0 }}
-                >
-                  <Text numberOfLines={1} style={{ fontSize: ui(13), fontWeight: "500", color: colors.foreground }}>
-                    {session.title}
-                  </Text>
-                  <Text numberOfLines={1} style={{ fontSize: ui(11), color: urgent ? colors.statusDanger : colors.foregroundMuted }}>
-                    {[session.waitingForPermission && session.permissionSummary ? `待批：${session.permissionSummary}` : session.subtitle, statusText].filter(Boolean).join(" · ")}
-                  </Text>
-                </Pressable>
-                {onFollowUp ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`在主对话跟进 ${session.title}`}
-                    onPress={() => { setExpanded(false); onFollowUp(session); }}
-                    style={({ pressed }) => ({ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface0 })}
-                  >
-                    <Text style={{ fontSize: ui(11), color: colors.foreground }}>跟进</Text>
-                  </Pressable>
-                ) : null}
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`跳转到 ${session.title}`}
-                  onPress={() => onOpen?.(session)}
-                  style={({ pressed }) => ({ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface0 })}
-                >
-                  <Text style={{ fontSize: ui(11), color: colors.foreground }}>打开</Text>
-                </Pressable>
-              </View>
-            );
-          })}
-        </ScrollView>
       ) : null}
     </View>
   );
