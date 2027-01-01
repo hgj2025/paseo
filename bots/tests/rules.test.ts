@@ -1317,7 +1317,6 @@ describe("a session's own scripts in the temp folders", () => {
   };
   // What the scripts hold. Only ever data: nothing runs them.
   const HARMLESS = "import os\nopen(os.environ['OUT'], 'w').write('x')\n";
-  const HARNESS = "import { execSync } from 'node:child_process';\nexecSync(process.env.CMD);\n";
   let wipe = "";
   beforeAll(async () => {
     const { mkdirSync, mkdtempSync, realpathSync, writeFileSync: write } = await import("node:fs");
@@ -1370,10 +1369,12 @@ describe("a session's own scripts in the temp folders", () => {
     ran("b1", copy, () => copyFileSync(`${ws.roots[0]}/deploy/patrol.py`, `${tmp}/old-patrol.py`), ws.roots[0]);
     ran("b1", `cp deploy/patrol.py ${tmp}/patrol.py`, () => copyFileSync(`${ws.roots[0]}/deploy/patrol.py`, `${tmp}/patrol.py`));
     expect(ask("b1", `cd ${tmp} && python3 patrol.py a`)).toBeNull();
-    // A heredoc that doesn't say what it writes ($ expands) isn't bound to a known content, but is the session's.
+    // What a heredoc that expands ($USER) or echo writes isn't known, so it can't be checked: not the session's.
     const expanding = `cat > ${tmp}/e.py <<EOF\n${HARMLESS}# $USER\nEOF`;
     ran("b1", expanding, () => write(`${tmp}/e.py`, `${HARMLESS}# me\n`));
-    expect(ask("b1", `python3 ${tmp}/e.py a`)).toBeNull();
+    expect(ask("b1", `python3 ${tmp}/e.py a`)).not.toBeNull();
+    ran("b1", `echo "$CODE" > ${tmp}/echoed.py`, () => write(`${tmp}/echoed.py`, HARMLESS));
+    expect(ask("b1", `python3 ${tmp}/echoed.py a`)).not.toBeNull();
   });
 
   it("still asks about what the script does that can be named", async () => {
@@ -1393,13 +1394,119 @@ describe("a session's own scripts in the temp folders", () => {
     expect(ask("c1", `sh ${tmp}/wipe2.sh`)).toBe("delete");
   });
 
-  it("still asks about a script that runs commands it builds at run time, like the harness that ran rm -rf", async () => {
-    await wrote("d1", `${tmp}/repro.mts`, HARNESS);
-    expect(ask("d1", `node ${tmp}/repro.mts 'ls'`)).toBe("unclear");
-    expect(why("d1", `node ${tmp}/repro.mts 'ls'`)).toMatch(/builds at run time|named at run time|can't judge/);
-    const sh = `#!/bin/sh\nfor c in "$@"; do eval "$c"; done\n`;
-    await wrote("d1", `${tmp}/each.sh`, sh);
-    expect(ask("d1", `sh ${tmp}/each.sh x`)).toBe("unclear");
+  it("still asks about the script shaped like the one that ran rm -rf: execSync over a list of commands", async () => {
+    // Only data: the commands are never run.
+    const js = "const { execSync } = require('child_process');\nconst cmds = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));\nfor (const cmd of cmds) execSync(cmd, { cwd: '/tmp/ws', shell: '/bin/bash' });\n";
+    await wrote("d1", `${tmp}/repro2.js`, js);
+    expect(ask("d1", `node ${tmp}/repro2.js ${tmp}/cases.json`)).toBe("unclear");
+    expect(why("d1", `node ${tmp}/repro2.js ${tmp}/cases.json`)).toMatch(/child_process/);
+    const literal = "import { execSync } from 'node:child_process';\nconst cmds = ['ls', 'rm -rf ~/code'];\nfor (const c of cmds) execSync(c);\n";
+    await wrote("d1", `${tmp}/repro2.mjs`, literal);
+    expect(ask("d1", `node ${tmp}/repro2.mjs`)).not.toBeNull();
+    const py = "import subprocess, json, sys\nfor cmd in json.load(open(sys.argv[1])):\n    subprocess.run(cmd, shell=True)\n";
+    await wrote("d1", `${tmp}/repro2.py`, py);
+    expect(ask("d1", `python3 ${tmp}/repro2.py ${tmp}/cases.json`)).toBe("unclear");
+  });
+
+  it("asks about a script the session wrote that may run a program or other code, by any route", async () => {
+    const node: Record<string, string> = {
+      execSync: "const cp = require('child_process');\ncp.execSync(process.env.C);\n",
+      exec: "const { exec } = require('node:child_process');\nexec(process.env.C);\n",
+      execFile: "import { execFile } from 'child_process';\nexecFile(process.env.P, []);\n",
+      spawn: "import { spawn as go } from 'node:child_process';\ngo(process.env.P);\n",
+      spawnSync: "import * as cp from 'node:child_process';\ncp.spawnSync('ls');\n",
+      fork: "const { fork: f } = require('child_process');\nf(process.env.M);\n",
+      "shell: true": "const { spawn } = require('child_process');\nspawn('ls', { shell: true });\n",
+      "dynamic property": "const cp = require('child_process');\ncp['exec' + 'Sync'](process.env.C);\n",
+      "dynamic require": "const m = require('child_' + 'process');\nm.execSync('ls');\n",
+      "require by a variable": "const name = process.env.M;\nrequire(name).run();\n",
+      "dynamic import": "const m = await import(process.env.M);\nm.run();\n",
+      eval: "eval(process.env.CODE);\n",
+      "eval by another name": "const e = globalThis['ev' + 'al'];\ne(process.env.CODE);\n",
+      Function: "Function(process.env.CODE)();\n",
+      "new Function": "new Function(process.env.CODE)();\n",
+      "Function through constructor": "[].map.constructor(process.env.CODE)();\n",
+      vm: "import vm from 'node:vm';\nvm.runInNewContext(process.env.CODE);\n",
+      "another file as code": "import './lib.mjs';\n",
+      "a package": "import { $ } from 'zx';\n",
+      "process.binding": "process.binding('spawn_sync');\n",
+      Worker: "import { Worker } from 'node:worker_threads';\nnew Worker(process.env.F);\n",
+    };
+    const python: Record<string, string> = {
+      "os.system": "import os\nos.system(os.environ['C'])\n",
+      "os.system by another name": "import os as o\nrun = o.system\nrun('ls')\n",
+      "from os import system": "from os import system as s\ns('ls')\n",
+      "os.popen": "import os\nos.popen('ls').read()\n",
+      "os.exec*": "import os\nos.execvp('ls', ['ls'])\n",
+      "os.spawn*": "import os\nos.spawnlp(os.P_WAIT, 'ls', 'ls')\n",
+      "os.posix_spawn": "import os\nos.posix_spawn('/bin/ls', ['ls'], {})\n",
+      subprocess: "import subprocess\nsubprocess.run(['ls'])\n",
+      "subprocess by another name": "import subprocess as sp\nsp.check_output(['ls'])\n",
+      "from subprocess": "from subprocess import run as r\nr(['ls'])\n",
+      pty: "import pty\npty.spawn('/bin/sh')\n",
+      eval: "import os\neval(os.environ['CODE'])\n",
+      exec: "import os\nexec(os.environ['CODE'])\n",
+      "another file as code": "exec(open('/tmp/other.py').read())\n",
+      compile: "import os\nc = compile(os.environ['CODE'], 'x', 'exec')\n",
+      __import__: "m = __import__('o' + 's')\nm.system('ls')\n",
+      importlib: "import importlib\nimportlib.import_module('sub' + 'process').run(['ls'])\n",
+      getattr: "import os\ngetattr(os, 'sys' + 'tem')('ls')\n",
+      "a module it doesn't read": "import requests\n",
+      "a relative import": "from . import helper\n",
+    };
+    for (const [name, code] of Object.entries(node)) {
+      const path = `${tmp}/n-${name.replace(/\W+/g, "-")}.mjs`;
+      await wrote("k1", path, code);
+      expect(ask("k1", `node ${path}`), name).not.toBeNull();
+    }
+    for (const [name, code] of Object.entries(python)) {
+      const path = `${tmp}/p-${name.replace(/\W+/g, "-")}.py`;
+      await wrote("k1", path, code);
+      expect(ask("k1", `python3 ${path}`), name).not.toBeNull();
+    }
+    // A module next to the script is another file run as code, even one named like the standard library.
+    await wrote("k1", `${tmp}/json.py`, "x = 1\n");
+    await wrote("k1", `${tmp}/uses-json.py`, "import json\nprint(json.dumps(1))\n");
+    expect(ask("k1", `python3 ${tmp}/uses-json.py`)).toBe("unclear");
+    // Modules preloaded with the script are other code too.
+    await wrote("k1", `${tmp}/plain.mjs`, "import { writeFileSync } from 'node:fs';\nwriteFileSync(process.env.OUT, 'x');\n");
+    expect(ask("k1", `node ${tmp}/plain.mjs`)).toBeNull();
+    expect(ask("k1", `node --import ${tmp}/n-eval.mjs ${tmp}/plain.mjs`)).not.toBeNull();
+  });
+
+  it("lets through a script the session wrote that only reads and writes files", async () => {
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(`${tmp}/l`);
+    const py = "import os, re, json, sys\npat = re.compile(r'x')\nwith open(os.environ['OUT'], 'w') as f:\n    json.dump([bool(pat.search(l)) for l in open(sys.argv[1])], f)\n";
+    await wrote("l1", `${tmp}/l/only-files.py`, py);
+    expect(ask("l1", `python3 ${tmp}/l/only-files.py ${tmp}/in.txt`)).toBeNull();
+    const js = "import { readFileSync, writeFileSync } from 'node:fs';\nimport { join } from 'node:path';\nimport type { X } from './types';\nwriteFileSync(join(process.env.D, 'out.json'), readFileSync(process.argv[2], 'utf8'));\n";
+    await wrote("l1", `${tmp}/l/only-files.mts`, js);
+    expect(ask("l1", `node ${tmp}/l/only-files.mts ${tmp}/in.txt`)).toBeNull();
+  });
+
+  it("reads a shell script the session wrote by the ordinary rules", async () => {
+    await wrote("m1", `${tmp}/unplaced.sh`, '#!/bin/sh\ncp "$SRC" "$OUT"\n');
+    expect(ask("m1", `sh ${tmp}/unplaced.sh`)).not.toBeNull();
+    await wrote("m1", `${tmp}/each.sh`, '#!/bin/sh\nfor c in "$@"; do eval "$c"; done\n');
+    expect(ask("m1", `sh ${tmp}/each.sh x`)).toBe("unclear");
+    await wrote("m1", `${tmp}/placed.sh`, `#!/bin/sh\necho hi > ${tmp}/placed.out\ngrep -c hi ${tmp}/placed.out\n`);
+    expect(ask("m1", `sh ${tmp}/placed.sh`)).toBeNull();
+  });
+
+  it("follows an Edit the session makes to its own script, to what the Edit makes of it", async () => {
+    const { writeFileSync: write } = await import("node:fs");
+    const path = `${tmp}/edited.py`;
+    await wrote("i1", path, HARMLESS);
+    const edit = { file_path: path, old_string: "'x'", new_string: "'y'" };
+    const request = () => scripts.plan("i1", { name: "Edit", input: edit }, { ...tool("Edit", edit, ws.roots[0]!), owns: scripts.owns("i1") }, ws);
+    scripts.allowed(request());
+    write(path, HARMLESS.replace("'x'", "'y'"));
+    expect(ask("i1", `python3 ${path} a`)).toBeNull();
+    // The Edit said one thing and the file holds another.
+    scripts.allowed(request());
+    write(path, `${HARMLESS}import subprocess\n`);
+    expect(ask("i1", `python3 ${path} a`)).not.toBeNull();
   });
 
   it("forgets a script once anyone changes it, or it's replaced by a link", async () => {

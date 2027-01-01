@@ -12,14 +12,16 @@ import { committedInGit, fileProbe, lastReadSha, readLocalScript } from "./scrip
 // in /tmp. A copy this session made there of the project's own code (`cp
 // deploy/patrol.py /tmp/old/`) is read the way that code is (trustedScript in
 // shared/effects.ts): releases, credentials and deletes it can place still ask.
-// A script the session wrote itself (Write, `cat > … <<'EOF'`, `echo … >`,
-// `git show … >`) is forgiven only the paths it can't place: whatever it runs
-// that's built at run time still asks, so a harness that runs the commands it's
-// given is stopped.
+// A script the session wrote itself (Write, an Edit of one it wrote, `cat > …
+// <<'EOF'` that expands nothing) is its own only when it's Python or JavaScript
+// that surely runs no other program or code (scriptRunsPrograms in
+// shared/script-effects.ts); then it's forgiven the paths it can't place. A
+// shell script it wrote is read by the ordinary rules, command by command.
 //
 // Only what the session asked to do is seen here, so a file counts once it's on
-// disk as the session left it: its sha256 is taken, and checked against what the
-// request said it would write when that's known. A file someone else changes
+// disk as the session left it: its sha256 is taken and must be what the request
+// said it would write. A creation whose content isn't known (`echo "$X" >`,
+// `git show … >`, a patch) isn't recorded. A file someone else changes
 // afterwards no longer matches and is judged as before. The records live in
 // memory: a plugin reload forgets them, and every script is judged as before.
 
@@ -35,8 +37,8 @@ interface Made {
   kind: OwnedScript;
   /** The sha256 of the file as the session left it; null until it's been seen. */
   sha256: string | null;
-  /** What the request said the file would hold, when it said; null when it didn't. */
-  expected: string[] | null;
+  /** The sha256 values what the request said the file would hold can have. */
+  expected: string[];
   /** When the request that makes it went ahead. */
   since: number;
 }
@@ -108,9 +110,14 @@ export class OwnScripts {
       if (change.how === "remove") continue;
       written.push(path);
       if (!isTempItem(path)) continue;
-      // Write says what the file will hold; an edit or a patch changes the session's own file.
-      if (change.how === "overwrite" && changes.length === 1 && typeof input.content === "string") made.push({ path, text: input.content });
-      else if (change.how === "overwrite" || subject.owns?.(path)) made.push({ path });
+      // Write says what the file will hold, and an Edit of the session's own file what it turns into;
+      // anything else (a patch, several files) isn't recorded, since what it leaves can't be checked.
+      if (changes.length !== 1) continue;
+      if (change.how === "overwrite" && typeof input.content === "string") made.push({ path, text: input.content });
+      else if (change.how === "edit" && subject.owns?.(path) === "authored") {
+        const text = editedText(path, input);
+        if (text !== null) made.push({ path, text });
+      }
     }
     return { agentId, made, written, unplaced: false };
   }
@@ -170,19 +177,20 @@ export class OwnScripts {
     };
     const seen = ownFile(path);
     if (seen === "missing" || (seen && seen.mtimeMs < made.since - CLOCK_SLACK_MS)) return Date.now() - made.since > SETTLE_MS ? forget() : false;
-    if (!seen || (made.expected && !made.expected.includes(seen.sha256))) return forget();
+    if (!seen || !made.expected.includes(seen.sha256)) return forget();
     made.sha256 = seen.sha256;
     return true;
   }
 }
 
 /**
- * What a creation comes to: the sha256 values it may have (null when that isn't known) and how it's the
- * session's. Null when a source isn't one to pass on.
+ * What a creation comes to: the sha256 values it may have and how it's the
+ * session's. Null when a source isn't one to pass on, or what it holds isn't known.
  */
-function expectedSha(creation: ScriptCreation, owns: (path: string) => OwnedScript | null): { kind: OwnedScript; expected: string[] | null } | null {
+function expectedSha(creation: ScriptCreation, owns: (path: string) => OwnedScript | null): { kind: OwnedScript; expected: string[] } | null {
   if (creation.text !== undefined) return { kind: "authored", expected: [sha256(creation.text), sha256(`${creation.text}\n`)] };
-  if (!creation.from) return { kind: "authored", expected: null };
+  // What it holds isn't known (`echo "$X" >`, a heredoc that expands): nothing to check the file against.
+  if (!creation.from) return null;
   const parts: Buffer[] = [];
   let kind: OwnedScript = "copy";
   for (const source of creation.from) {
@@ -197,6 +205,27 @@ function expectedSha(creation: ScriptCreation, owns: (path: string) => OwnedScri
     }
   }
   return { kind, expected: [sha256(Buffer.concat(parts))] };
+}
+
+/** What an Edit or MultiEdit makes of the file as it is now, or null when that can't be told. */
+function editedText(path: string, input: Record<string, unknown>): string | null {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+  const edits = Array.isArray(input.edits) ? (input.edits as Record<string, unknown>[]) : [input];
+  for (const edit of edits) {
+    const from = edit.old_string;
+    const to = edit.new_string;
+    if (typeof from !== "string" || typeof to !== "string" || !from) return null;
+    const count = text.split(from).length - 1;
+    if (edit.replace_all === true) text = text.split(from).join(to);
+    else if (count === 1) text = text.replace(from, () => to);
+    else return null;
+  }
+  return text;
 }
 
 function sha256(data: string | Buffer): string {

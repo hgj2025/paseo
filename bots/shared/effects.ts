@@ -1,6 +1,6 @@
 import { approvalPolicy } from "./approval-policy";
 import { isTempItem } from "./command-safety";
-import { scriptEffects, sqlKind } from "./script-effects";
+import { scriptEffects, scriptRunsPrograms, sqlKind } from "./script-effects";
 import {
   awkEffects,
   base,
@@ -192,7 +192,9 @@ interface Ctx {
    * Reading a script that's committed in the workspace's repository and unchanged (see trustedScript):
    * the project's own code, so what this can't read in it isn't asked about. Releases, deletes
    * of paths it can place, and credentials still are. "authored": a script the session wrote in the temp
-   * folders (see ownScript), where only paths it can't place aren't asked about.
+   * folders (see ownScript). Python or JavaScript that surely runs no other program or code
+   * (scriptRunsPrograms) isn't asked about for paths it can't place; anything else in it asks. A shell
+   * script is read by the ordinary rules (shellScript).
    */
   trusted?: boolean | "authored";
   /** `GIT_DIR=… git …`: the variables set for this command only. */
@@ -1249,7 +1251,7 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
       const file = scriptFile(rest[0], ctx);
       const trusted = trustedScript(file, ctx);
       if (trusted === true) projectRelease(rest[0]!, rest.slice(1), script, ctx);
-      return sameShell(script, ctx, trusted);
+      return sameShell(script, ctx, trusted === "authored" ? false : trusted);
     }
     case "bash": case "sh": case "zsh": case "dash": case "ksh": case "fish":
       return shell(program, rest, stdin, ctx);
@@ -1547,7 +1549,7 @@ function pathProgram(script: string, head: Arg, rest: readonly Arg[], ctx: Ctx):
   const file = scriptFile(head, ctx);
   const inner = scriptContext(file, ctx, head);
   if (inner.trusted === true) projectRelease(head, rest, script, ctx);
-  if (/^(sh|bash|zsh|dash|ksh)$/.test(interpreter)) return walk(script, inner);
+  if (/^(sh|bash|zsh|dash|ksh)$/.test(interpreter)) return walk(script, shellScript(inner));
   if (/^python(3(\.\d+)?)?$/.test(interpreter)) return scriptInto(inner, "python", script, ctx.cwds, [head, ...rest], file);
   if (/^(node|nodejs|tsx|bun|deno)$/.test(interpreter)) return scriptInto(inner, "javascript", script, ctx.cwds, [head, ...rest], file);
   addAlways(ctx, "unclear", `runs ${head.value} with ${interpreter || "an interpreter it can't tell"}`);
@@ -1590,6 +1592,12 @@ function ownScript(real: string, ctx: Ctx): boolean | "authored" {
   const made = ctx.marks.made.filter((creation) => creation.path === real);
   const text = made.at(-1)?.text;
   return writes.every((path) => path === real) && writes.length === made.length && text !== undefined && ctx.files.get(real) === text ? "authored" : false;
+}
+
+/** A shell script the session wrote is read by the ordinary rules, command by command: it's forgiven nothing. */
+function shellScript(inner: Ctx): Ctx {
+  if (inner.trusted === "authored") inner.trusted = false;
+  return inner;
 }
 
 /** Where a script's commands are read: trusted when it's the project's own code, whatever ran it; `$0` is its name as it was run. */
@@ -1646,6 +1654,10 @@ function scriptFile(arg: Arg | undefined, ctx: Ctx): string | undefined {
 }
 
 function scriptInto(ctx: Ctx, language: "python" | "javascript" | "perl" | "ruby" | "php" | "lua", script: string, cwd = ctx.cwds, argv?: readonly Arg[], file?: string): void {
+  if (ctx.trusted === "authored") {
+    const runs = scriptRunsPrograms(language, script);
+    if (runs) addAlways(ctx, "unclear", `runs ${file ?? "a script"}, which the session wrote and which ${runs}`);
+  }
   for (const effect of scriptEffects(language, script, {
     ...(argv ? { argv: argv.map((arg) => (arg.glob ? null : arg.texts)) } : {}),
     ...(file ? { file } : {}),
@@ -1703,7 +1715,7 @@ function shell(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx): v
     if (script === null) return unreadable(file, `runs ${file.value}, which it can't read`, ctx);
     const inner = scriptContext(scriptFile(file, ctx), ctx, file);
     if (inner.trusted === true) projectRelease(file, args.slice(i + 1), script, ctx);
-    return walk(script, inner);
+    return walk(script, shellScript(inner));
   }
   const script = stdinScript(stdin, ctx);
   if (script === undefined) return;
@@ -1737,11 +1749,11 @@ function python(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
   if (file && inner.trusted === true) projectRelease(args[i]!, args.slice(i + 1), script, ctx);
   scriptInto(inner, "python", script, ctx.cwds, argv, file);
   // Python looks for imports first in the script's folder, or for `-c` and stdin the current one; -I and -P don't.
-  if (!values.slice(0, i).some((value) => /^-[a-zA-Z]*[IP]/.test(value))) localImports(script, file ? [file.replace(/\/[^/]*$/, "") || "/"] : ctx.cwds, ctx, 0);
+  if (!values.slice(0, i).some((value) => /^-[a-zA-Z]*[IP]/.test(value))) localImports(script, file ? [file.replace(/\/[^/]*$/, "") || "/"] : ctx.cwds, ctx, 0, inner.trusted === "authored");
 }
 
 /** `cd /tmp/p && python3 -c 'import evil'` runs /tmp/p/evil.py: a module next to the script is read like the script. */
-function localImports(script: string, folders: readonly string[] | null, ctx: Ctx, depth: number): void {
+function localImports(script: string, folders: readonly string[] | null, ctx: Ctx, depth: number, authored = false): void {
   if (ctx.remote || !probe || !folders) return;
   const names = new Set<string>();
   for (const statement of script.split(/[\n;]/)) {
@@ -1759,6 +1771,8 @@ function localImports(script: string, folders: readonly string[] | null, ctx: Ct
       if (probe.kind(`${real}/${name}`) === "dir") { addAlways(ctx, "unclear", `imports the package ${name} from ${real}, which it doesn't read`); continue; }
       const path = `${real}/${name}.py`;
       if (!ctx.files.has(path) && !ctx.marks.written.has(path) && probe.kind(path) !== "file") continue;
+      // A script the session wrote runs no other file as code.
+      if (authored) { addAlways(ctx, "unclear", `imports ${path}, another file run as code`); continue; }
       const code = ctx.files.get(path) ?? (ctx.marks.written.has(path) ? null : readScript(path));
       if (code === null || depth >= 3) { addAlways(ctx, "unclear", `imports ${path}, which it can't read`); continue; }
       scriptInto(scriptContext(path, ctx), "python", code, ctx.cwds, undefined, path);
@@ -1782,6 +1796,8 @@ function javascript(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
       file = scriptFile(args[at], ctx);
       const inner = scriptContext(file, ctx);
       if (inner.trusted === true) projectRelease(args[at]!, args.slice(at + 1), script, ctx);
+      // Preloaded modules are other code run with a script the session wrote.
+      if (inner.trusted === "authored" && values.slice(0, at).some((value) => /^(-r|--require|--import|--loader|--experimental-loader)(=|$)/.test(value))) addAlways(ctx, "unclear", `runs ${args[at]!.value} with modules loaded before it`);
       // process.argv: node, the script, then the words after it.
       return scriptInto(inner, "javascript", script, ctx.cwds, args.slice(at), file);
     }

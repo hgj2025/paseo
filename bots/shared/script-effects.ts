@@ -794,3 +794,72 @@ function roughEffects(language: Exclude<Language, "python" | "javascript">, scri
   if (patterns.write.test(code)) out.push(...host.change("edit", null));
   return out;
 }
+
+// ---------------------------------------------------------------------------
+// Whether a script runs no other program, for a script a session wrote itself
+// in the temp folders (server/own-scripts.ts). Read from the raw text, strings
+// and comments included, so a mention counts as a use: this only says "none"
+// when it's sure. Anything that loads other code (a package, another file, a
+// name picked at run time) can't be confirmed.
+
+/** Node built-ins that run nothing but the script itself. */
+const JS_SAFE_MODULE = /^(node:)?(assert|assert\/strict|buffer|console|crypto|dns|dns\/promises|events|fs|fs\/promises|http|https|net|os|path|path\/posix|path\/win32|perf_hooks|process|querystring|readline|readline\/promises|stream|stream\/promises|stream\/web|string_decoder|timers|timers\/promises|tls|tty|url|util|util\/types|zlib)$/;
+const JS_RUNS = /child_process|\.\s*constructor\b|\[\s*['\"`]constructor|\b(eval|Function|Worker|WebAssembly|Reflect|Proxy|globalThis|global|mainModule|createRequire|_load|binding|_linkedBinding|dlopen|execve|execPath|Deno|Bun|vm|cluster|worker_threads|inspector|wasi|repl)\b|\bprocess\s*\[|\bmodule\s*\.\s*(require|constructor)|\$`/;
+/** Python standard modules that run nothing but the script itself. */
+const PY_SAFE_MODULE = /^(__future__|abc|argparse|array|base64|binascii|bisect|bz2|calendar|collections(\.abc)?|contextlib|copy|csv|dataclasses|datetime|decimal|difflib|enum|errno|fnmatch|fractions|functools|glob|gzip|hashlib|heapq|hmac|html|http\.client|io|itertools|json|locale|logging|lzma|math|numbers|os|os\.path|pathlib|pprint|queue|random|re|secrets|shlex|shutil|socket|sqlite3|stat|statistics|string|struct|sys|tarfile|tempfile|textwrap|threading|time|traceback|typing|unicodedata|urllib(\.(parse|request|error))?|uuid|warnings|zipfile|zlib)$/;
+const PY_RUNS = /\b(subprocess|pty|eval|exec|__import__|importlib|getattr|setattr|delattr|globals|locals|vars|__dict__|__builtins__|__builtin__|__class__|__subclasses__|__globals__|__code__|sys\s*\.\s*modules|breakpoint|ctypes|runpy|pickle|marshal|shelve|multiprocessing|webbrowser|load_extension|enable_load_extension)\b|(?<![.\w])compile\b|\.\s*(system|popen|exec[lv]p?e?|spawn[lv]p?e?|posix_spawnp?|startfile|fork|forkpty)\b/;
+/** Names that run a program, as imported from os, posix or nt. */
+const PY_RUN_NAME = /\b(system|popen|exec[lv]p?e?|spawn[lv]p?e?|posix_spawnp?|startfile|fork|forkpty)\b/;
+
+/** Why a script may run another program or other code, or null when it surely doesn't. */
+export function scriptRunsPrograms(language: Language, script: string): string | null {
+  if (script.length > MAX_SCRIPT) return "is too long to read";
+  if (language === "javascript") return javascriptRuns(script);
+  if (language === "python") return pythonRuns(script);
+  return `is ${language}, which this can't confirm runs no programs`;
+}
+
+function javascriptRuns(script: string): string | null {
+  const found = JS_RUNS.exec(script);
+  if (found) return `uses ${found[0].trim()}, which can run programs or code`;
+  // Every module it loads, by a literal name: `import … from "x"`, `import "x"`, `export … from "x"`, `import("x")`, `require("x")`.
+  const loads = /\b(import|require)\b/g;
+  for (let match = loads.exec(script); match; match = loads.exec(script)) {
+    const rest = script.slice(match.index + match[0].length);
+    if (match[1] === "import" && /^\s*\.\s*meta\b/.test(rest)) continue;
+    const call = /^\s*\(\s*(['"])([^'"`$\\]*)\1\s*\)/.exec(rest);
+    const from = match[1] === "import" ? /^(?:\s+type\b)?[\s\w${},*]*?(?:\bfrom\s*)?(['"])([^'"`$\\]*)\1/.exec(rest) : null;
+    const name = call?.[2] ?? from?.[2];
+    if (name === undefined) return `loads a module named at run time (${match[1]})`;
+    if (/^\s+type\b/.test(rest) && from) continue;
+    if (!JS_SAFE_MODULE.test(name)) return `loads ${name}, which this doesn't read`;
+  }
+  const exported = /\bexport\b[^;'"]*?\bfrom\s*(['"])([^'"]*)\1/g;
+  for (let match = exported.exec(script); match; match = exported.exec(script)) if (!JS_SAFE_MODULE.test(match[2]!)) return `loads ${match[2]}, which this doesn't read`;
+  return null;
+}
+
+function pythonRuns(script: string): string | null {
+  const found = PY_RUNS.exec(script);
+  if (found) return `uses ${found[0].replace(/\s+/g, "")}, which can run programs or code`;
+  for (const statement of script.split(/[\n;]/)) {
+    const from = /^\s*from\s+([\w.]+)\s+import\s+(.*)$/.exec(statement);
+    if (from) {
+      if (!PY_SAFE_MODULE.test(from[1]!)) return `imports ${from[1]}, which this doesn't read`;
+      if (/\*/.test(from[2]!)) return `imports everything from ${from[1]}`;
+      const named = PY_RUN_NAME.exec(from[2]!);
+      if (named) return `imports ${named[0]} from ${from[1]}, which runs programs`;
+      continue;
+    }
+    const imported = /^\s*import\s+(.+)$/.exec(statement);
+    if (imported) {
+      for (const part of imported[1]!.split(",")) {
+        const name = /^\s*([\w.]+)/.exec(part)?.[1];
+        if (!name || !PY_SAFE_MODULE.test(name)) return `imports ${name ?? "a module it can't name"}, which this doesn't read`;
+      }
+    } else if (/(^|[^\w.])(import|from)\s/.test(statement) && /\bimport\b/.test(statement)) {
+      return "imports in a way this can't read";
+    }
+  }
+  return null;
+}
