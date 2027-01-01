@@ -42,7 +42,7 @@ import { MAIN_CHAT_LABEL } from "./shared/chat";
 import { MainGuard, type ToolCall } from "./server/main-guard";
 import { type AiLogField, ApprovalLog, describeRequest, scriptsField, sessionKind, type ApprovalDecision } from "./server/approval-log";
 import { fileProbe, readLocalScript } from "./server/script-files";
-import { OwnScripts } from "./server/own-scripts";
+import { judgedSubject, OwnScripts } from "./server/own-scripts";
 import { setPathProbe } from "./shared/effects";
 import { setScriptReader } from "./shared/shell-read-only";
 import { EDIT_REFUSED, LOOKUPS_REFUSED } from "./shared/coordination";
@@ -499,7 +499,8 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.permission.before", async ({ agent, request }, context) => {
     host.attach(context.paseo);
     // Claude's shell stays in the folder a `cd` left it in; the request doesn't say which (see OwnScripts.folder).
-    const subject = permissionSubject(request, /^claude/.test(agent.provider ?? "") ? ownScripts.folder(agent.id, agent.cwd) : agent.cwd);
+    const shellFolder = /^claude/.test(agent.provider ?? "") ? ownScripts.folder(agent.id, agent.cwd) : agent.cwd;
+    let subject = permissionSubject(request, shellFolder);
     const chat = subject ? await host.chatOf(agent.id) : null;
     const bot = chat ? await host.bot(chat.botId) : null;
     const worker = chat ? null : workerOrigin(agent.metadata);
@@ -510,6 +511,8 @@ export default function contribute(server: PluginServerContext) {
       ownScripts.settle(agent.id);
       subject.owns = ownScripts.owns(agent.id);
     }
+    // The followed folder may be stale; see judgedSubject.
+    if (subject && shellFolder !== agent.cwd && subject.cwd === shellFolder) subject = judgedSubject(subject, agent.cwd, { roots: [agent.cwd], home: homedir() });
     const scripts = subject && loggedBotId ? ownScripts.plan(agent.id, request, subject, { roots: [agent.cwd], guarded: worker?.repo ? [worker.repo] : [], home: homedir() }) : null;
     const note = (decision: ApprovalDecision, by: string, reason: string | null = null, category?: Effect["kind"], ai?: AiLogField) => {
       if (decision === "allow") ownScripts.allowed(scripts);

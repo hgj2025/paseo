@@ -1559,6 +1559,23 @@ describe("a session's own scripts in the temp folders", () => {
     ran("h1", `cd ${tmp}`, () => {}, repo);
     expect(scripts.folder("h1", repo)).toBe(repo);
   });
+
+  it("judges from the agent's folder too, since a cd Claude allows by itself never reaches the plugin", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const { judgedSubject } = await import("../server/own-scripts");
+    const repo = ws.roots[0]!;
+    mkdirSync(`${repo}/a/b`, { recursive: true });
+    ran("h2", "cd a/b && npm test", () => {}, repo);
+    const folder = scripts.folder("h2", repo);
+    expect(folder).toBe(`${repo}/a/b`);
+    // After an unseen `cd ${repo}`, ../../live is ${base}/live, outside: asked, as before folders were followed.
+    const judged = (text: string) => approvalReason(judgedSubject(subjectOf("h2", text, folder), repo, ws), ws)?.kind ?? null;
+    expect(ask("h2", "rm -rf ../../live", folder)).toBeNull();
+    expect(judged("rm -rf ../../live")).toBe("delete");
+    // What's only placed from the followed folder still is: the project's script two folders up.
+    expect(judged("python3 ../../deploy/patrol.py a")).toBeNull();
+    expect(judged("rm -rf build")).toBeNull();
+  });
 });
 
 describe("what the person shouldn't have been asked on 12-31", () => {

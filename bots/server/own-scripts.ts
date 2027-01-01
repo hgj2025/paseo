@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } fro
 import { isTempItem } from "../shared/command-safety";
 import { type EditRequest, fileChanges, resolvePath } from "../shared/coordination";
 import { commandWrites, type OwnedScript, type ScriptCreation, type Workspace } from "../shared/effects";
-import type { PermissionSubject } from "../shared/rules";
+import { approvalCategory, type PermissionSubject } from "../shared/rules";
 import { committedInGit, fileProbe, lastReadSha, readLocalScript } from "./script-files";
 
 // Scripts a session makes in the temp folders and then runs. The checks read
@@ -51,6 +51,20 @@ export interface ScriptPlan {
   unplaced: boolean;
   /** Where the command leaves the shell, when that's known. */
   cwd?: string | null;
+}
+
+/**
+ * The subject a Claude session's request is judged by. `subject` places relative paths from the
+ * folder OwnScripts.folder followed, but a `cd` Claude allows by itself never reaches the plugin,
+ * so the shell may be back in the agent's folder (or anywhere between). Judged from there too: when
+ * that names a delete, write, release or credential, the request is judged from the agent's folder,
+ * as it was before folders were followed, so a stale folder never places `../x` inside.
+ */
+export function judgedSubject(subject: PermissionSubject, agentCwd: string, workspace?: Workspace): PermissionSubject {
+  if (subject.cwd === agentCwd) return subject;
+  const fromAgent = { ...subject, cwd: agentCwd };
+  const effect = approvalCategory(fromAgent, workspace);
+  return effect && effect.kind !== "unclear" ? fromAgent : subject;
 }
 
 export class OwnScripts {
