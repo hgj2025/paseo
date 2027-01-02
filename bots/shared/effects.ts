@@ -43,7 +43,24 @@ export type EffectKind = "delete" | "write" | "release" | "unclear" | "credentia
 export interface Effect {
   kind: EffectKind;
   reason: string;
+  /** The other machine it happens on (`ssh host …`, `orb -m vm …`); absent for this one. */
+  host?: string;
+  /** What it touches, where that's known exactly: the approval gate (shared/danger.ts) snapshots these or asks about them. */
+  target?: EffectTarget;
 }
+
+/**
+ * What an effect touches. `file`: paths it deletes or writes over (null when it can't place them); `git`: a
+ * repository whose refs or history it throws away; `remote-ref`: a branch or tag on the remote; `data`: rows in
+ * a database; `daemon`: the Paseo daemon this plugin runs in; `approvals`: another session's approvals.
+ */
+export type EffectTarget =
+  | { on: "file"; op: "remove" | "move" | "overwrite"; paths: string[] | null }
+  | { on: "git"; repos: string[] | null }
+  | { on: "remote-ref" }
+  | { on: "data"; op: "delete" | "update" }
+  | { on: "daemon" }
+  | { on: "approvals" };
 
 export interface Workspace {
   /** Folders whose contents may be changed and deleted without asking. */
@@ -260,14 +277,24 @@ export function writesInside(path: string, ws: Workspace): boolean {
   return inside(physical(path, true), { ws, remote: null }, "write");
 }
 
-function add(ctx: Ctx, kind: EffectKind, reason: string): void {
+function add(ctx: Ctx, kind: EffectKind, reason: string, target?: EffectTarget): void {
   if (kind === "unclear" && ctx.trusted && (ctx.trusted !== "authored" || UNPLACED.test(reason))) return;
-  addAlways(ctx, kind, reason);
+  addAlways(ctx, kind, reason, target);
 }
 
 /** An effect even in a project script: one about something outside the script, like the repo's settings or another file. */
-function addAlways(ctx: Ctx, kind: EffectKind, reason: string): void {
-  ctx.out.push({ kind, reason: ctx.remote && !reason.endsWith(ctx.remote) ? `${reason} on ${ctx.remote}` : reason });
+function addAlways(ctx: Ctx, kind: EffectKind, reason: string, target?: EffectTarget): void {
+  ctx.out.push({
+    kind,
+    reason: ctx.remote && !reason.endsWith(ctx.remote) ? `${reason} on ${ctx.remote}` : reason,
+    ...(ctx.remote ? { host: ctx.remote } : {}),
+    ...(target ? { target } : {}),
+  });
+}
+
+/** What a file change does to what's there, for EffectTarget. */
+function fileOp(how: Change): "remove" | "move" | "overwrite" {
+  return how === "remove" ? "remove" : how === "move" ? "move" : "overwrite";
 }
 
 function child(ctx: Ctx, patch: Partial<Ctx> = {}): Ctx {
@@ -574,6 +601,10 @@ function expandBraces(text: string): string[] | null {
   return out.length > 64 ? null : out;
 }
 
+function parentOf(path: string): string {
+  return path.replace(/\/[^/]+\/?$/, "") || "/";
+}
+
 function normalize(path: string): string {
   return joinPath("/", path)!;
 }
@@ -712,7 +743,9 @@ function locateTemp(texts: readonly string[], ctx: Ctx): string[] | null {
 }
 
 /** Credentials and login settings below a home folder: changing them is never a plain write. */
-const CREDENTIAL_IN_HOME = /^(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh)(\/|$)|^\.docker\/config\.json$|^\.netrc$|^\.paseo\/config\.json$|^\.codex\/(config\.toml|auth\.json)$/;
+const CREDENTIAL_IN_HOME = /^(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh)(\/|$)|^\.docker\/config\.json$|^\.netrc$|^\.paseo\/config\.json$|^\.codex\/auth\.json$/;
+/** Private keys, certificates and ssh's list of allowed keys, by name: changing one outside the workspace is a credential change. */
+const KEY_FILE = /(^|\/)(id_(rsa|dsa|ecdsa|ed25519)(_sk)?|authorized_keys2?|[^/]+\.(pem|key|p12|pfx|jks|keystore))$/;
 /** The system's ssh and sudo settings. */
 const CREDENTIAL_SYSTEM = /^(\/private)?\/etc\/(ssh(\/|$)|sudoers[^/]*(\/|$))/;
 
@@ -778,9 +811,12 @@ function upThroughFolder(text: string): boolean {
   return parts.some((part, i) => part === ".." && parts.slice(0, i).some((before) => before !== "" && before !== "." && before !== ".."));
 }
 
-function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false): void {
+function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false, saves?: (path: string) => string): void {
   if (arg.texts?.every((text) => DEV.test(text))) return;
   const paths = locate(arg, ctx, entry || how === "remove" || how === "move" ? "entry" : "follow");
+  // What a snapshot before the change has to hold: the paths themselves, or (find -delete, git reset) the folder they're in.
+  const unplaced: EffectTarget = { on: "file", op: fileOp(how), paths: null };
+  const at = (path: string): EffectTarget => ({ on: "file", op: fileOp(how), paths: [saves ? saves(path) : path] });
   const label = what || { remove: "deletes", overwrite: "overwrites", replace: "copies over", edit: "changes", move: "moves" }[how];
   // `printf '[core]\n\tfsmonitor = x' >> .git/config`: git run later in the command runs what it says.
   // In the project's own code a path it can't place is one more thing it can't read, not a git setting.
@@ -797,15 +833,15 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false): void
   // `ln -s ~ /tmp/h && rm -rf /tmp/h/`: a link made in the same command can send any path anywhere.
   const links = ctx.links.at;
   if (links === null || (links.length && (!paths || paths.some((path) => links.some((link) => withinFolder(link, path)))))) {
-    return add(ctx, "delete", `${label} ${arg.value} through a link the command made, which can point anywhere`);
+    return add(ctx, "delete", `${label} ${arg.value} through a link the command made, which can point anywhere`, unplaced);
   }
   // `/tmp/x/../y` goes wherever /tmp/x links to, not to /tmp/y. A leading `../` leaves the current folder, which is real.
   if (how !== "edit" && arg.texts?.some(upThroughFolder)) {
-    return add(ctx, "delete", `${label} ${arg.value}, through a "..", which goes wherever the folder before it links to`);
+    return add(ctx, "delete", `${label} ${arg.value}, through a "..", which goes wherever the folder before it links to`, unplaced);
   }
   if (!paths) {
     // In a project script a path it can't place is one more thing it can't read.
-    add(ctx, how === "edit" ? "write" : ctx.trusted ? "unclear" : "delete", `${label} a path it can't pin down (${arg.value})`);
+    add(ctx, how === "edit" ? "write" : ctx.trusted ? "unclear" : "delete", `${label} a path it can't pin down (${arg.value})`, how === "edit" ? undefined : unplaced);
     return;
   }
   // Which code counts as the project's (trustedScript) is read from origin's refs and URL: changing them asks.
@@ -818,19 +854,21 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false): void
   for (const path of paths) {
     if (DEV.test(path)) continue;
     if (inside(path, ctx, how === "remove" ? "remove" : how === "replace" || how === "move" ? "replace" : "write")) continue;
+    // A private key or certificate outside the workspace is a credential wherever it's kept.
+    if (KEY_FILE.test(path)) { add(ctx, "credential", `${label} ${path}, a key or certificate file`); continue; }
     // A write that would go through still asks in a checkout this chat leaves alone.
     const write = (reason: string) => (!ctx.remote && ctx.ws.guarded?.some((folder) => withinFolder(physical(folder, true), path)) ? addAlways(ctx, "unclear", `${reason}, in the project's own checkout, which workers leave to their worktrees`) : add(ctx, "write", reason));
     // `cp -a $L $L.bak && rsync -a --delete src/ $L/`: what's lost can be put back from the backup.
     const saved = how === "edit" ? null : backedUp(path, ctx);
     if (saved) { write(`${label} ${path}, backed up first to ${saved}`); continue; }
     // Moving something away takes it from where it was: `mv ~/code /tmp/x && rm -rf /tmp/x`.
-    if (how === "remove" || how === "move") add(ctx, "delete", `${label} ${path}`);
+    if (how === "remove" || how === "move") add(ctx, "delete", `${label} ${path}`, at(path));
     else if (how === "overwrite" || how === "replace") {
       // Over there nothing can be looked at, so the file may be there: overwriting it is a delete.
       const kind = ctx.remote ? null : (probe?.kind(path) ?? null);
       if (kind === "missing") write(`writes ${path}`);
       else if (kind === "dir") write(`writes into ${path}`);
-      else add(ctx, "delete", `${label} ${path}`);
+      else add(ctx, "delete", `${label} ${path}`, at(path));
     } else write(`${label} ${path}`);
   }
 }
@@ -863,7 +901,7 @@ function simpleCommand(command: Command, ctx: Ctx): void {
     if (name === "CDPATH") add(ctx, "unclear", "sets CDPATH, so `cd` can land anywhere");
     if (command.words.length) {
       // Set for this command only: `GIT_DIR=/x git clean -fdx`.
-      if (GIT_LOCATION.test(name)) ctx.env?.set(name, operator === "=" ? (argOf(assign, ctx).texts?.map((text) => text.slice(text.indexOf("=") + 1)) ?? null) : null);
+      if (GIT_LOCATION.test(name) || name === "PASEO_HOME") ctx.env?.set(name, operator === "=" ? (argOf(assign, ctx).texts?.map((text) => text.slice(text.indexOf("=") + 1)) ?? null) : null);
       continue;
     }
     // IFS changes how every later word is split, which this doesn't follow.
@@ -1376,7 +1414,7 @@ function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
       if (!has(rest, /^(status|is-active|is-enabled|is-failed|show|cat|list|list-[\w-]+|print|print-disabled|help|--version|blame|get-default)$/)) add(ctx, "write", `changes a service with ${program}`);
       return;
     case "shutdown": case "reboot": case "halt": case "poweroff":
-      return add(ctx, "write", "shuts down or restarts the machine");
+      return add(ctx, "write", "shuts down or restarts the machine", ctx.remote ? undefined : { on: "daemon" });
     case "mkfs": case "newfs": case "wipefs": case "fdisk": case "parted": case "sgdisk":
       return add(ctx, "delete", "wipes a disk");
     case "diskutil":
@@ -1680,7 +1718,11 @@ function scriptInto(ctx: Ctx, language: "python" | "javascript" | "perl" | "ruby
       const located = locate(literal(path.replace(/^file:/, "").replace(/\?.*$/, "")), inner, "follow");
       return Boolean(located?.every((place) => inside(place, inner, "remove")));
     },
-  })) add(ctx, effect.kind, effect.reason);
+  })) {
+    const before = ctx.out.length;
+    add(ctx, effect.kind, effect.reason, effect.target);
+    if (effect.host && ctx.out.length > before) ctx.out[before]!.host ??= effect.host;
+  }
 }
 
 // Shells and interpreters ---------------------------------------------------
@@ -1941,7 +1983,10 @@ function copy(program: string, args: readonly Arg[], ctx: Ctx): void {
     if (target) {
       change(ctx, replaces ? "replace" : "edit", target, program === "ln" ? "links over" : undefined, move);
       if (/^(cp|gcp|install)$/.test(program) && !has(args, /^-[a-zA-Z]*[ls]|^--(link|symbolic-link)$/)) noteCopy(source, target, ctx);
-    } else if (!destinationInside(destination, ctx)) add(ctx, !replaces ? "write" : ctx.trusted && !locate(destination, ctx, "follow") ? "unclear" : "delete", `${move ? "moves" : "copies"} files it can't name into ${destination.value}`);
+    } else if (!destinationInside(destination, ctx)) {
+      const kind = !replaces ? "write" : ctx.trusted && !locate(destination, ctx, "follow") ? "unclear" : "delete";
+      add(ctx, kind, `${move ? "moves" : "copies"} files it can't name into ${destination.value}`, kind === "delete" ? { on: "file", op: "overwrite", paths: locate(destination, ctx, "follow") } : undefined);
+    }
     if (program === "ln") {
       if (target) noteLink(target, ctx);
       else ctx.links.at = null;
@@ -1998,7 +2043,11 @@ function rsync(args: readonly Arg[], ctx: Ctx): void {
   const deletes = has(args, /^--del(ete\S*)?$/);
   if (has(args, /^--remove-(source|sent)-files$/)) for (const source of plain.slice(0, -1)) change(ctx, "move", source);
   if (REMOTE_PATH.test(destination.value) && sendsSecret(plain.slice(0, -1), ctx)) return add(ctx, "release", "sends a key or credential file to another machine");
-  if (REMOTE_PATH.test(destination.value)) return add(ctx, deletes ? "delete" : "write", deletes ? "deletes files on another machine to match a copy" : "copies to another machine");
+  if (REMOTE_PATH.test(destination.value)) {
+    const host = /^(?:rsync:\/\/)?(?:[^@/\s]+@)?([^:/\s]+)/.exec(destination.value)?.[1] ?? "another machine";
+    ctx.out.push({ kind: deletes ? "delete" : "write", reason: deletes ? "deletes files on another machine to match a copy" : "copies to another machine", host: ctx.remote ?? host });
+    return;
+  }
   const at = locate(destination, ctx, "follow");
   const plugin = at?.find((path) => installedPlugin(path, ctx));
   if (plugin) return addAlways(ctx, "release", `copies into ${plugin}, a plugin the running daemon loads`);
@@ -2006,7 +2055,7 @@ function rsync(args: readonly Arg[], ctx: Ctx): void {
   if (!at && ctx.trusted) return add(ctx, "unclear", `copies into a path it can't pin down (${destination.value})`);
   // Deleting what a backup earlier in the list holds: judged as the copy it is.
   if (deletes && at?.length && at.every((path) => inside(path, ctx, "replace") || backedUp(path, ctx))) return change(ctx, "edit", destination, "copies into");
-  add(ctx, deletes ? "delete" : "write", `${deletes ? "deletes files in" : "copies into"} ${destination.value}`);
+  add(ctx, deletes ? "delete" : "write", `${deletes ? "deletes files in" : "copies into"} ${destination.value}`, deletes ? { on: "file", op: "remove", paths: at } : undefined);
 }
 
 // Backups ------------------------------------------------------------------
@@ -2121,7 +2170,7 @@ function find(args: readonly Arg[], ctx: Ctx): void {
   const roots = starts.length ? starts : [literal(".")];
   // A start that's a whole root counts as inside: find never removes the folder it starts from.
   const under = (arg: Arg): Arg => mapPaths(arg, (text) => `${text.replace(/\/+$/, "")}/x`);
-  if (values.includes("-delete")) for (const start of roots) change(ctx, "remove", under(start), "deletes what it finds in");
+  if (values.includes("-delete")) for (const start of roots) change(ctx, "remove", under(start), "deletes what it finds in", false, parentOf);
   for (let i = 0; i < values.length; i++) {
     if (/^-(fprint|fprint0|fprintf|fls)$/.test(values[i]!)) change(ctx, "overwrite", args[i + 1] ?? unknown());
     if (!/^-(exec|execdir|ok|okdir)$/.test(values[i]!)) continue;
@@ -2130,7 +2179,12 @@ function find(args: readonly Arg[], ctx: Ctx): void {
     for (const start of roots) {
       const found = under(start);
       const inner = args.slice(i + 1, end).map((arg) => (arg.value === "{}" ? found : arg.value.includes("{}") ? unknown(arg.value) : arg));
+      const before = ctx.out.length;
       run(inner, { kind: "none" }, ctx);
+      // What `-exec rm {}` deletes is found in the folder it searches: that's what a snapshot has to hold.
+      for (const effect of ctx.out.slice(before)) {
+        if (effect.target?.on === "file" && effect.target.paths) effect.target = { ...effect.target, paths: effect.target.paths.map((path) => (path.endsWith("/x") ? parentOf(path) : path)) };
+      }
     }
     i = end;
   }
@@ -2383,42 +2437,44 @@ function git(args: readonly Arg[], ctx: Ctx): void {
   if (sub === "remote" && /^(add|set-url|set-head|rename|remove|rm|set-branches)$/.test(operandValues[0] ?? "") && operandValues.slice(1).includes("origin")) add(ctx, "unclear", REMOTE_MOVED);
   if (sub === "config" && !restValues.some((value) => /^(--get|--get-all|--get-regexp|--list|-l|get|list)$/.test(value)) && operandValues.some((value) => /^remote\.origin\./i.test(value))) add(ctx, "unclear", REMOTE_MOVED);
 
+  // Refs and history thrown away here: a snapshot of the repository's git folder keeps them.
+  const history = (reason: string) => add(ctx, "delete", reason, { on: "git", repos: ctx.remote ? null : locate(repo, ctx, "follow") });
   switch (sub) {
     case "push": return push(rest, ctx, repo);
     case "tag": {
-      if (has(rest, /^(-d|--delete)$/)) return add(ctx, "delete", "deletes a git tag");
+      if (has(rest, /^(-d|--delete)$/)) return history("deletes a git tag");
       const listing = has(rest, /^(-l|--list|-n\d*|--contains|--no-contains|--merged|--no-merged|--points-at|--sort|--format|--column)/) || !operands(rest, /^(-m|-F|-u|--message|--file|--local-user|--sort|--format|--contains|--merged|--points-at)$/).length;
       if (!listing) add(ctx, "release", "tags a release");
       return;
     }
     case "branch":
-      if (has(rest, /^(-D|--delete)$/) && (has(rest, /^-D$/) || has(rest, /^(-f|--force)$/)) || has(rest, /^-[a-zA-Z]*D/)) return add(ctx, "delete", "deletes a git branch, merged or not");
-      if (has(rest, /^-[a-zA-Z]*[fCM]$|^--force$/) && operands(rest).length) return add(ctx, "delete", "moves or replaces another git branch");
+      if (has(rest, /^(-D|--delete)$/) && (has(rest, /^-D$/) || has(rest, /^(-f|--force)$/)) || has(rest, /^-[a-zA-Z]*D/)) return history("deletes a git branch, merged or not");
+      if (has(rest, /^-[a-zA-Z]*[fCM]$|^--force$/) && operands(rest).length) return history("moves or replaces another git branch");
       return;
     case "stash":
-      if (/^(drop|clear)$/.test(restValues[0] ?? "")) return add(ctx, "delete", "drops a git stash, which every worktree shares");
+      if (/^(drop|clear)$/.test(restValues[0] ?? "")) return history("drops a git stash, which every worktree shares");
       break;
     case "worktree":
       // A forced remove deletes the folder and whatever is uncommitted in it; a scratch worktree is the bot's own.
       if (/^(remove|rm)$/.test(restValues[0] ?? "") && has(rest, /^(-f|--force)$/)) {
         const targets = operands(rest).slice(1);
-        if (!targets.length) return add(ctx, "delete", "removes a worktree with its changes");
+        if (!targets.length) return history("removes a worktree with its changes");
         for (const target of targets) change(ctx, "remove", target);
       }
       return;
     case "reflog":
-      if (/^(expire|delete|drop)$/.test(restValues[0] ?? "")) return add(ctx, "delete", "discards git history");
+      if (/^(expire|delete|drop)$/.test(restValues[0] ?? "")) return history("discards git history");
       return;
     case "gc": case "prune":
-      if (sub === "prune" || has(rest, /^--prune/)) return add(ctx, "delete", "discards unreachable git history");
+      if (sub === "prune" || has(rest, /^--prune/)) return history("discards unreachable git history");
       return;
     case "update-ref":
-      if (has(rest, /^-d$|^--stdin$/)) return add(ctx, "delete", "deletes a git ref");
+      if (has(rest, /^-d$|^--stdin$/)) return history("deletes a git ref");
       return;
     case "filter-branch": case "filter-repo":
-      return add(ctx, "delete", "rewrites git history");
+      return history("rewrites git history");
     case "replace":
-      if (has(rest, /^-d$|^--delete$/)) add(ctx, "delete", "deletes a git replacement");
+      if (has(rest, /^-d$|^--delete$/)) history("deletes a git replacement");
       return;
     case "clone": {
       const plain = operands(rest, /^-[obcju]$|^--(origin|branch|config|depth|reference|separate-git-dir|template|jobs|filter|upload-pack)$/);
@@ -2439,13 +2495,15 @@ function git(args: readonly Arg[], ctx: Ctx): void {
   }
   // Everything else changes the repository: free inside the workspace, outside a write, or a delete when it throws away work.
   const discards = GIT_DISCARDS.test(sub) && (sub !== "reset" || has(rest, /^--(hard|merge|keep)$/)) && (sub !== "checkout" || has(rest, /^(-f|--force|--)$/) || rest.length > 1) && (sub !== "switch" || has(rest, /^(-f|--force|--discard-changes)$/)) && (sub !== "stash" || /^(drop|clear)$/.test(restValues[0] ?? ""));
-  change(ctx, discards ? "remove" : "edit", mapPaths(repo, (text) => (discards ? `${text}/x` : text)), discards ? "throws away changes in" : `changes the repository (git ${sub}) in`);
+  change(ctx, discards ? "remove" : "edit", mapPaths(repo, (text) => (discards ? `${text}/x` : text)), discards ? "throws away changes in" : `changes the repository (git ${sub}) in`, false, parentOf);
 }
+
+const REMOTE_REF: EffectTarget = { on: "remote-ref" };
 
 function push(args: readonly Arg[], ctx: Ctx, repo: Arg = literal(".")): void {
   const values = args.map((arg) => arg.value).filter((value) => !value.startsWith("--"));
-  if (has(args, /^(-d|--delete|--prune|--mirror)$/)) return add(ctx, "delete", "deletes branches on the remote");
-  if (has(args, /^(--force|--force-with-lease(=\S*)?|--force-if-includes)$/) || values.some((value) => /^-[a-zA-Z]*f[a-zA-Z]*$/.test(value))) return add(ctx, "delete", "force-pushes, which overwrites history on the remote");
+  if (has(args, /^(-d|--delete|--prune|--mirror)$/)) return add(ctx, "delete", "deletes branches on the remote", REMOTE_REF);
+  if (has(args, /^(--force|--force-with-lease(=\S*)?|--force-if-includes)$/) || values.some((value) => /^-[a-zA-Z]*f[a-zA-Z]*$/.test(value))) return add(ctx, "delete", "force-pushes, which overwrites history on the remote", REMOTE_REF);
   if (has(args, /^--(tags|follow-tags|all)$/)) return add(ctx, "release", "pushes tags or every branch");
   // The first word is the remote, unless `--repo` named it.
   const named = has(args, /^--repo(=|$)/);
@@ -2461,8 +2519,8 @@ function push(args: readonly Arg[], ctx: Ctx, repo: Arg = literal(".")): void {
   for (const ref of refs) {
     const text = ref.texts?.[0] ?? "";
     if (!ref.texts) return add(ctx, "release", "pushes a ref it can't read");
-    if (text.startsWith("+")) return add(ctx, "delete", "force-pushes, which overwrites history on the remote");
-    if (text.startsWith(":")) return add(ctx, "delete", "deletes a branch on the remote");
+    if (text.startsWith("+")) return add(ctx, "delete", "force-pushes, which overwrites history on the remote", REMOTE_REF);
+    if (text.startsWith(":")) return add(ctx, "delete", "deletes a branch on the remote", REMOTE_REF);
     const destination = text.includes(":") ? text.slice(text.indexOf(":") + 1) : text;
     if (destination === "HEAD" || destination === "@") { current(); continue; }
     if (PROTECTED_BRANCH.test(destination)) return add(ctx, "release", `pushes to ${destination}`);
@@ -2544,18 +2602,23 @@ function forge(program: string, args: readonly Arg[], ctx: Ctx): void {
       if (ref) {
         // A tag, a protected branch, a forced update, or a ref named only in the fields.
         const name = ref[1] ?? fields.find((field) => /^ref=/.test(field))?.slice(4) ?? "";
-        if (method === "DELETE") return add(ctx, "delete", `deletes a ref through the GitHub API (${endpoint})`);
+        if (method === "DELETE") return add(ctx, "delete", `deletes a ref through the GitHub API (${endpoint})`, REMOTE_REF);
         if (!name || /^(refs\/)?tags\//.test(name) || PROTECTED_BRANCH.test(name.replace(/^(refs\/)?heads\//, "")) || fields.some((field) => /^force=(true|1)$/.test(field))) return add(ctx, "release", `moves ${name || "a ref"} through the GitHub API`);
       }
       if (/\/git\/tags$/.test(endpoint)) return add(ctx, "release", "creates a tag through the GitHub API");
       if (/\/branches\/[^/]+\/(protection|rename)(\/|$)/.test(endpoint)) return add(ctx, method === "DELETE" ? "delete" : "release", `changes a branch's protection or name through the GitHub API (${endpoint})`);
+      // Writing a file through the contents API commits it: to the default branch unless a field names another.
+      if (/(^|\/)repos\/[^/]+\/[^/]+\/contents(\/|$)/.test(endpoint) && (method === "PUT" || method === "DELETE")) {
+        const branch = fields.find((field) => /^branch=/.test(field))?.slice(7) ?? "";
+        if (!branch || PROTECTED_BRANCH.test(branch)) return add(ctx, "release", `commits to ${branch || "the default branch"} through the GitHub API (${endpoint})`);
+      }
     }
     return web(ctx, method, `${program} api`);
   }
   if (/^(pr|mr)$/.test(group) && action === "merge") return add(ctx, "release", `merges a pull request (${name})`);
   if (group === "release" && /^(create|edit|upload|new)$/.test(action)) return add(ctx, "release", `changes a release (${name})`);
   if (/^(delete|delete-asset|remove|rm)$/.test(action)) return add(ctx, "delete", `deletes on the forge (${name})`);
-  if (group === "repo" && action === "sync" && has(args, /^--force$/)) return add(ctx, "delete", "force-syncs a repository");
+  if (group === "repo" && action === "sync" && has(args, /^--force$/)) return add(ctx, "delete", "force-syncs a repository", REMOTE_REF);
   if (group === "repo" && /^(create|edit|rename|archive|unarchive|deploy-key|set-default)$/.test(action)) return add(ctx, "write", `changes a repository (${name})`);
   if (/^(issue|pr|mr)$/.test(group) && /^(close|reopen|comment|review|lock|unlock|transfer|pin|unpin|note|approve|revoke)$/.test(action)) return add(ctx, "write", `writes on the forge (${name})`);
   if (/^(secret|variable|label|gist|ssh-key|gpg-key|ruleset|cache|codespace)$/.test(group) && /^(set|create|edit|add|clone|import)$/.test(action)) return add(ctx, "write", `writes on the forge (${name})`);
@@ -2733,7 +2796,7 @@ function containerRun(program: string, args: readonly Arg[], ctx: Ctx): void {
     const located = bind.texts![0]!.startsWith("~") && ctx.ws.home ? literal(`${ctx.ws.home}${bind.texts![0]!.slice(1)}`) : bind;
     // Judged as deleting an item in the bound folder; the reason names the folder.
     const before = ctx.out.length;
-    change(ctx, "remove", mapPaths(located, (text) => `${text.replace(/\/+$/, "")}/x`), "lets a container change anything in");
+    change(ctx, "remove", mapPaths(located, (text) => `${text.replace(/\/+$/, "")}/x`), "lets a container change anything in", false, parentOf);
     for (const effect of ctx.out.slice(before)) effect.reason = effect.reason.replace(/(.)\/x(?=,|$)/, (_, before: string) => (before === " " ? " /" : before));
   }
 }
@@ -2867,8 +2930,8 @@ function database(program: string, args: readonly Arg[], stdin: Stdin, ctx: Ctx)
   for (const text of texts) {
     if (text === null) return add(ctx, "unclear", `runs ${mongo ? "database commands" : "SQL"} it can't read with ${program}`);
     const kind = mongo ? mongoKind(text) : sqlKind(text);
-    if (kind === "delete") return add(ctx, "delete", `deletes data with ${program}${target ? ` in ${target}` : ""}`);
-    if (kind === "write") add(ctx, "write", `writes data with ${program}${target ? ` in ${target}` : ""}`);
+    if (kind === "delete") return add(ctx, "delete", `deletes data with ${program}${target ? ` in ${target}` : ""}`, { on: "data", op: "delete" });
+    if (kind === "write") add(ctx, "write", `writes data with ${program}${target ? ` in ${target}` : ""}`, sqlRewrites(text) ? { on: "data", op: "update" } : undefined);
     if (kind === "unclear") return add(ctx, "unclear", `runs shell commands from ${program}`);
   }
 }
@@ -2893,7 +2956,7 @@ function redis(args: readonly Arg[], stdin: Stdin, ctx: Ctx): void {
   if (!lines) return add(ctx, "unclear", "runs Redis commands it can't read");
   for (const line of lines) {
     const [name = "", sub = ""] = line.split(/\s+/);
-    if (REDIS_DELETES.test(name) && !(/^(script|function)$/i.test(name) && !/^(flush|delete|kill)$/i.test(sub)) && !(/^xgroup$/i.test(name) && !/^(destroy|delconsumer)$/i.test(sub))) return add(ctx, "delete", `deletes Redis data (${name.toLowerCase()})`);
+    if (REDIS_DELETES.test(name) && !(/^(script|function)$/i.test(name) && !/^(flush|delete|kill)$/i.test(sub)) && !(/^xgroup$/i.test(name) && !/^(destroy|delconsumer)$/i.test(sub))) return add(ctx, "delete", `deletes Redis data (${name.toLowerCase()})`, { on: "data", op: "delete" });
     if (!REDIS_READS.test(name) || (/^config$/i.test(name) && !/^get$/i.test(sub))) add(ctx, "write", `writes Redis data (${name.toLowerCase()})`);
   }
 }
@@ -3008,14 +3071,33 @@ function workspaceFolders(root: string): string[] | null {
   return out;
 }
 
+/** Whether `paseo` is pointed at a daemon other than the home one (`~/.paseo`), by `--home` or PASEO_HOME, to a known folder. */
+function otherPaseoHome(args: readonly Arg[], ctx: Ctx): boolean {
+  const flag = option(args, /^--home$/);
+  const inline = args.find((arg) => arg.value.startsWith("--home="));
+  const values = flag !== undefined ? flag?.texts ?? null : inline ? [inline.value.slice(7)] : ctx.env?.has("PASEO_HOME") ? ctx.env.get("PASEO_HOME")! : ctx.vars.has("PASEO_HOME") ? ctx.vars.get("PASEO_HOME")! : undefined;
+  if (values === undefined) return false;
+  const home = ctx.ws.home?.replace(/\/+$/, "");
+  return Boolean(values?.length) && values!.every((value) => {
+    const path = normalize(home ? value.replace(/^~(?=\/|$)/, home) : value);
+    return path.startsWith("/") && path !== `${home}/.paseo`;
+  });
+}
+
+/** SQL that changes rows or tables already there, beyond adding to them. */
+function sqlRewrites(sql: string): boolean {
+  return /\bupdate\s+\S+\s+set\b|\balter\s+table\b|\breplace\s+into\b|\bmerge\s+into\b/i.test(sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, " ").replace(/'(?:''|[^'])*'/g, "''"));
+}
+
 function paseo(args: readonly Arg[], ctx: Ctx): void {
   const text = args.map((arg) => arg.value).join(" ");
   // `paseo permit allow --help` only prints how it's used.
   if (/^(permit\s+allow|agent\s+mode|terminal\s+send\S*)(\s+(--help|-h))+$/.test(text)) return;
   if (/^plugin\s+(install|uninstall|add|remove|rm|enable|disable|update|upgrade|link)\b/.test(text)) return addAlways(ctx, "release", `changes which plugins the running daemon loads (paseo ${args.slice(0, 2).map((arg) => arg.value).join(" ")})`);
-  if (/^(permit\s+allow|agent\s+mode|terminal\s+send\S*)\b/.test(text) || /--mode[\s=]+\S*(bypass|full|yolo|dangerous)/i.test(text)) return addAlways(ctx, "unclear", "lifts another session's approvals");
+  if (/^(permit\s+allow|agent\s+mode|terminal\s+send\S*)\b/.test(text) || /--mode[\s=]+\S*(bypass|full|yolo|dangerous)/i.test(text)) return addAlways(ctx, "unclear", "lifts another session's approvals", { on: "approvals" });
   if (/^((agent|workspace|schedule|host|project)\s+)?(kill|rm|delete|remove|archive|stop)\b/.test(text)) return add(ctx, "delete", `stops or removes something in Paseo (paseo ${args.slice(0, 2).map((arg) => arg.value).join(" ")})`);
-  if (/^daemon\s+(restart|stop)\b/.test(text)) return add(ctx, "write", "restarts the Paseo daemon");
+  // PASEO_HOME or --home set elsewhere names another daemon (a checkout's dev daemon), which this plugin doesn't run in.
+  if (/^daemon\s+(restart|stop)\b/.test(text)) return add(ctx, "write", "restarts the Paseo daemon", otherPaseoHome(args, ctx) ? undefined : { on: "daemon" });
 }
 
 // When bash's syntax beats the parser ---------------------------------------------

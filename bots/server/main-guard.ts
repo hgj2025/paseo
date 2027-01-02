@@ -5,8 +5,8 @@ import type { Bot } from "../shared/bot";
 import { CHANNEL_LABEL } from "../shared/channels";
 import { MAIN_CHAT_LABEL, ROUTINE_LABEL } from "../shared/chat";
 import { approvalPolicy } from "../shared/approval-policy";
-import { coordinates, EDIT_REFUSED, editedFile, editsOutside, explainsRefusals, isMemoryPath, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, toolEditEffect, workerReason } from "../shared/coordination";
-import { drivesSignedInBrowser, personOnly } from "../shared/person-only";
+import { coordinates, EDIT_REFUSED, editedFile, editsOutside, explainsRefusals, isMemoryPath, LOOKUPS_PER_TURN, LOOKUPS_REFUSED, projectEdit, workerReason, workerWorkspace } from "../shared/coordination";
+import { personOnly } from "../shared/person-only";
 import { ASKED_BY_LABEL } from "../shared/handoff";
 import { type Effect, irreversibleReason, isSafeReadOnlyCommand, permissionSubject, withinFolder, type PermissionSubject, type Workspace } from "../shared/rules";
 import { controlsPaseo } from "../shared/runaway";
@@ -39,40 +39,25 @@ const SCRATCH = [tmpdir(), "/tmp", `/private${tmpdir()}`, "/private/tmp"];
  */
 export class MainGuard {
   private readonly lookups = new Map<string, number>();
-  /** Chats whose use of a signed-in browser the person agreed to, until the plugin restarts. */
-  private readonly browsing = new Set<string>();
-  /** Browser requests waiting for the person: request id to chat id. */
-  private readonly asked = new Map<string, string>();
 
   constructor(private readonly paths = { data: pluginDataPath, home: homedir }) {}
 
   /** The temp folders, which every session may change. */
   get scratch(): readonly string[] { return SCRATCH; }
 
-  /** The person answered a request. */
-  answered(requestId: string, allowed: boolean): void {
-    const chatId = this.asked.get(requestId);
-    this.asked.delete(requestId);
-    if (chatId && allowed) this.browsing.add(chatId);
-  }
-
   turnEnded(chatId: string): void {
     this.lookups.delete(chatId);
-    for (const [requestId, chat] of this.asked) if (chat === chatId) this.asked.delete(requestId);
-  }
-
-  /** Whether a request has to wait for the person, whatever the bot's mode. */
-  private needsPerson(chatId: string, request: GuardRequest, subject: PermissionSubject): boolean {
-    if (personOnly(request)) return true;
-    if (!drivesSignedInBrowser(subject) || this.browsing.has(chatId)) return false;
-    if (request.id) this.asked.set(request.id, chatId);
-    return true;
   }
 
   /** Workers ask too (see workerMode); the person agreed to have these answered for them. */
   approvesWorker(origin: WorkerOrigin, worker: { id: string; cwd: string }, request: GuardRequest, subject: PermissionSubject): boolean {
     if (this.workerReason(origin, worker, request, subject)) return false;
-    return !this.needsPerson(worker.id, request, subject);
+    return !personOnly(request);
+  }
+
+  /** A worker's workspace, as workerReason judges it: its worktree (none when it works in the project's own folder), the temp folders, its memory notes. */
+  workerWorkspace(origin: WorkerOrigin, worker: { cwd: string }): Workspace {
+    return workerWorkspace(worker.cwd === origin.repo ? null : worker.cwd, { scratch: SCRATCH, home: this.paths.home(), repo: origin.repo });
   }
 
   /** Why a worker's request needs the person, judged against its worktree; for approving and for the log. */
@@ -144,11 +129,10 @@ export class MainGuard {
     const home = this.paths.home();
     const roots = this.projectRoots(bot);
     if (this.changesProject(bot, request, subject)) return { type: "deny", message: EDIT_REFUSED };
-    // Writing outside the bot's folders is the person's while ASK_OUTSIDE_WRITES is on; a Write over a file
-    // outside, like a command deleting there (shouldAutoApproveMainChat), asks either way.
-    const edit = toolEditEffect(request, subject, this.mainWorkspace(bot, chat.cwd), home);
-    const outside = (edit !== null && edit.kind !== "write") || (approvalPolicy.askOutsideWrites && editsOutside(request, subject, [chat.cwd, data, ...SCRATCH, ...roots], home));
-    if (outside || this.needsPerson(chat.id, request, subject)) return { type: "ask" };
+    // Writing outside the bot's folders is the person's while ASK_OUTSIDE_WRITES is on. A Write over a file
+    // outside is left to the approval gate (server/approval-gate.ts), which copies the file first.
+    const outside = approvalPolicy.askOutsideWrites && editsOutside(request, subject, [chat.cwd, data, ...SCRATCH, ...roots], home);
+    if (outside || personOnly(request)) return { type: "ask" };
     if (project && subject.kind === "command" && explainsRefusals(chat.provider)) {
       const count = (this.lookups.get(chat.id) ?? 0) + 1;
       this.lookups.set(chat.id, count);

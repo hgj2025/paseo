@@ -3,9 +3,9 @@ import { join } from "node:path";
 import type { Bot } from "../shared/bot";
 import { CHANNEL_LABEL } from "../shared/channels";
 import { ROUTINE_LABEL } from "../shared/chat";
-import { workerReason } from "../shared/coordination";
-import { drivesSignedInBrowser, personOnly } from "../shared/person-only";
-import { type Effect, withinFolder, type PermissionSubject } from "../shared/rules";
+import { workerReason, workerWorkspace } from "../shared/coordination";
+import { personOnly } from "../shared/person-only";
+import { type Effect, withinFolder, type PermissionSubject, type Workspace } from "../shared/rules";
 import { pluginDataPath } from "./bot-home";
 
 type RoutineRequest = Parameters<typeof workerReason>[0];
@@ -32,7 +32,7 @@ export function approvesRoutine(
   paths: Paths = { data: pluginDataPath, home: homedir },
 ): boolean {
   if (!judgedAsWorker(bot, chat)) return false;
-  if (personOnly(request) || drivesSignedInBrowser(subject)) return false;
+  if (personOnly(request)) return false;
   return routineReason(bot, chat, request, subject, paths) === null;
 }
 
@@ -46,6 +46,12 @@ export function routineReason(
 ): Effect | null | undefined {
   if (!judgedAsWorker(bot, chat)) return undefined;
   return workerReason(request, subject, null, { scratch: routineWorkspace(bot, chat.cwd, paths), home: paths.home() });
+}
+
+/** A scheduled or manual run's workspace, as routineReason judges it; undefined for any other chat (a webhook's run keeps the narrower rules). */
+export function routineGateWorkspace(bot: Bot, chat: { cwd: string; labels: Record<string, string> }, paths: Paths = { data: pluginDataPath, home: homedir }): Workspace | undefined {
+  if (!judgedAsWorker(bot, chat)) return undefined;
+  return workerWorkspace(null, { scratch: routineWorkspace(bot, chat.cwd, paths), home: paths.home() });
 }
 
 /** Scheduled and manual routine runs; a webhook's run carries an outsider's words. */

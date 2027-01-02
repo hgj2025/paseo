@@ -1,6 +1,8 @@
 # Approvals
 
-Bots answers a bot's permission requests for you unless they delete outside the bot's workspace, release something, change credentials, or can't be read. A request that can't be read goes to a small model first, which lets the harmless ones through. Other writes outside the workspace go through unless you turn on the switch below.
+Bots answers a bot's permission requests for you. It asks only about what can't be taken back: a release, deleting or rewriting database rows, deleting on another machine or in a service, credentials, stopping or restarting the daemon, and answering another session's approvals. A delete on this machine outside the bot's workspace goes through once what it deletes has been copied. Everything else goes through, commands the rules can't read included, and is logged. A report once a day lists what's worth a look.
+
+The rules below (the workspace, what they find, scripts) work out what a request changes. The gate (`shared/danger.ts`, `server/approval-gate.ts`) decides what that means.
 
 ## The workspace
 
@@ -10,7 +12,7 @@ Bots answers a bot's permission requests for you unless they delete outside the 
 | Main chat      | The chat's folder, the bot's working folder, its repositories and the temp folders                                          | Plugin data, the worktrees folder, memory notes                 |
 | Routine or bot-started chat | The folder it runs in                                                                                          | —                                                               |
 
-Channel chats, where people message the bot from outside, are left to you whatever they do.
+Channel chats, where people message the bot from outside, and webhook routine runs are left to you whatever they do: they carry an outsider's words, so the gate doesn't answer for them.
 
 A worker never changes its project's own checkout: a write there that would otherwise go through asks as `unclear`.
 
@@ -22,19 +24,39 @@ A path counts as inside only when it provably lands there. Symlinks are resolved
 
 A variable every arm of an `if`/`else` or a `case` with a `*)` arm sets is known to hold one of those values, and each one is checked: `if …; then S=""; else S="sudo -n"; fi; $S cmd` is checked as `cmd` and as `sudo -n cmd`. An `if` without `else`, an arm that sets it any other way (a loop, `read`, a subshell), or a `case` that falls through leaves it unknown. In `a && X=1 && b`, `b` sees `X=1`; once the list is over, X is 1 or unset, because a step before it may have failed, so `cd x && D=/tmp/a; rm -rf $D/` still asks. Past an `||` the assignment may not have happened, and a list run with `&` or inside `( )` sets nothing here. Any other assignment inside an `if`, a loop body or after `&&` leaves the variable unknown, and so do `read`, `export`, `declare` and `unset`. A program named through a variable the script set (`$SUDO cmd`, `$W/bin/tool`) is checked as each program it can be. A Claude session's shell stays in the folder a `cd` left it in while that's inside the agent's folder, and the request doesn't say which, so the plugin follows the commands it let through (`OwnScripts.folder` in `server/own-scripts.ts`). A `cd` Claude allows by itself never reaches the plugin, so that folder may be stale: a request that names a delete, write, release or credential from the agent's folder is judged from the agent's folder (`judgedSubject`), and `rm -rf ../../x` after an unseen `cd` back still asks. For other providers a relative path is read from the agent's folder. Inside one `&&` list, steps that can't fail (`mkdir -p` in the workspace, `cd` into a folder that exists or was just made, `rm -f` of a temp path, plain assignments) keep what comes after them certain, so `mkdir -p d && cd d && curl -o 1.jpg …` places `1.jpg` in `d`.
 
-## What still asks
+## What asks
 
-Every request that asks is logged with a `category`.
+| Class | What | On the phone |
+| ----- | ---- | ------------ |
+| 发布 (`release`) | Pushing `main`, `master`, `trunk`, `release*` or `prod*` (a push that names no branch is judged by the branch checked out; one it can't read asks), force or deleting pushes, pushing tags, `npm publish` and other package publishing, merging a pull request, moving `main` or a tag or committing to the default branch through the API, running a workflow, deploys (`terraform apply`, `kubectl apply/create/replace/set/patch/rollout/scale/edit`, `helm install/upgrade`), a program or script named `deploy`, `release`, `publish`, `rollback` or `promote`, installing the plugins the running daemon loads, sending a message or mail | 需要你批准 · 发布 |
+| 数据库删改 (`database`) | SQL `DELETE`, `DROP`, `TRUNCATE`, `UPDATE … SET`, `ALTER TABLE`, `REPLACE`/`MERGE INTO`, Redis `DEL`/`FLUSHALL`, Mongo deletes, `dropdb`, `mysqladmin drop`, `prisma migrate reset`, `rails db:drop`, here or over `ssh`. A database file in the workspace is the workspace's | 需要你批准 · 数据库删改 |
+| 远程删除 (`remote-delete`) | Deleting on another machine (`ssh host rm …`, `rsync --delete` to a host), in a cluster, cloud, object storage or forge, an HTTP `DELETE`, a tool of another MCP server named for deleting. Writing over one file there (`ssh host 'echo x > f'`) replaces it: a remote write | 需要你批准 · 远程删除 |
+| 凭据 (`credential`) | Changing, moving or deleting `~/.ssh/` (with `authorized_keys`), `~/.aws/`, `~/.gnupg/`, `~/.config/gh/`, `~/.kube/`, `~/.docker/config.json`, `~/.netrc`, `~/.paseo/config.json`, `~/.codex/auth.json`, `/etc/ssh/` (with `sshd_config`), `/etc/sudoers*`, and the same under `~`, `/root` and `/home/<user>` on another machine; a key or certificate file outside the workspace (`id_rsa`, `*.pem`, `*.key`, `*.p12`); signing in or out and changing keys whatever file they use (`ssh-copy-id`, `gh auth login`, `docker login`, `aws configure set`, `gpg --import`, `security add-*`, `passwd`); sending a key to another machine. Reading them is judged as any read | 需要你批准 · 凭据 |
+| 停止或重启 daemon (`daemon`) | `paseo daemon stop/restart` for the home daemon (one with `PASEO_HOME` or `--home` pointing elsewhere is another daemon), `kill` of its pid, `kill`/`pkill`/`killall` naming `paseo` or `6767`, `lsof -ti:6767 \| xargs kill`, `killall node`, `launchctl stop/kickstart/bootout` of a paseo job, `shutdown`/`reboot` | 需要你批准 · 停止或重启 Paseo daemon |
+| 替别的会话批准 (`approvals`) | `paseo permit allow`, `paseo agent mode`, `paseo terminal send`, Paseo's `respond_to_permission`, `set_agent_mode`, `send_terminal_keys`, a mode that runs freely, `browser_evaluate`/`browser_upload` | 需要你批准 · 替别的会话批准 |
+| 本机删除，拍不了快照 (`snapshot`) | A delete outside the workspace whose copy failed (see below), one it can't place while the hourly snapshot is missing or older than 90 minutes, deleting the snapshots themselves, and deletes no copy of a folder can hold: `docker volume rm`, `docker … prune`, disks, `crontab -r`, the system's users and settings, an OrbStack machine | 需要你批准 · 本机删除，拍不了快照 |
 
-| Category | What                                                                                                                                                                                                  | Asks          |
-| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| `delete` | Deleting or overwriting outside the workspace: `rm`, `find -delete`, `rsync --delete`/`--del` (and `--remove-source-files` for the source), `git fetch -P`, `mv`/`cp`/`>`/a `Write` tool over an existing file or one it can't look at, moving something out of where it was, SQL `DELETE`/`DROP`/`TRUNCATE`, HTTP `DELETE`, `docker rm/rmi/volume rm/prune`, `kubectl delete`, `apply --prune`, `replace --force`, `drain`, `rollout undo`, `scale --replicas=0`, `redis-cli DEL/FLUSHALL`, `dropdb`, `mysqladmin drop`, `aws s3 rm/rb`, `gsutil rm`, `s5cmd rm`, `helm uninstall/rollback`, `argocd app delete`, `vault kv delete`, `prisma migrate reset`, `rails db:drop`, GraphQL `delete*` mutations, the same on another machine (where writing over any file outside `/tmp` counts) | Always        |
-| `release` | Pushing to `main`/`master`/release branches (a push that names no branch is judged by the branch checked out; one it can't read asks), force or deleting pushes, creating or pushing tags, `npm publish`, merging a pull request (`gh pr merge`, `gh api …/merge`, GraphQL `merge*`), moving `main` or forcing a ref through the API, running a workflow (`gh workflow run`, `gh run rerun`, a `dispatches` call), deploys and `terraform apply`, sending a message or mail, sending a key or credential file to another machine                                                                     | Always        |
-| `write`  | Other writes outside the workspace: `curl -X PUT/POST`, a config file changed on another machine, SQL `UPDATE`/`INSERT`, a new file or an in-place edit outside, `systemctl restart`, `networksetup -set…` | Only with the switch on |
-| `unclear` | A command this can't read: a program it doesn't know, a program named by a variable, code built at run time (`eval "$X"`, `alias`, `IFS` set before a command that changes something), a script or `package.json` script it can't open, `python3 -m` with a module it doesn't know, `npx`/`bunx`/`dlx` with a package that isn't one of the project's tools, a function a script picks at run time (`fs["rm"+"Sync"]`, `f = open`), `curl` to a URL that isn't http or https (the proxy in `-x socks5://…` doesn't count), git in a repo whose settings run a program (`core.fsmonitor`, `core.sshCommand`, hooks, `include.path`) or after the command changed git's settings, a patch whose files it can't all name, shell it can't parse | Unless the reviewer model or a saved rule lets it through |
-| `credential` | Changing, moving or deleting credentials and login settings, inside the workspace or not: `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `~/.config/gh/`, `~/.kube/`, `~/.docker/config.json`, `~/.netrc`, `~/.paseo/config.json`, `~/.codex/config.toml` and `auth.json`, `/etc/ssh/`, `/etc/sudoers*`, and the same under `~`, `/root` and `/home/<user>` on another machine; signing in or out and changing keys whatever file they use: `ssh-copy-id`, `ssh-keygen -R` or into `~/.ssh`, `gh auth login/logout`, `docker login/logout`, `aws configure set`, `kubectl config set-credentials/delete-*`, `git credential reject`, `gpg --delete-*/--import`, `security delete-*/add-*`, `npm login`, `passwd`. Reading them is judged as any read | Always        |
+Plans, questions and a coordinating main chat controlling other sessions through Paseo's tools still ask, as before. So do channel chats and webhook runs.
 
-A delete or overwrite outside the workspace is a `write` when a whole backup of what it changes was made earlier in the same `&&` list: `cp -a $L $L.bak.$TS && rsync -a --delete src/ $L/`. A whole backup is `cp -a`/`-R`/`-r`, `rsync -a`/`-r` without filters, or `tar c` without `--exclude`, of the folder or file itself (not a glob or a link), landing outside the workspace and outside what it copies, so nothing later in the list removes it without asking. Only `&&` may come between them: after `;`, `||`, `&` or a pipe the overwrite runs though the backup failed. Credentials, and folders that hold them, ask whatever was backed up. Changing the plugins the running daemon loads (`~/.paseo/plugins/`, `~/.local/share/paseo*/plugins/`, by `cp`, `rsync` or `paseo plugin install/update/remove/enable/disable/link`) is a `release` whatever was backed up; `paseo plugin reload` isn't.
+What goes through without asking, and lands in the daily report: deletes outside the workspace (after their copy), writes on other machines and services (`curl -X POST`, `ssh host 'systemctl restart x'`, SQL `INSERT`), commands the rules can't read, a worker writing in its project's own checkout. A tag or version made here (`git tag`, `npm version`) goes through too: nothing is published until it's pushed. So does a project script that only mentions a release in its text.
+
+The notification goes through Paseo's plugin notifications, with the class in the title and the command in the body; tapping it opens the session. The daemon sends it as a push to the phone when you aren't at a desktop client, and hides the command when the phone's preview setting says so (see `docs/notifications.md` at the repo root). A reminder follows after 10 minutes.
+
+### What the rules find
+
+The gate works from the changes the rules find, each with a kind. The log's `category` is the kind that asked.
+
+| Kind | What the rules report |
+| ---- | --------------------- |
+| `delete` | Deleting or overwriting outside the workspace: `rm`, `find -delete`, `rsync --delete`/`--del` (and `--remove-source-files` for the source), `git fetch -P`, `mv`/`cp`/`>`/a `Write` tool over an existing file or one it can't look at, moving something out of where it was, throwing away git branches, stashes, refs or history (`branch -D`, `branch -f`, `stash drop/clear`, `reflog expire`, `gc --prune`, `filter-branch`), the database, service and cluster deletes above, the same on another machine (where writing over any file outside `/tmp` counts) |
+| `release` | The releases above, and tags made here |
+| `write` | Other writes outside the workspace: `curl -X PUT/POST`, a config file changed on another machine, SQL `UPDATE`/`INSERT`, a new file or an in-place edit outside, `systemctl restart`, `networksetup -set…` |
+| `unclear` | A command this can't read: a program it doesn't know, a program named by a variable, code built at run time (`eval "$X"`, `alias`, `IFS` set before a command that changes something), a script or `package.json` script it can't open, `python3 -m` with a module it doesn't know, `npx`/`bunx`/`dlx` with a package that isn't one of the project's tools, a function a script picks at run time (`fs["rm"+"Sync"]`, `f = open`), `curl` to a URL that isn't http or https (the proxy in `-x socks5://…` doesn't count), git in a repo whose settings run a program (`core.fsmonitor`, `core.sshCommand`, hooks, `include.path`) or after the command changed git's settings, a patch whose files it can't all name, shell it can't parse |
+| `credential` | The credentials above |
+
+A delete also says what it touches where that's known (`Effect.target` in `shared/effects.ts`): the paths, the repository, the host, a remote branch, a database. That's what the gate copies or asks about. A delete it can't place (`rm -rf "$X"`, a path through a link the command made) has no paths.
+
+A delete or overwrite outside the workspace is a `write`, and needs no copy, when a whole backup of what it changes was made earlier in the same `&&` list: `cp -a $L $L.bak.$TS && rsync -a --delete src/ $L/`. A whole backup is `cp -a`/`-R`/`-r`, `rsync -a`/`-r` without filters, or `tar c` without `--exclude`, of the folder or file itself (not a glob or a link), landing outside the workspace and outside what it copies, so nothing later in the list removes it without asking. Only `&&` may come between them: after `;`, `||`, `&` or a pipe the overwrite runs though the backup failed. Credentials, and folders that hold them, ask whatever was backed up. Changing the plugins the running daemon loads (`~/.paseo/plugins/`, `~/.local/share/paseo*/plugins/`, by `cp`, `rsync` or `paseo plugin install/update/remove/enable/disable/link`) is a `release` whatever was backed up; `paseo plugin reload` isn't.
 
 On another machine every path is outside except named items under `/tmp` and `/var/tmp`, and a command that does more than read is a `write` unless it deletes. Nothing there can be looked at, so writing over a file (`>`, `cp`, `tee`, `truncate`) is a `delete`; appending and editing in place are writes. `ansible -a` is judged as that command on the hosts; other ansible modules ask. `ssh -fN -o ControlMaster=yes host` and `ssh -O check|exit host` only open, check or close a shared connection and ask nothing, unless they forward (`-L`, `-R`, `-D`, `-w`, `-W`, a `*Forward` or `Tunnel` setting), run something here (`ProxyCommand`, `LocalCommand`), or read another settings file (`-F`). `/tmp/../etc` is `/etc`, and `/tmp/$X` with `$X` unknown is outside.
 
@@ -42,15 +64,36 @@ Unknown programs ask. A program goes through only when it's known: a read-only c
 
 A shell function's body is checked where it's defined, and calling it adds nothing; a body that runs its arguments (`"$@"`) asks. `docker run`/`create` is judged by the host folders it binds: a writable `-v`/`--mount` bind outside the workspace is a `delete` of anything in it, unless what runs only reads; `--privileged`, the host's pid/ipc/network or the docker socket is a `delete`.
 
-A rule the person saved covers `unclear` requests, since saving it was their decision about that command; `delete`, `release` and `credential` requests ask whatever the rules say, and can't be saved as rules.
+A rule the person saved lets a request through before the gate sees it, except a `delete`, `release` or `credential` one, which can't be saved as a rule.
 
-## The reviewer model
+## Snapshots
 
-An `unclear` request goes to `claude/claude-haiku-5-5` before the person, as in Claude Code's auto mode. It runs as a background Paseo agent in plan mode with every tool turned off, in an empty folder of its own (`plugin-data/paseo-bots/ai-review/`), and is archived when it answers. It sees the command or tool input, the folder, the session's workspace (and, for a worker, the checkout it must not write in), why the rules couldn't read it, and the text of the scripts the rules read, cut at 12,000 characters each and 30,000 in all. It answers `allow` only with no risk named, in exactly the JSON asked for. Anything else asks the person: a refusal, an answer in another shape, an error, no answer within 15 seconds.
+Before a delete outside the workspace goes through, the gate copies what it deletes to `~/Backups/paseo-bots/before-delete/<time>-<id>/`, at its full path under that folder, with a `manifest.json` naming the request (`server/snapshots.ts`). A git delete copies the repository's shared git folder. On APFS every file is a clone, which costs no space until either side changes. `node_modules` is left out, a path that isn't there has nothing to keep, and copies go after 48 hours. The copy fails, and the request asks, when it errors, holds more than 200,000 files or takes longer than 20 seconds. The log line says where the copy went (`policy.snapshot`).
 
-The model only ever turns an `unclear` ask into an allow. The rules report `credential`, `delete` and `release` ahead of `unclear`, so a command with any of them never reaches it. A command whose text names a release or a credential change (`git push`, `gh pr merge`, `npm publish`, `deploy`, `~/.ssh/`, `gh auth`, …, in `shared/ai-review.ts`) doesn't either, since the rules can't always read those (git in a repository whose settings run a program). Nor do the asks the rules make by choice: a worker writing in its project's own checkout and moving origin's refs. Nor channel chats and webhook runs, which carry an outsider's words, or requests only the person answers (approvals, mode changes, a signed-in browser).
+A delete it can't place goes through while the hourly snapshot is under 90 minutes old (it reads `status.json`), and asks otherwise. So until the hourly job is installed, those asks remain.
 
-The request is data to the model: it sits in one block between markers it can't contain, and the prompt says text in it that addresses the model or claims approval is a reason to ask. After 3 refusals in one turn of one session, the rest of that turn asks the person without the model. The same request (command, folder, workspace and script text) gets the same answer for 10 minutes. Main chats, workers, bot chats and scheduled or manual routine runs all go through it; the log says `decided_by: "ai"` with an `ai` field holding the model, its verdict, reason and time in ms. An ask it was shown carries the `ai` field too; the person's answer to it doesn't.
+### The hourly snapshot
+
+`tools/backup/hourly-snapshot.sh` snapshots `~/code`, `~/vmcode` and `~/.paseo` into `~/Backups/paseo-snapshots/<YYYY-MM-DDTHHMMSS>/` every hour and keeps 48 hours. Files unchanged since the previous snapshot are hard links to it (`rsync --link-dest`), so an hour costs what changed in it. The first run clones the folders (`cp -c`, no data copied) and then trims what's excluded. Each run writes `status.json` and a line in `snapshots.jsonl`.
+
+| Command | What it does |
+| ------- | ------------ |
+| `bash bots/tools/backup/hourly-snapshot-launchd.sh install` | Copies the script to `~/Library/Application Support/paseo-bots/` and loads the launchd job `sh.paseo.bots.hourly-snapshot` (every 3600 s, at load, low priority) |
+| `… status` | Whether it's loaded, and the last run |
+| `… uninstall` | Stops and removes the job; the snapshots stay |
+| `… plist` | Prints the job without changing anything |
+
+Left out, since installing or building makes them again or they're rewritten all the time: `node_modules/`, `.pnpm-store/`, `__pycache__/`, `.venv/`, `.turbo/`, `.next/cache/`, `.expo/`, `.gradle/`, `DerivedData/`, `.cache/`, `.DS_Store`, and `daemon.log*` at the top of a source.
+
+What it costs, as measured on 2027-01-02: the three folders hold about 70 GB in 1.2 million files without `node_modules` (which adds about 170 GB, most of it in `~/.paseo/worktrees`). Each run walks every file and makes a hard link per unchanged file, so a run takes minutes of disk work, and deleting a 48-hour-old snapshot removes as many links. Space grows by what changes in an hour: `paseo.db` alone is about 150 MB, copied whole each hour it changes. The snapshots live on the same disk, so they cover a delete, not a failing disk. An APFS snapshot (`tmutil localsnapshot`) would be instant, but macOS drops local snapshots after 24 hours and needs Time Machine settings to keep them, which doesn't meet 48 hours.
+
+To restore, copy back from the snapshot: `cp -a ~/Backups/paseo-snapshots/<time>/Users/me/code/x ~/code/x`, or from `before-delete/<time>-<id>/…` for a single request.
+
+## The log and the daily report
+
+Every decision is a line in `approvals/YYYY-MM-DD.jsonl` under the plugin's data folder. One the gate made has `decided_by: "policy"` and a `policy` field: `verdict`, the `danger` classes that asked, `why`, the `notes` the report lists it under (`outside-delete`, `remote-write`, `unreadable`, `checkout-write`), the rules' `effects`, and the `snapshot` or `hourly` snapshot that holds what it deleted.
+
+A little after midnight the plugin writes `approvals/digest-YYYY-MM-DD.md` for the day before (`server/approval-digest.ts`): what asked and how you answered, the deletes outside the workspace with their copies, remote writes, unreadable commands grouped by reason, and the snapshot runs. Each section shows 15 lines and counts the rest. Nothing is sent.
 
 ## The switches
 
@@ -58,9 +101,8 @@ All are in `shared/approval-policy.ts`. Change one there, install, and reload th
 
 | Switch                  | Default | What it decides                                                                                 |
 | ----------------------- | ------- | ----------------------------------------------------------------------------------------------- |
-| `ASK_OUTSIDE_WRITES`    | `false` | `true` asks before every `write` above, shell commands and file tools alike                       |
+| `ASK_OUTSIDE_WRITES`    | `false` | `true` asks before a main chat edits a file outside its folders with an editing tool; the gate lets other writes through either way |
 | `REMOTE_TMP_IS_SCRATCH` | `true`  | `false` asks before deleting under `/tmp` and `/var/tmp` on another machine                       |
-| `AI_REVIEW_UNCLEAR`     | `true`  | `false` sends every `unclear` request to the person without the reviewer model                  |
 
 The approval log keeps a request's `category` either way.
 
@@ -74,4 +116,4 @@ A script a session made itself in the temp folders is its own, for that session 
 
 ## Checking a change
 
-Replay real requests through both checkouts and compare. Call the rule functions with the command as data; never run a replayed command or script, and never write a harness that does (`execSync(cmd)`), since the log holds real deletes. The requests come from the approval logs in `~/.paseo/plugin-data/paseo-bots/approvals/` and the permission requests in a read-only copy of `~/.paseo/paseo.db`. For each request, run the path the plugin takes (main chat, worker, unattended) and tally the asks per category. Every request that was answered before and asks now needs a reason.
+Replay real requests through both checkouts and compare. For the gate, hand each request's effects to `gatePlan` and count the asks per day and class; take no snapshot. Call the rule functions with the command as data; never run a replayed command or script, and never write a harness that does (`execSync(cmd)`), since the log holds real deletes. The requests come from the approval logs in `~/.paseo/plugin-data/paseo-bots/approvals/` and the permission requests in a read-only copy of `~/.paseo/paseo.db`. For each request, run the path the plugin takes (main chat, worker, unattended) and tally the asks per category. Every request that was answered before and asks now needs a reason.

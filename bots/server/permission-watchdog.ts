@@ -15,7 +15,8 @@ interface PendingRecord {
 }
 
 export interface WatchdogNotify {
-  desktop: (title: string, body: string) => void;
+  /** To the app, and as a push to the phone; `open` opens the session on tap. */
+  desktop: (title: string, body: string, open?: { agentId: string; key: string }) => void;
   channel: (botId: string, text: string, key: string) => Promise<void>;
 }
 
@@ -35,7 +36,8 @@ export class PermissionWatchdog {
     private readonly remindAfterMs = PERMISSION_REMIND_AFTER_MS,
   ) {}
 
-  async onPermission(event: { agent: { id: string; title?: string | null }; request: { id: string; title?: string; name?: string } }): Promise<void> {
+  /** `notice.danger` names what the approval gate asked about (server/approval-gate.ts), `notice.detail` the command or file. */
+  async onPermission(event: { agent: { id: string; title?: string | null }; request: { id: string; title?: string; name?: string } }, notice?: { danger: string; detail: string }): Promise<void> {
     const chat = await this.host.chatOf(event.agent.id);
     if (!chat) return;
     const bot = await this.host.bot(chat.botId);
@@ -54,7 +56,8 @@ export class PermissionWatchdog {
     }
     if (!this.initialNotified.has(event.request.id)) {
       this.initialNotified.add(event.request.id);
-      this.notify.desktop(`Bot 等待审批 · ${botName}`, `「${title}」需要确认：${what}`);
+      const detail = notice?.detail ? (notice.detail.length > 200 ? `${notice.detail.slice(0, 199)}…` : notice.detail) : what;
+      this.notify.desktop(notice ? `需要你批准 · ${notice.danger} · ${botName}` : `Bot 等待审批 · ${botName}`, `「${title}」需要确认：${detail}`, { agentId: event.agent.id, key: `permission:${event.request.id}` });
     }
   }
 

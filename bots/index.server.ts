@@ -26,7 +26,7 @@ import { acceptProposal, dismissProposal, getProposal, prepareProposal, register
 import { BOT_TOOLS } from "./server/tools";
 import { saveUpload } from "./server/uploads";
 import { botSettings, EMPTY_LIBRARY } from "./shared/bot";
-import { approvalReason, type Effect, permissionSubject, shouldAutoApproveMainChat } from "./shared/rules";
+import { approvalReason, type Effect, permissionSubject, shouldAutoApproveMainChat, type Workspace } from "./shared/rules";
 import { startChat } from "./server/chats";
 import { StewardEvents, StewardshipStore, stewardBlocker } from "./server/stewardship";
 import { listActiveAgents, listAllManagedSessions, listManagedSessions, listWorkers, WorkerReports } from "./server/workers";
@@ -40,9 +40,12 @@ import { setSessionReports } from "./server/tools/projects";
 import { setWorkerReports } from "./server/tools/workers";
 import { setPipeline, setWorkBoard } from "./server/tools/work";
 import { Pipeline } from "./server/pipeline";
-import { MAIN_CHAT_LABEL } from "./shared/chat";
+import { MAIN_CHAT_LABEL, ROUTINE_LABEL } from "./shared/chat";
+import { CHANNEL_LABEL } from "./shared/channels";
 import { MainGuard, type ToolCall } from "./server/main-guard";
-import { type AiLogField, ApprovalLog, describeRequest, scriptsField, sessionKind, type ApprovalDecision } from "./server/approval-log";
+import { ApprovalLog, describeRequest, scriptsField, sessionKind, type ApprovalDecision } from "./server/approval-log";
+import { ApprovalGate, type PolicyLogField } from "./server/approval-gate";
+import { ApprovalDigest } from "./server/approval-digest";
 import { fileProbe, readLocalScript } from "./server/script-files";
 import { judgedSubject, OwnScripts } from "./server/own-scripts";
 import { setPathProbe } from "./shared/effects";
@@ -56,8 +59,8 @@ import { WorkBoard } from "./server/work-board";
 import { TurnTelemetry } from "./server/telemetry";
 import { restoreBotModes } from "./server/mode-guard";
 import { PermissionWatchdog } from "./server/permission-watchdog";
-import { approvesRoutine, routineReason, routineWorkspace } from "./server/routine-approvals";
-import { AiReviewer, paseoReviewRunner, reviewUnclear, sweepReviews, type UnclearVerdict } from "./server/ai-review";
+import { approvesRoutine, routineGateWorkspace } from "./server/routine-approvals";
+import { personOnly } from "./shared/person-only";
 import { summarize } from "./shared/telemetry";
 import { workerOrigin } from "./shared/workers";
 import {
@@ -156,8 +159,10 @@ export default function contribute(server: PluginServerContext) {
   const oauthProxy = new McpOAuthProxy(host, relay, oauth);
   registerMcpOAuthLifecycle(server, host, oauthProxy);
   void relay.start().catch((error: unknown) => console.error("paseo-bots: couldn't start the relay", error));
-  const sendDesktopNotice = (title: string, body: string) => {
-    void (server as unknown as { notifications?: { send(input: { title: string; body: string }): Promise<unknown> } }).notifications?.send({ title, body }).catch(() => {});
+  // Goes to the app, and as a push to the phone when the person isn't at a desktop client (the daemon decides by presence).
+  const sendDesktopNotice = (title: string, body: string, open?: { agentId: string; key: string }) => {
+    const input = { title, body, ...(open ? { key: open.key, open: { type: "agent" as const, agentId: open.agentId } } : {}) };
+    void (server as unknown as { notifications?: { send(input: { title: string; body: string; key?: string; open?: { type: "agent"; agentId: string } }): Promise<unknown> } }).notifications?.send(input).catch(() => {});
   };
   // The bot's channel (or any enabled one) reaches the owner away from the app; channels are set up below.
   const notifyOwner = async (botId: string, text: string, key: string) => {
@@ -232,12 +237,11 @@ export default function contribute(server: PluginServerContext) {
   const approvals = new ApprovalLog();
   // Scripts a session made in the temp folders, which it may run as its own code; see server/own-scripts.ts.
   const ownScripts = new OwnScripts();
-  const reviewer = new AiReviewer({ runner: paseoReviewRunner(() => host.paseo) });
-  // Reviewer agents a restart cut short are never archived by their own run.
-  const reviewSweep = setInterval(() => {
-    if (host.paseo) void sweepReviews(host.paseo).catch((error: unknown) => console.error("paseo-bots: couldn't put old approval reviews away", error));
-  }, 10 * 60_000);
-  reviewSweep.unref();
+  // What the rules don't let through goes through unless it can't be taken back; see server/approval-gate.ts.
+  const gate = new ApprovalGate();
+  // Once a day, a report of what went through that the person may want to look at.
+  const digest = new ApprovalDigest();
+  digest.start();
   // Scripts redirected into a shell (`ssh host 'bash -s' < /abs/audit.sh`) are read and judged by what's in them.
   setScriptReader(readLocalScript);
   setPathProbe(fileProbe);
@@ -530,12 +534,12 @@ export default function contribute(server: PluginServerContext) {
     // The followed folder may be stale; see judgedSubject.
     if (subject && shellFolder !== agent.cwd && subject.cwd === shellFolder) subject = judgedSubject(subject, agent.cwd, { roots: [agent.cwd], home: homedir() });
     const scripts = subject && loggedBotId ? ownScripts.plan(agent.id, request, subject, { roots: [agent.cwd], guarded: worker?.repo ? [worker.repo] : [], home: homedir() }) : null;
-    const note = (decision: ApprovalDecision, by: string, reason: string | null = null, category?: Effect["kind"], ai?: AiLogField) => {
+    const note = (decision: ApprovalDecision, by: string, reason: string | null = null, category?: Effect["kind"], policy?: PolicyLogField) => {
       if (decision === "allow") ownScripts.allowed(scripts);
       else if (decision === "ask") ownScripts.wait(request.id, scripts);
       if (!loggedBotId) return;
       try {
-        approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), ...scriptsField(subject), decision, decided_by: by, reason, ...(category ? { category } : {}), ...(ai ? { ai } : {}), ...(request.id ? { requestId: request.id } : {}) });
+        approvals.record({ botId: loggedBotId, agentId: agent.id, session: sessionKind(chat ? chat.labels : null), ...describeRequest(request, subject), ...scriptsField(subject), decision, decided_by: by, reason, ...(category ? { category } : {}), ...(policy ? { policy } : {}), ...(request.id ? { requestId: request.id } : {}) });
       } catch (error) {
         console.error("paseo-bots: couldn't log a permission decision", error);
       }
@@ -586,55 +590,59 @@ export default function contribute(server: PluginServerContext) {
       note("allow", "worker");
       return { type: "allow" } as unknown as void;
     }
-    // What needed the person, judged the way the session's approval was: a worker against its worktree, a routine run against its workspace, a chat against the bot's workspace.
-    // A routine run against its own workspace, as approvesRoutine judged it.
-    const routine = subject && chat && bot ? routineReason(bot, { cwd: agent.cwd, labels: chat.labels }, request, subject) : undefined;
     const asWorker = Boolean(origin && (await host.bot(origin.botId)));
-    const why = !subject ? null : asWorker ? guard.workerReason(origin!, agent, request, subject) : routine !== undefined ? routine : approvalReason(subject, mainWorkspace);
-    // A command the rules can't read goes to the reviewer model before the person; see server/ai-review.ts.
-    const review =
-      subject && (chat || asWorker)
-        ? await reviewUnclear(reviewer, {
-            sessionId: agent.id,
-            session: asWorker ? "worker" : sessionKind(chat ? chat.labels : null),
-            labels: chat ? chat.labels : null,
-            bot: bot ?? (origin ? await host.bot(origin.botId) : null),
-            request,
-            subject,
-            why,
-            guardAsked: verdict?.type === "ask",
-            // A worker in the project's own folder only looks, so its folder is protected rather than its workspace.
-            workspace: asWorker ? [...(agent.cwd === origin!.repo ? [] : [agent.cwd]), ...guard.scratch] : routine !== undefined && bot ? routineWorkspace(bot, agent.cwd) : (mainWorkspace?.roots ?? [agent.cwd]),
-            ...(asWorker && origin!.repo ? { protectedFolders: [origin!.repo] } : {}),
-          }).catch((error: unknown): UnclearVerdict => {
-            console.error("paseo-bots: the approval review failed", error);
-            return { allow: false };
-          })
-        : ({ allow: false } as UnclearVerdict);
-    if (review.allow) {
-      note("allow", "ai", review.reason, "unclear", review.ai);
-      return { type: "allow" } as unknown as void;
+    // The workspace the session is judged against: a worker's worktree, a routine run's folders, a chat's bot folders.
+    // Channel chats and webhook runs carry an outsider's words, so the gate leaves them to the person.
+    const routine = chat?.labels[ROUTINE_LABEL];
+    const gateWorkspace: Workspace | undefined = !subject
+      ? undefined
+      : asWorker
+        ? guard.workerWorkspace(origin!, agent)
+        : chat && bot && !chat.labels[CHANNEL_LABEL]
+          ? routine
+            ? routineGateWorkspace(bot, { cwd: agent.cwd, labels: chat.labels })
+            : (mainWorkspace ?? guard.mainWorkspace(bot, agent.cwd))
+          : undefined;
+    let label: string | undefined;
+    if (subject && gateWorkspace && verdict?.type !== "ask" && !personOnly(request)) {
+      const gated = await gate
+        .decide({ request, subject, workspace: gateWorkspace, home: homedir(), label: { botId: loggedBotId, agentId: agent.id, requestId: request.id ?? null, summary: describeRequest(request, subject).summary } })
+        .catch((error: unknown) => {
+          console.error("paseo-bots: the approval gate failed", error);
+          return null;
+        });
+      if (gated?.decision === "allow") {
+        note("allow", "policy", gated.policy.why, undefined, gated.policy);
+        return { type: "allow" } as unknown as void;
+      }
+      if (gated) {
+        label = gated.label;
+        note("ask", "policy", gated.policy.why, gated.category, gated.policy);
+      } else note("ask", "policy", "the approval gate failed");
+    } else {
+      // Only the person answers these: another session's approvals, plans and questions, an outsider's chat.
+      const why = !subject ? null : asWorker ? guard.workerReason(origin!, agent, request, subject) : approvalReason(subject, mainWorkspace);
+      const forOthers = subject && personOnly(request);
+      if (forOthers) label = "替别的会话批准";
+      note("ask", verdict?.type === "ask" ? "main-guard" : "no-rule", subject ? (forOthers ? "answers another session's approvals or lifts its mode" : (why?.reason ?? null)) : "not a tool or command", why?.kind);
     }
-    note("ask", verdict?.type === "ask" ? "main-guard" : "no-rule", subject ? (why?.reason ?? null) : "not a tool or command", why?.kind, review.ai);
     // Defer non-blocking observers so the daemon finishes adding the request to
     // pendingPermissions before stewards/watchdogs inspect it. Use the persistent
     // service client because hook-scoped `context.paseo` closes when the hook returns.
     const notifyObservers = () => {
       void steward.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't record a permission request for a steward", error));
       void channels.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't tell a channel about a permission request", error));
-      void watchdog.onPermission({ agent, request }).catch((error: unknown) => console.error("paseo-bots: couldn't record a pending bot approval", error));
+      void watchdog.onPermission({ agent, request }, label ? { danger: label, detail: describeRequest(request, subject).summary } : undefined).catch((error: unknown) => console.error("paseo-bots: couldn't record a pending bot approval", error));
     };
     const timer = setTimeout(notifyObservers, 0);
     timer.unref?.();
   });
   server.addHook("agent.permission.after", async ({ requestId, resolution }) => {
-    guard.answered(requestId, resolution.behavior === "allow");
     approvals.answered(requestId, resolution);
     ownScripts.answered(requestId, resolution.behavior === "allow");
   });
   server.addHook("agent.turn.after", async (event, context) => {
     guard.turnEnded(event.agent.id);
-    reviewer.turnEnded(event.agent.id);
     meter.turnEnded(event.agent.id);
     host.attach(context.paseo);
     await turnEnded(host, journal, scheduler, event).catch((error: unknown) => console.error("paseo-bots: couldn't record a turn", error));
@@ -652,7 +660,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     clearInterval(stewardTimer);
-    clearInterval(reviewSweep);
+    digest.stop();
     clearInterval(tidyTimer);
     clearInterval(pipelineTimer);
     setPipeline(null);
