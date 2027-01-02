@@ -118,11 +118,20 @@ export function setPathProbe(next: PathProbe | null): void {
   probe = next;
 }
 
-/** The Paseo daemon's process id, set by the server: `kill <it>` stops the daemon this plugin runs in. */
-let daemonPid: number | null = null;
+/** A process a kill mustn't reach without asking: the daemon, and this plugin's own process the daemon forks. */
+export interface GuardedProcess {
+  pid: number;
+  /** The name pkill and killall match without `-f` (`Paseo Daemon`, `node`); empty when unknown. */
+  name: string;
+  /** The full command line `pkill -f` matches; empty when unknown. */
+  command: string;
+}
 
-export function setDaemonPid(next: number | null): void {
-  daemonPid = next;
+/** Set by the server (server/paseo-processes.ts): the daemon is the plugin process's parent, not the plugin itself. */
+let guarded: readonly GuardedProcess[] = [];
+
+export function setGuardedProcesses(next: readonly GuardedProcess[]): void {
+  guarded = next;
 }
 
 const MAX_DEPTH = 5;
@@ -2768,9 +2777,36 @@ function killTargets(words: readonly (string | null)[]): string[] | null | "none
   return targets;
 }
 
+/** Names that reach Paseo whatever is running: `getpaseo`, `Paseo Daemon`, its port, the plugin's process file, node itself. */
+const PASEO_NAME = /paseo|6767|plugin-process/i;
+const PASEO_PROGRAM = /^(node|Electron)\b/i;
+/** pkill options that take a value, and those that pick processes by something other than the pattern. */
+const PKILL_VALUE = /^-[dFGgJMNPstTUu]$/;
+const PKILL_CRITERIA = /^-[FGgJPstTUu]$/;
+const KILLALL_VALUE = /^-[utc]$/;
+
+/** Whether a pkill pattern or killall name can pick a guarded process: by the names above, or matched against the real one. */
+function picksGuarded(pattern: string, { full, regex, ignoreCase }: { full: boolean; regex: boolean; ignoreCase: boolean }): boolean {
+  if (PASEO_NAME.test(pattern) || PASEO_PROGRAM.test(pattern)) return true;
+  let match: (text: string) => boolean;
+  if (regex) {
+    try {
+      const compiled = new RegExp(pattern, ignoreCase ? "i" : "");
+      match = (text) => compiled.test(text);
+    } catch {
+      return true;
+    }
+  } else match = (text) => (ignoreCase ? text.toLowerCase() === pattern.toLowerCase() : text === pattern);
+  return guarded.some((process) => {
+    const text = full ? process.command : process.name;
+    // Without the real name or command line, nothing says it's safe.
+    return !text || match(text);
+  });
+}
+
 /**
- * kill, pkill and killall on this machine: stopping the daemon, or a process the command doesn't name,
- * which may be it. Written-out pids that aren't the daemon's, and names that aren't Paseo's, go through.
+ * kill, pkill and killall on this machine: stopping the daemon or this plugin, or a process the
+ * command doesn't name, which may be one. Written-out pids and names that pick neither go through.
  */
 function kills(program: string, args: readonly Arg[], ctx: Ctx): void {
   if (ctx.remote) return;
@@ -2778,12 +2814,35 @@ function kills(program: string, args: readonly Arg[], ctx: Ctx): void {
   if (program === "kill") {
     const targets = killTargets(words);
     if (targets === null) return add(ctx, "write", KILLS_UNNAMED, DAEMON);
-    if (targets !== "none" && daemonPid !== null && targets.includes(String(daemonPid))) add(ctx, "write", STOPS_DAEMON, DAEMON);
+    if (targets !== "none" && targets.some((pid) => guarded.some((process) => String(process.pid) === pid))) add(ctx, "write", STOPS_DAEMON, DAEMON);
     return;
   }
-  // pkill and killall pick processes by name: every node process, Paseo's, the one on its port.
   if (words.some((word) => word === null)) return add(ctx, "write", KILLS_UNNAMED, DAEMON);
-  if (words.some((word) => /\b(paseo|6767)\b/i.test(word!) || /^(node|Paseo|Electron)\b/.test(word!))) add(ctx, "write", STOPS_DAEMON, DAEMON);
+  const values = words as string[];
+  const patterns: string[] = [];
+  let criteria = false;
+  let invert = false;
+  const flags = { full: false, regex: program === "pkill", ignoreCase: false };
+  for (let i = 0; i < values.length; i++) {
+    const word = values[i]!;
+    if (word === "--") { patterns.push(...values.slice(i + 1)); break; }
+    if (!word.startsWith("-") || word === "-") { patterns.push(word); continue; }
+    if (program === "pkill") {
+      if (PKILL_VALUE.test(word)) { if (PKILL_CRITERIA.test(word)) criteria = true; i++; continue; }
+      if (/^-[a-zA-Z]+$/.test(word) && !/^-[A-Z]+$/.test(word)) {
+        if (word.includes("f")) flags.full = true;
+        if (word.includes("i")) flags.ignoreCase = true;
+        if (word.includes("v")) invert = true;
+      }
+      continue;
+    }
+    if (KILLALL_VALUE.test(word)) { criteria = true; i++; continue; }
+    if (word === "-m") flags.regex = true;
+    if (word === "-I") flags.ignoreCase = true;
+  }
+  // `pkill -v x` picks every other process, and `pkill -u me` or `killall -u me` every one of the user's.
+  if (invert || (criteria && !patterns.length)) return add(ctx, "write", KILLS_UNNAMED, DAEMON);
+  if (patterns.some((pattern) => picksGuarded(pattern, flags))) add(ctx, "write", STOPS_DAEMON, DAEMON);
 }
 
 function push(args: readonly Arg[], ctx: Ctx, repo: Arg = literal(".")): void {

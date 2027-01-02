@@ -7,7 +7,8 @@ import type { ApprovalEntry } from "../server/approval-log";
 import { gitFolder, Snapshots } from "../server/snapshots";
 import { workerWorkspace } from "../shared/coordination";
 import { gatePlan } from "../shared/danger";
-import { commandEffects, setDaemonPid, setPathProbe } from "../shared/effects";
+import { commandEffects, setGuardedProcesses, setPathProbe } from "../shared/effects";
+import { paseoProcesses } from "../server/paseo-processes";
 import { approvalEffects, approvalReason, type PermissionSubject, type Workspace, shouldAutoApproveMainChat } from "../shared/rules";
 
 // Every command here is a string handed to the rule functions. Nothing runs it: no child_process, no
@@ -16,11 +17,14 @@ import { approvalEffects, approvalReason, type PermissionSubject, type Workspace
 const base = mkdtempSync("/tmp/paseo-bots-gate-test-");
 afterAll(() => {
   setPathProbe(null);
-  setDaemonPid(null);
+  setGuardedProcesses([]);
   rmSync(base, { recursive: true, force: true });
 });
 
 const HOME = "/me";
+// As on a real machine: the daemon (named by its process title) forks the plugin, a node process.
+const PLUGIN_COMMAND = "/opt/homebrew/Cellar/node@24/24.15.0/bin/node /me/.local/share/paseo-private/releases/0.22.4/node_modules/@getpaseo/server/dist/server/server/plugins/plugin-process.js";
+const PROCESSES = paseoProcesses({ pid: 19604, ppid: 79384, execPath: "/opt/homebrew/Cellar/node@24/24.15.0/bin/node", argv: [PLUGIN_COMMAND.split(" ")[0]!, PLUGIN_COMMAND.split(" ")[1]!], parent: { name: "Paseo Daemon", command: "Paseo Daemon" } });
 const space: Workspace = { roots: ["/w", "/tmp"], home: HOME };
 const command = (text: string, cwd = "/w"): PermissionSubject => ({ kind: "command", command: text, cwd });
 const plan = (text: string, workspace: Workspace = space, context: Parameters<typeof gatePlan>[1] = {}) =>
@@ -75,14 +79,29 @@ describe("what still asks", () => {
     for (const text of ["paseo daemon restart", "paseo daemon stop", "kill $(lsof -ti :6767)", "lsof -ti:6767 | xargs kill -9", "pkill -f 'paseo daemon'", "killall node", "launchctl kickstart -k gui/501/sh.paseo.daemon", "ps aux | grep paseo | awk '{print $2}' | xargs kill", "sudo reboot"]) {
       expect(asks(text), text).toContain("daemon");
     }
-    setDaemonPid(4242);
-    expect(plan("kill -TERM 4242").asks).toEqual([{ danger: "daemon", reason: "stops the Paseo daemon this plugin runs in" }]);
-    expect(plan("kill -9 4300 4242").asks.map((entry) => entry.danger)).toEqual(["daemon"]);
+    setGuardedProcesses(PROCESSES);
+    // The daemon is the plugin process's parent; the plugin's own pid counts too.
+    for (const text of ["kill 79384", "kill -9 79384", "kill -TERM 79384", "kill -9 4300 79384", "kill 19604"]) {
+      expect(plan(text).asks, text).toEqual([{ danger: "daemon", reason: "stops the Paseo daemon this plugin runs in" }]);
+    }
+    // Picked by name or command line: the daemon's, the plugin's, or everyone's.
+    for (const text of ["pkill -f @getpaseo/server", "pkill -f getpaseo", "pkill -f plugin-process", "pkill -f 'Paseo Daemon'", "pkill -f dist/server/server", "pkill -f '24.15.0/bin/node /me'", "pkill node", "killall 'Paseo Daemon'", "killall -m 'Pas.*'", "pkill -v vitest", "pkill -u dev", "killall -u dev"]) {
+      expect(plan(text).asks.map((entry) => entry.danger), text).toEqual(["daemon"]);
+    }
     // Another daemon (a checkout's dev daemon), a kill of something else, a grep for the word.
-    for (const text of ["PASEO_HOME=/tmp/dev-home paseo daemon restart", "paseo daemon restart --home /tmp/dev-home", "kill 4243", "pkill -f vitest", "grep kill ~/.paseo/daemon.log", "paseo daemon status"]) {
+    for (const text of ["PASEO_HOME=/tmp/dev-home paseo daemon restart", "paseo daemon restart --home /tmp/dev-home", "kill 4243", "pkill -f vitest", "pkill -f 'tsx watch'", "killall Finder", "killall -9 Finder", "grep kill ~/.paseo/daemon.log", "paseo daemon status"]) {
       expect(plan(text).asks, text).toEqual([]);
     }
-    setDaemonPid(null);
+    setGuardedProcesses([]);
+  });
+  it("guards the plugin's parent as the daemon, since the daemon forks the plugin", () => {
+    expect(PROCESSES.map((process) => process.pid)).toEqual([19604, 79384]);
+    expect(PROCESSES[0]!.command).toBe(PLUGIN_COMMAND);
+    // Before ps has said what the parent is, any pkill asks; a parent of 1 means the daemon is gone.
+    setGuardedProcesses(paseoProcesses({ pid: 19604, ppid: 79384, execPath: "/bin/node", argv: ["/bin/node", "/x/plugin-process.js"] }));
+    expect(plan("pkill -f vitest").asks.map((entry) => entry.danger)).toEqual(["daemon"]);
+    setGuardedProcesses([]);
+    expect(paseoProcesses({ pid: 5, ppid: 1, execPath: "/bin/node", argv: ["/bin/node"] }).map((process) => process.pid)).toEqual([5]);
   });
   it("keeps a daemon stop off the quick ways through, where writes don't ask", () => {
     const main = { "paseo-bots.main": "true" };
@@ -254,9 +273,9 @@ describe("the gate", () => {
   });
   it("asks about the classes, naming them for the notification", async () => {
     expect(await decide("git push origin main")).toMatchObject({ decision: "ask", category: "release", label: "发布", policy: { danger: ["release"] } });
-    setDaemonPid(4242);
-    expect(await decide("kill 4242")).toMatchObject({ decision: "ask", label: "停止或重启 Paseo daemon" });
-    setDaemonPid(null);
+    setGuardedProcesses(PROCESSES);
+    expect(await decide("kill 79384")).toMatchObject({ decision: "ask", label: "停止或重启 Paseo daemon" });
+    setGuardedProcesses([]);
   });
   // The gate's paths are made up (/me/…): /tmp is scratch, where deleting goes through without a copy.
   // What a copy holds is checked above, on real files under /tmp.
