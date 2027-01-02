@@ -88,6 +88,14 @@ describe("what still asks", () => {
     for (const text of ["pkill -f @getpaseo/server", "pkill -f getpaseo", "pkill -f plugin-process", "pkill -f 'Paseo Daemon'", "pkill -f dist/server/server", "pkill -f '24.15.0/bin/node /me'", "pkill node", "killall 'Paseo Daemon'", "killall -m 'Pas.*'", "pkill -v vitest", "pkill -u dev", "killall -u dev"]) {
       expect(plan(text).asks.map((entry) => entry.danger), text).toEqual(["daemon"]);
     }
+    // The same options in a cluster, or with the value joined on: the value isn't a pattern.
+    for (const text of ["pkill -fu someone", "pkill -nu someone", "pkill -fU 501", "pkill -fP 79384", "pkill -P79384", "pkill -P 79384", "pkill -fF /tmp/x.pid", "pkill -usomeone", "pkill -9 -fu someone", "killall -usomeone", "killall -9 -u someone", "killall -c 'Paseo Daemon'", "pkill -fv vitest"]) {
+      expect(plan(text).asks.map((entry) => entry.danger), text).toEqual(["daemon"]);
+    }
+    // A signal first, or an option with a pattern after it, still goes by the pattern.
+    for (const text of ["pkill -TERM -f vitest", "pkill -USR1 vitest", "pkill -SIGTERM -f vitest", "pkill -9 -fu someone vitest", "killall -TERM Finder", "killall -c Finder"]) {
+      expect(plan(text).asks, text).toEqual([]);
+    }
     // Another daemon (a checkout's dev daemon), a kill of something else, a grep for the word.
     for (const text of ["PASEO_HOME=/tmp/dev-home paseo daemon restart", "paseo daemon restart --home /tmp/dev-home", "kill 4243", "pkill -f vitest", "pkill -f 'tsx watch'", "killall Finder", "killall -9 Finder", "grep kill ~/.paseo/daemon.log", "paseo daemon status"]) {
       expect(plan(text).asks, text).toEqual([]);

@@ -2781,9 +2781,16 @@ function killTargets(words: readonly (string | null)[]): string[] | null | "none
 const PASEO_NAME = /paseo|6767|plugin-process/i;
 const PASEO_PROGRAM = /^(node|Electron)\b/i;
 /** pkill options that take a value, and those that pick processes by something other than the pattern. */
-const PKILL_VALUE = /^-[dFGgJMNPstTUu]$/;
-const PKILL_CRITERIA = /^-[FGgJPstTUu]$/;
-const KILLALL_VALUE = /^-[utc]$/;
+/**
+ * The option letters that take a value, in a cluster (`-fu me`) or joined to it (`-P79384`), and those of
+ * them that pick processes by something other than the pattern: a user, a parent, a pid file, a terminal.
+ */
+const KILL_OPTIONS = {
+  pkill: { value: "dFGgJMNPstTUu", criteria: "FGgJPstTUu" },
+  killall: { value: "utc", criteria: "ut" },
+} as const;
+/** A signal given as an option: `-9`, `-KILL`, `-SIGTERM`. */
+const SIGNAL_OPTION = /^-(\d+|SIG[A-Z0-9]+|[A-Z][A-Z0-9]+)$/;
 
 /** Whether a pkill pattern or killall name can pick a guarded process: by the names above, or matched against the real one. */
 function picksGuarded(pattern: string, { full, regex, ignoreCase }: { full: boolean; regex: boolean; ignoreCase: boolean }): boolean {
@@ -2823,22 +2830,32 @@ function kills(program: string, args: readonly Arg[], ctx: Ctx): void {
   let criteria = false;
   let invert = false;
   const flags = { full: false, regex: program === "pkill", ignoreCase: false };
+  const options = KILL_OPTIONS[program === "pkill" ? "pkill" : "killall"];
   for (let i = 0; i < values.length; i++) {
     const word = values[i]!;
     if (word === "--") { patterns.push(...values.slice(i + 1)); break; }
     if (!word.startsWith("-") || word === "-") { patterns.push(word); continue; }
-    if (program === "pkill") {
-      if (PKILL_VALUE.test(word)) { if (PKILL_CRITERIA.test(word)) criteria = true; i++; continue; }
-      if (/^-[a-zA-Z]+$/.test(word) && !/^-[A-Z]+$/.test(word)) {
-        if (word.includes("f")) flags.full = true;
-        if (word.includes("i")) flags.ignoreCase = true;
-        if (word.includes("v")) invert = true;
+    if (SIGNAL_OPTION.test(word) && !options.value.includes(word[1]!)) continue;
+    // Letter by letter: one that takes a value takes the rest of the word, or the next word.
+    for (let at = 1; at < word.length; at++) {
+      const letter = word[at]!;
+      if (options.value.includes(letter)) {
+        let value = word.slice(at + 1);
+        if (!value) value = values[++i] ?? "";
+        if (options.criteria.includes(letter)) criteria = true;
+        // `killall -c name` limits to that name, as a name does.
+        else if (program === "killall" && letter === "c") patterns.push(value);
+        break;
       }
-      continue;
+      if (program === "pkill") {
+        if (letter === "f") flags.full = true;
+        if (letter === "i") flags.ignoreCase = true;
+        if (letter === "v") invert = true;
+      } else {
+        if (letter === "m") flags.regex = true;
+        if (letter === "I") flags.ignoreCase = true;
+      }
     }
-    if (KILLALL_VALUE.test(word)) { criteria = true; i++; continue; }
-    if (word === "-m") flags.regex = true;
-    if (word === "-I") flags.ignoreCase = true;
   }
   // `pkill -v x` picks every other process, and `pkill -u me` or `killall -u me` every one of the user's.
   if (invert || (criteria && !patterns.length)) return add(ctx, "write", KILLS_UNNAMED, DAEMON);
