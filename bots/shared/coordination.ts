@@ -284,21 +284,27 @@ const SEVERITY: readonly PathEffect["kind"][] = ["credential", "delete", "releas
  * file, so over one that's there (or can't be looked at) it's a delete; an edit is a write.
  */
 export function toolEditEffect(request: EditRequest, subject: PermissionSubject, workspace: Workspace, home: string): Effect | null {
-  if (subject.kind === "command") return null;
-  const changes = fileChanges(request);
-  if (changes === null) return null;
-  if (changes === "unknown") return { kind: "unclear", reason: "edits files it can't all name" };
-  const effects: PathEffect[] = [];
-  for (const change of changes) {
-    // `~bob/x` is another account's home, or a folder named `~bob` here: it can't be known.
-    if (/^~[^/]/.test(change.path)) return { kind: "unclear", reason: `edits ${change.path}, which it can't place` };
-    effects.push(...fileEdit(resolvePath(subject.cwd, change.path, home), change.how, workspace));
-  }
+  const effects = toolEditEffects(request, subject, workspace, home);
   for (const kind of SEVERITY) {
     const found = effects.find((effect) => effect.kind === kind);
     if (found) return found;
   }
   return null;
+}
+
+/** Every change an editing tool's request makes outside the workspace (see toolEditEffect). */
+export function toolEditEffects(request: EditRequest, subject: PermissionSubject, workspace: Workspace, home: string): Effect[] {
+  if (subject.kind === "command") return [];
+  const changes = fileChanges(request);
+  if (changes === null) return [];
+  if (changes === "unknown") return [{ kind: "unclear", reason: "edits files it can't all name" }];
+  const effects: Effect[] = [];
+  for (const change of changes) {
+    // `~bob/x` is another account's home, or a folder named `~bob` here: it can't be known.
+    if (/^~[^/]/.test(change.path)) effects.push({ kind: "unclear", reason: `edits ${change.path}, which it can't place` });
+    else effects.push(...fileEdit(resolvePath(subject.cwd, change.path, home), change.how, workspace));
+  }
+  return effects;
 }
 
 /**

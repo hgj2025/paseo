@@ -107,6 +107,20 @@ export function approvalReason(subject: PermissionSubject, workspace?: Workspace
   return null;
 }
 
+/**
+ * Everything a request changes outside the workspace, writes included, in the order found: what the
+ * approval gate (shared/danger.ts) sorts into asks, snapshots and the daily report. Editing tools'
+ * files are added by the caller (coordination.ts toolEditEffects).
+ */
+export function approvalEffects(subject: PermissionSubject, workspace?: Workspace): Effect[] {
+  const space = { ...(workspace ?? { roots: [subject.cwd] }), ...(subject.owns ? { owns: subject.owns } : {}) };
+  if (subject.kind === "command") return commandEffects(subject.command, space, subject.cwd);
+  const name = subject.tool.split(/__|\./).at(-1) ?? subject.tool;
+  const kind = TOOL_KINDS.find(([pattern]) => pattern.test(name))?.[1];
+  const named: Effect[] = kind ? [{ kind, reason: `${name} changes something that can't be taken back` }] : [];
+  return [...named, ...commandStrings(subject.input).flatMap((text) => commandEffects(text, space, subject.cwd))];
+}
+
 /** What kind of change a request makes outside the workspace, writes included whatever the switch says; null when none. */
 export function approvalCategory(subject: PermissionSubject, workspace?: Workspace): Effect | null {
   return approvalReason(subject, workspace, true);

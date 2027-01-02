@@ -231,7 +231,7 @@ describe("programs that run or write something of the bot's choosing", () => {
     ]) expect(isSafeReadOnlyCommand(script(call)), call).toBe(false);
     expect(isSafeReadOnlyCommand("python3 -c 'import subprocess as s; s.run([\"ls\"])'")).toBe(false);
     // Here, a mutating argv is checked like the same command typed in the shell.
-    expect(approvalReason(command("python3 -c 'import subprocess; subprocess.run([\"ssh\", \"prod\", \"touch\", \"/srv/x\"])'"))).toEqual({ kind: "write", reason: "changes /srv/x on prod" });
+    expect(approvalReason(command("python3 -c 'import subprocess; subprocess.run([\"ssh\", \"prod\", \"touch\", \"/srv/x\"])'"))).toEqual({ kind: "write", reason: "changes /srv/x on prod", host: "prod" });
     expect(irreversibleReason(command("python3 -c 'import subprocess; subprocess.run([\"git\", \"push\", \"--force\"])'"))).not.toBeNull();
   });
 });
@@ -1606,8 +1606,10 @@ describe("what the person shouldn't have been asked on 12-31", () => {
     expect(approvalReason(command("paseo plugin reload paseo-bots"))).toBeNull();
   });
 
-  it("asks about Codex's login settings", () => {
-    expect(approvalReason(command("cp x ~/.codex/config.toml"), { roots: ["/work/app"], home: "/Users/u" })?.kind).toBe("credential");
+  it("asks about Codex's login, not its other settings", () => {
+    expect(approvalReason(command("cp x ~/.codex/auth.json"), { roots: ["/work/app"], home: "/Users/u" })?.kind).toBe("credential");
+    // config.toml picks the model and provider: a file the gate copies before it's overwritten.
+    expect(approvalReason(command("cp x ~/.codex/config.toml"), { roots: ["/work/app"], home: "/Users/u" })?.kind).toBe("delete");
   });
 });
 

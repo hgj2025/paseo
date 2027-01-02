@@ -1,6 +1,5 @@
 import { runsFreely } from "./coordination";
 import { PASEO_MCP_NAME } from "./paseo-tools";
-import type { PermissionSubject } from "./rules";
 
 // Requests that are the person's to answer although they can be taken back:
 // they'd lift another session's approvals, or act in a browser as the person.
@@ -35,12 +34,4 @@ export function personOnly(request: ToolRequest): boolean {
   if (LIFTS_APPROVALS.has(tool) || BROWSER_ACTS.has(tool)) return true;
   const wanted = modes(request.input);
   return wanted.some(runsFreely) || (wanted.length > 0 && (tool === "update_agent" || tool === "send_agent_prompt"));
-}
-
-/** Command-line browsers that work with the person's own sign-ins. Their help isn't an action. */
-const SIGNED_IN_BROWSER = /(^|[\s;&|(/])(ego-browser|agent-browser|browser-use)\s+(?!(skill|help|--help|-h|--version)\b)\S/;
-
-/** Whether a command drives a signed-in browser: its script hides what it does there, so the person agrees once per chat. */
-export function drivesSignedInBrowser(subject: PermissionSubject): boolean {
-  return subject.kind === "command" && SIGNED_IN_BROWSER.test(subject.command);
 }

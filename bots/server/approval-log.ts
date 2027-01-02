@@ -6,6 +6,7 @@ import { MAIN_CHAT_LABEL, ROUTINE_LABEL } from "../shared/chat";
 import { ASKED_BY_LABEL } from "../shared/handoff";
 import type { PermissionSubject } from "../shared/rules";
 import { pluginDataPath } from "./bot-home";
+import type { PolicyLogField } from "./approval-gate";
 import { type ScriptRead, scriptsReadFor } from "./script-files";
 
 // One JSON line per permission decision about a bot's session, in
@@ -34,20 +35,10 @@ export interface ApprovalEntry {
   requestId?: string;
   /** Local scripts the command runs, as they were when judged; the agent reads them again when it runs. */
   scripts?: ScriptRead[];
-  /** For a request left to the person: deleting outside the workspace, writing outside it (ASK_OUTSIDE_WRITES), a release, or a command that hides what it runs. */
+  /** For a request left to the person: the kind of change that asked (see server/approval-gate.ts for the class). */
   category?: "credential" | "delete" | "write" | "release" | "unclear";
-  /** The reviewer model's verdict on an `unclear` request: what it answered or why it wasn't asked. */
-  ai?: AiLogField;
-}
-
-export interface AiLogField {
-  model: string;
-  /** "allow" and "ask" are its answers; "error" a failure (timeout, bad answer); "skipped" that it wasn't asked. */
-  verdict: "allow" | "ask" | "error" | "skipped";
-  reason: string;
-  ms: number;
-  risks?: string[];
-  cached?: boolean;
+  /** The approval gate's decision and why: the class that asked, the copy taken first, what the daily report lists it under. */
+  policy?: PolicyLogField;
 }
 
 export function sessionKind(labels: Record<string, string> | null): SessionKind {
@@ -119,7 +110,7 @@ export function scriptsField(subject: PermissionSubject | null): { scripts?: Scr
   return scripts.length ? { scripts } : {};
 }
 
-type Pending = Omit<ApprovalEntry, "time" | "decision" | "decided_by" | "reason" | "category" | "ai">;
+type Pending = Omit<ApprovalEntry, "time" | "decision" | "decided_by" | "reason" | "category" | "policy">;
 
 export class ApprovalLog {
   private readonly pending = new Map<string, Pending>();
@@ -139,7 +130,7 @@ export class ApprovalLog {
       const line = `${JSON.stringify({ time, ...entry })}\n`;
       const dir = this.dir();
       if (entry.decision === "ask" && entry.requestId) {
-        const { decision: _decision, decided_by: _by, reason: _reason, category: _category, ai: _ai, ...pending } = entry;
+        const { decision: _decision, decided_by: _by, reason: _reason, category: _category, policy: _policy, ...pending } = entry;
         this.pending.set(entry.requestId, pending);
         if (this.pending.size > PENDING_MAX) this.pending.delete(this.pending.keys().next().value!);
       }

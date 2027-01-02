@@ -327,7 +327,9 @@ describe("what only the person answers", () => {
   it("covers files outside the project, the bot's folders and scratch space", () => {
     for (const patch of [{}, { cwd: null }, { modeId: "full-access" }]) {
       const { decide } = setup(patch);
-      for (const request of [replace("/me/.zshrc"), shell("cp a.txt /etc/hosts"), shell("rm ~/notes.md")]) expect(decide(request) ?? (shouldAutoApproveMainChat({ [MAIN_CHAT_LABEL]: "true" }, permissionSubject(request, repo)!) ? null : "ask"), JSON.stringify(request)).toBe("ask");
+      for (const request of [shell("cp a.txt /etc/hosts"), shell("rm ~/notes.md")]) expect(decide(request) ?? (shouldAutoApproveMainChat({ [MAIN_CHAT_LABEL]: "true" }, permissionSubject(request, repo)!) ? null : "ask"), JSON.stringify(request)).toBe("ask");
+      // A Write over a file outside is the approval gate's: it copies the file first (tests/danger.test.ts).
+      expect(decide(replace("/me/.zshrc"))).toBe(null);
       // Editing in place outside is a write, which asks only with the switch on.
       for (const request of [edit("/me/.zshrc"), edit("../other/a.ts")]) {
         expect(decide(request), JSON.stringify(request)).toBe(null);
@@ -340,26 +342,16 @@ describe("what only the person answers", () => {
       for (const request of [shell("cp a.ts /tmp/a.ts"), edit("/private/tmp/a"), edit(join(base, "me/.claude/projects/-p/memory/MEMORY.md"))]) expect(decide(request), JSON.stringify(request)).toBe(null);
     }
   });
-  it("covers the first use of a signed-in browser in each chat", () => {
-    const { guard, decide } = setup();
-    const use = (id: string) => decide({ ...shell("ego-browser nodejs -e 'x'"), id });
-    expect(decide(shell("ego-browser skill"))).toBe(null);
-    expect(use("1")).toBe("ask");
-    guard.answered("1", false);
-    expect(use("2")).toBe("ask");
-    guard.answered("other", true);
-    expect(use("3")).toBe("ask");
-    guard.answered("3", true);
-    guard.turnEnded("chat");
-    expect(use("4")).toBe(null);
+  it("leaves a signed-in browser to the approval gate, which lets it through", () => {
+    const { decide } = setup();
+    expect(decide({ ...shell("ego-browser nodejs -e 'x'"), id: "1" })).toBe(null);
   });
   it("covers the same for a worker", () => {
     const guard = new MainGuard({ data: () => "/data", home: () => "/me" });
     const may = (request: { id?: string; kind: string; name: string; detail?: unknown }) => guard.approvesWorker({ botId: "b", chatId: "c", branch: "b", repo: "/repo" }, { id: "w", cwd: "/wt" }, request, permissionSubject(request, "/wt")!);
-    for (const request of [paseo("respond_to_permission"), { ...shell("ego-browser nodejs x"), id: "1" }]) expect(may(request), JSON.stringify(request)).toBe(false);
+    expect(may(paseo("respond_to_permission"))).toBe(false);
     expect(may(shell("cat ~/.ssh/id_rsa"))).toBe(true);
-    guard.answered("1", true);
-    expect(may(shell("ego-browser nodejs y"))).toBe(true);
+    expect(may({ ...shell("ego-browser nodejs y"), id: "1" })).toBe(true);
   });
 });
 
