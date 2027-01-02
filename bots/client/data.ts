@@ -1,12 +1,13 @@
 import { getPaseoClient, usePaseo, useHosts, useRpc } from "@getpaseo/plugin/client";
 import type { PaseoAgent, PaseoApi } from "./paseo";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { BOT_LABEL } from "../shared/bot";
 import { paseoToolsState, type PaseoToolsConfig } from "../shared/paseo-tools";
 import { allManagedSessionsRpc, managedSessionsRpc, type BotSummary, type ManagedSessionSummary } from "../shared/rpc";
 import { listBotChats, type BotChat } from "./chat-directory";
 import { observeChatActivity } from "./chat-activity";
+import { ChatInvalidation, staleFor } from "./chat-invalidation";
 
 export interface LocalHost {
   id: string;
@@ -139,8 +140,8 @@ export function useBotChats(host: BotHost, botId: string) {
   return useQuery({
     queryKey: ["paseo-bots", "chats", host.key, botId],
     enabled: !!host.api,
-    // The local host pushes agent updates (useChatInvalidation); other hosts are polled.
-    refetchInterval: host.isLocal ? false : 15_000,
+    // The local host pushes agent updates (useChatInvalidation) and is polled slowly as a backstop.
+    refetchInterval: host.isLocal ? 60_000 : 15_000,
     queryFn: ({ signal }): Promise<BotChat[]> => listBotChats(host.api!, botId, signal, host.key),
   });
 }
@@ -151,6 +152,8 @@ export function useManagedSessions(host: BotHost, botId: string) {
   return useQuery({
     queryKey: ["paseo-bots", "managed-sessions", host.key, botId],
     enabled: host.isLocal && !!host.api,
+    // Worker and delegated chat changes refetch it at once (useChatInvalidation); watched
+    // sessions and handoffs carry no bot label, so they show up by this poll.
     refetchInterval: 15_000,
     queryFn: async (): Promise<ManagedSessionSummary[]> => (await listManaged({ botId })).sessions,
   });
@@ -162,7 +165,8 @@ export function useAllManagedSessions(enabled = true, selfHostId?: string) {
   return useQuery({
     queryKey: ["paseo-bots", "all-managed-sessions", selfHostId ?? ""],
     enabled,
-    refetchInterval: 5_000,
+    // Reads every active agent on the host; label-carrying changes refetch it sooner (useChatInvalidation).
+    refetchInterval: 20_000,
     queryFn: async (): Promise<{ byBotId: Record<string, ManagedSessionSummary[]>; summaryByBotId: Record<string, BotSummary> }> => {
       const result = await listAll(selfHostId ? { selfHostId } : {});
       return { byBotId: result.byBotId, summaryByBotId: result.summaryByBotId ?? {} };
@@ -170,39 +174,70 @@ export function useAllManagedSessions(enabled = true, selfHostId?: string) {
   });
 }
 
-/** Refetches chat lists shortly after any agent update, so chats routines start show up too. */
+/** One subscription per client, however many views ask for it. */
+const invalidations = new WeakMap<QueryClient, { users: number; stop: () => void }>();
+
+/**
+ * Keeps bot chat lists and managed sessions fresh from the local host's agent updates,
+ * so chats routines start and worker status changes show up without waiting for a poll.
+ * Views that mount it share one subscription; see ChatInvalidation for what refetches when.
+ */
 export function useChatInvalidation() {
   const paseo = usePaseo();
   const queryClient = useQueryClient();
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let closed = false;
-    let subscription: { release(): Promise<void> } | null = null;
-    const unsubscribe = paseo.agents.subscribe((update) => {
-      if (update.kind === "upsert") observeChatActivity(paseo.agents.ref(update.agent).address.serverId, update.agent);
-      if (timer) return;
-      timer = setTimeout(() => {
-        timer = null;
-        void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats"] });
-        void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "managed-sessions"] });
-        void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "all-managed-sessions"] });
-      }, 500);
-    });
-    // The daemon only sends agent updates to sessions that subscribed through a list request.
-    void paseo.agents
-      .list({ filter: { includeBackground: true }, page: { limit: 1 }, subscribe: {} })
-      .then((result) => {
-        if (closed) void result.subscription.release();
-        else subscription = result.subscription;
-      })
-      .catch(() => {});
+    const existing = invalidations.get(queryClient);
+    if (existing) {
+      existing.users += 1;
+    } else {
+      invalidations.set(queryClient, { users: 1, stop: startChatInvalidation(paseo, queryClient) });
+    }
     return () => {
-      closed = true;
-      if (timer) clearTimeout(timer);
-      unsubscribe();
-      void subscription?.release();
+      const entry = invalidations.get(queryClient);
+      if (!entry) return;
+      entry.users -= 1;
+      if (entry.users > 0) return;
+      invalidations.delete(queryClient);
+      entry.stop();
     };
   }, [paseo, queryClient]);
+}
+
+function startChatInvalidation(paseo: PaseoApi, queryClient: QueryClient): () => void {
+  let closed = false;
+  let subscription: { release(): Promise<void> } | null = null;
+  // Only lists on screen refetch; a running refetch is left to finish rather than restarted.
+  const refetch = (predicate: (key: readonly unknown[]) => boolean) =>
+    void queryClient.invalidateQueries({ predicate: (query) => predicate(query.queryKey), refetchType: "active" }, { cancelRefetch: false });
+  const invalidation = new ChatInvalidation({
+    refetch: (stale) => {
+      if (stale.chats.size > 0) refetch((key) => key[0] === "paseo-bots" && key[1] === "chats" && staleFor(stale.chats, key));
+      if (stale.managed.size > 0) refetch((key) => key[0] === "paseo-bots" && key[1] === "managed-sessions" && staleFor(stale.managed, key));
+      if (stale.all) refetch((key) => key[0] === "paseo-bots" && key[1] === "all-managed-sessions");
+    },
+  });
+  const unsubscribe = paseo.agents.subscribe((update) => {
+    if (update.kind === "upsert") {
+      const activityAt = observeChatActivity(paseo.agents.ref(update.agent).address.serverId, update.agent);
+      invalidation.upsert(update.agent, activityAt);
+    } else if (update.kind === "remove") {
+      invalidation.remove(update.agentId);
+    }
+  });
+  // The daemon only sends agent updates to sessions that subscribed through a list request.
+  void paseo.agents
+    .list({ filter: { includeBackground: true }, page: { limit: 1 }, subscribe: {} })
+    .then((result) => {
+      if (closed) void result.subscription.release();
+      else subscription = result.subscription;
+    })
+    .catch(() => {});
+  return () => {
+    closed = true;
+    invalidation.dispose();
+    unsubscribe();
+    void subscription?.release();
+  };
 }
 
 /** The host's Paseo-tools settings for a provider, and a way to turn them on. */

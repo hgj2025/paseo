@@ -110,4 +110,17 @@ describe("summarizeBots", () => {
     expect(summaries.quiet).toMatchObject({ text: null, needsYou: 0, at: null });
     expect(listCalls).toContainEqual({ [BOT_LABEL]: "scout", [MAIN_CHAT_LABEL]: "true" });
   });
+
+  it("takes main chats from the active agents already read, without another list per bot", async () => {
+    const paseo = { agents: { list: async () => { throw new Error("should not list"); } } } as never;
+    const main = { [BOT_LABEL]: "scout", [MAIN_CHAT_LABEL]: "true" };
+    const withBackground = [
+      { id: "other", status: "idle", createdAt: "2026-12-01T00:00:00Z", lastUserMessageAt: "2026-12-30T00:00:00Z", labels: { [BOT_LABEL]: "helper", [MAIN_CHAT_LABEL]: "true" }, pendingPermissions: [] },
+      { id: "m-new", status: "idle", createdAt: "2026-12-01T00:00:00Z", lastUserMessageAt: "2026-12-29T09:30:00Z", labels: main, pendingPermissions: [{ title: "Bash: git push" }] },
+      { id: "m-old", status: "idle", createdAt: "2026-12-01T00:00:00Z", lastUserMessageAt: "2026-12-20T00:00:00Z", labels: main, pendingPermissions: [] },
+    ] as never[];
+    const board = { list: async () => [] };
+    const summaries = await summarizeBots(paseo, [{ id: "scout" }], { scout: [] }, board, { foreground: [], withBackground });
+    expect(summaries.scout).toMatchObject({ text: "待批准：Bash: git push", mainAt: "2026-12-29T09:30:00Z" });
+  });
 });

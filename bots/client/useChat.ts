@@ -122,13 +122,11 @@ export function useChat(api: PaseoApi | null, agentId: string | null, restoreCar
         return;
       }
       busy = true;
+      // Saved cards are restored beside the first read, not before it: the restore waits behind
+      // other host work for seconds, and the history shouldn't. Cards it re-adds arrive as
+      // timeline updates; a read after it lands picks up any that raced the tail.
+      if (restoreCards && mode === "tail") restoreSavedCards();
       try {
-        let recoveryError: string | null = null;
-        if (restoreCards && mode === "tail") {
-          try { await restoreRef.current({ agentId }); }
-          catch (error) { recoveryError = `Could not restore saved cards: ${message(error)}`; }
-          if (disposed) return;
-        }
         let replace = mode === "tail" || endCursor === null;
         for (let pages = 0; pages < 25 && !disposed; pages++) {
           let page = replace
@@ -150,7 +148,7 @@ export function useChat(api: PaseoApi | null, agentId: string | null, restoreCar
             entries,
             agent: agentFrom(page, current.agent),
             loading: false,
-            error: recoveryError,
+            error: cardError,
             retrying: false,
             hasOlder: reset ? page.hasOlder : current.hasOlder,
           }));
@@ -167,6 +165,23 @@ export function useChat(api: PaseoApi | null, agentId: string | null, restoreCar
           void sync(next);
         }
       }
+    };
+
+    let cardError: string | null = null;
+    let restoring = false;
+    const restoreSavedCards = () => {
+      if (restoring) return;
+      restoring = true;
+      cardError = null;
+      void restoreRef.current({ agentId })
+        .then((result) => {
+          if (!disposed && (result?.restored ?? 0) > 0) void sync("after");
+        })
+        .catch((error: unknown) => {
+          cardError = `Could not restore saved cards: ${message(error)}`;
+          if (!disposed) setState((current) => ({ ...current, error: cardError }));
+        })
+        .finally(() => { restoring = false; });
     };
 
     const schedule = () => {

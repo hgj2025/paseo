@@ -153,6 +153,18 @@ describe("chat history synchronization", () => {
     expect(chat.state().error).toBe("Could not restore saved cards: cards unavailable");
   });
 
+  it("shows the history while saved cards are still restoring, then reads the cards it added", async () => {
+    let finish!: (value: { restored: number }) => void;
+    restoreCards.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as never);
+    const chat = await mount([entry(1, "user_message", "first prompt")]);
+    expect(chat.state().loading).toBe(false);
+    expect(chat.state().entries.map((e) => e.seqStart)).toEqual([1]);
+    const reads = chat.requests.mock.calls.length;
+    await act(async () => { finish({ restored: 1 }); });
+    expect(chat.requests.mock.calls.length).toBe(reads + 1);
+    expect(chat.requests.mock.calls.at(-1)![0]).toMatchObject({ direction: "after" });
+  });
+
   it("clears old cursors when a replacement empties the timeline", async () => {
     vi.useFakeTimers();
     const chat = await mount([entry(1, "user_message")]);

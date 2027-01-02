@@ -29,7 +29,9 @@ import { botSettings, EMPTY_LIBRARY } from "./shared/bot";
 import { approvalReason, type Effect, permissionSubject, shouldAutoApproveMainChat } from "./shared/rules";
 import { startChat } from "./server/chats";
 import { StewardEvents, StewardshipStore, stewardBlocker } from "./server/stewardship";
-import { listAllManagedSessions, listManagedSessions, listWorkers, WorkerReports } from "./server/workers";
+import { listActiveAgents, listAllManagedSessions, listManagedSessions, listWorkers, WorkerReports } from "./server/workers";
+import { SingleFlight } from "./server/single-flight";
+import type { BotSummary, ManagedSessionSummary } from "./shared/rpc";
 import { summarizeBots } from "./server/bot-summary";
 import { ChannelService, ChannelStore } from "./server/channels";
 import { setDraftService } from "./server/tools/drafts";
@@ -122,6 +124,9 @@ import {
   uploadRpc,
 } from "./shared/rpc";
 
+/** How long a managed-session list is reused; the sidebar and board poll every 15–30s. */
+const MANAGED_LIST_TTL_MS = 2_500;
+
 export default function contribute(server: PluginServerContext) {
   try {
     migrateRenamedPluginData();
@@ -199,6 +204,9 @@ export default function contribute(server: PluginServerContext) {
   const reports = new WorkerReports(host, undefined, board);
   setSessionReports(reports);
   setWorkerReports(reports);
+  // Every window's sidebar and board polls these; overlapping asks share one read, kept briefly.
+  const managedLists = new SingleFlight<{ sessions: ManagedSessionSummary[] }>(MANAGED_LIST_TTL_MS);
+  const allManagedLists = new SingleFlight<{ byBotId: Record<string, ManagedSessionSummary[]>; summaryByBotId: Record<string, BotSummary> }>(MANAGED_LIST_TTL_MS);
   const pipeline = new Pipeline(host, board, reports);
   reports.pipeline = pipeline;
   setPipeline(pipeline);
@@ -452,17 +460,22 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(managedSessionsRpc, async ({ botId }, context) => {
     attach(context);
-    const bots = await host.bots();
-    const bot = bots.find((entry) => entry.id === botId);
-    if (!bot) return { sessions: [] };
-    return { sessions: await listManagedSessions(context.paseo, bot, bots, await stewardships.list(), reports) };
+    return managedLists.run(`bot:${botId}`, async () => {
+      const bots = await host.bots();
+      const bot = bots.find((entry) => entry.id === botId);
+      if (!bot) return { sessions: [] };
+      return { sessions: await listManagedSessions(context.paseo, bot, bots, await stewardships.list(), reports) };
+    });
   });
   server.handle(allManagedSessionsRpc, async ({ selfHostId }, context) => {
     attach(context);
-    const bots = await host.bots();
-    const byBotId = await listAllManagedSessions(context.paseo, bots, await stewardships.list(), reports, undefined, selfHostId);
-    const summaryByBotId = await summarizeBots(context.paseo, bots, byBotId, board);
-    return { byBotId, summaryByBotId };
+    return allManagedLists.run(`all:${selfHostId ?? ""}`, async () => {
+      const bots = await host.bots();
+      const active = await listActiveAgents(context.paseo);
+      const byBotId = await listAllManagedSessions(context.paseo, bots, await stewardships.list(), reports, undefined, selfHostId, active);
+      const summaryByBotId = await summarizeBots(context.paseo, bots, byBotId, board, active);
+      return { byBotId, summaryByBotId };
+    });
   });
   server.handle(unwatchSessionRpc, async ({ botId, agentId }, context) => {
     attach(context);
@@ -476,6 +489,9 @@ export default function contribute(server: PluginServerContext) {
         }
       }
     }
+    // The client refetches right after; it should not get the list from before the change.
+    managedLists.clear();
+    allManagedLists.clear();
     return { ok: unwatched || removedSteward };
   });
   server.handle(stewardRemoveRpc, async ({ id }) => {

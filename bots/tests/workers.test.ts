@@ -476,6 +476,57 @@ describe("worker reports", () => {
     }
   });
 
+  it("reads the host's active agents once for every bot in the sidebar list, with the same result", async () => {
+    const bots = ["a", "b", "c", "d", "e", "f"].map((id) => makeBot({ id, name: id.toUpperCase() }));
+    const host = fakeHost(bots);
+    type Fake = { id: string; title: string; status: string; cwd: string; updatedAt: string; labels: Record<string, string>; archivedAt?: string | null; background?: boolean };
+    const agents: Fake[] = [];
+    bots.forEach((bot, index) => {
+      for (let n = 0; n < 35; n++) agents.push({ id: `${bot.id}-w${n}`, title: `${bot.name}: w${n}`, status: n % 3 ? "idle" : "running", cwd: "/r", updatedAt: `2026-12-25T${String(n % 24).padStart(2, "0")}:${String(index).padStart(2, "0")}:00Z`, labels: { [WORKER_LABEL]: bot.id } });
+      agents.push({ id: `${bot.id}-gone`, title: "gone", status: "idle", cwd: "/r", updatedAt: "2026-12-26T00:00:00Z", labels: { [WORKER_LABEL]: bot.id }, archivedAt: "2026-12-26T00:00:00Z" });
+      // A worker in a background workspace: a plain worker list leaves it out.
+      agents.push({ id: `${bot.id}-bg`, title: "bg", status: "idle", cwd: "/r", updatedAt: "2026-12-27T00:00:00Z", labels: { [WORKER_LABEL]: bot.id }, background: true });
+      agents.push({ id: `${bot.id}-asked`, title: "asked", status: "idle", cwd: "/r", updatedAt: "2026-12-27T00:00:00Z", labels: { [BOT_LABEL]: "a", [ASKED_BY_LABEL]: bot.id }, background: true });
+      agents.push({ id: `${bot.id}-main`, title: "main", status: "idle", cwd: "/r", updatedAt: "2026-12-27T00:00:00Z", labels: { [BOT_LABEL]: bot.id, [MAIN_CHAT_LABEL]: "true" } });
+    });
+    const calls: unknown[] = [];
+    type Filter = { labels?: Record<string, string>; includeArchived?: boolean; includeBackground?: boolean };
+    const paseo = {
+      agents: {
+        list: async ({ filter, page }: { filter: Filter; page: { limit: number; cursor?: string } }) => {
+          calls.push(filter);
+          const matching = agents
+            .filter((agent) => (filter.includeArchived || !agent.archivedAt) && (filter.includeBackground || !agent.background))
+            .filter((agent) => Object.entries(filter.labels ?? {}).every(([key, value]) => agent.labels[key] === value))
+            .sort((x, y) => y.updatedAt.localeCompare(x.updatedAt));
+          const start = Number(page.cursor ?? 0);
+          const entries = matching.slice(start, start + page.limit).map((agent) => ({ agent: { pendingPermissions: [], metadata: {}, ...agent } }));
+          const more = start + page.limit < matching.length;
+          return { entries, pageInfo: { hasMore: more, nextCursor: more ? String(start + page.limit) : null } };
+        },
+        ref: () => ({ refresh: async () => null }),
+      },
+    } as never;
+    host.attach(paseo);
+    const reports = new WorkerReports(host, join(temporary, "shared-read"));
+    try {
+      const separately = await listAllManagedSessions(paseo, bots, [], reports, undefined, undefined, null);
+      const separateCalls = calls.length;
+      calls.length = 0;
+      const shared = await listAllManagedSessions(paseo, bots, [], reports);
+      expect(shared).toEqual(separately);
+      expect(shared.a!.some((session) => session.id === "a-bg")).toBe(false);
+      expect(shared.a!.filter((session) => session.kind === "worker" && !session.archived)).toHaveLength(30);
+      expect(shared.b!.some((session) => session.id === "b-asked")).toBe(true);
+      // Two reads of every active agent (two pages each here) plus one archived page per bot, instead of three per bot.
+      expect(separateCalls).toBe(18);
+      expect(calls.filter((filter) => !(filter as Filter).labels)).toHaveLength(4);
+      expect(calls).toHaveLength(10);
+    } finally {
+      await reports.stop();
+    }
+  });
+
   it("adds the latest archived workers after open ones only when asked, marked archived", async () => {
     const scout = makeBot({ id: "scout", name: "Scout" });
     const host = fakeHost([scout]);
@@ -490,7 +541,7 @@ describe("worker reports", () => {
       agents: {
         list: async ({ filter }: { filter: { labels: Record<string, string>; includeArchived?: boolean } }) => {
           lists.push({ includeArchived: filter.includeArchived });
-          if (filter.labels[WORKER_LABEL] !== "scout") return { entries: [] };
+          if (filter.labels && filter.labels[WORKER_LABEL] !== "scout") return { entries: [] };
           return { entries: agents.filter((agent) => filter.includeArchived || !agent.archivedAt).map((agent) => ({ agent: { cwd: "/w", pendingPermissions: [], metadata: {}, labels: { [WORKER_LABEL]: "scout" }, ...agent } })) };
         },
         ref: () => ({ refresh: async () => null }),

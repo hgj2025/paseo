@@ -5,6 +5,7 @@ import { slowestLane } from "../shared/pipeline";
 import { isOpenWork, workNeedsPerson, type WorkItem } from "../shared/work";
 import type { PaseoApi } from "./paseo";
 import type { WorkBoard } from "./work-board";
+import { pickActive, type ActiveAgents } from "./workers";
 
 // The one line a bot's sidebar row shows, and how many things in it need the person.
 
@@ -100,14 +101,17 @@ export function summarizeBot(input: {
 }
 
 /** The bot's current main chat, by activity, if it has one. */
-export async function mainChatState(paseo: PaseoApi, botId: string): Promise<MainChatState | null> {
-  const page = await paseo.agents
-    .list({
-      filter: { labels: { [BOT_LABEL]: botId, [MAIN_CHAT_LABEL]: "true" }, includeArchived: false, includeBackground: true },
-      sort: [{ key: "updated_at", direction: "desc" }],
-      page: { limit: 5 },
-    })
-    .catch(() => null);
+export async function mainChatState(paseo: PaseoApi, botId: string, active?: ActiveAgents | null): Promise<MainChatState | null> {
+  const labels = { [BOT_LABEL]: botId, [MAIN_CHAT_LABEL]: "true" };
+  const page = active
+    ? { entries: pickActive(active.withBackground, labels, 5).map((agent) => ({ agent })) }
+    : await paseo.agents
+        .list({
+          filter: { labels, includeArchived: false, includeBackground: true },
+          sort: [{ key: "updated_at", direction: "desc" }],
+          page: { limit: 5 },
+        })
+        .catch(() => null);
   let best: MainChatState | null = null;
   for (const { agent } of page?.entries ?? []) {
     if (agent.archivedAt) continue;
@@ -128,13 +132,15 @@ export async function summarizeBots(
   bots: readonly Pick<Bot, "id">[],
   byBotId: Record<string, ManagedSessionSummary[]>,
   board: Pick<WorkBoard, "list">,
+  /** The host's active agents already read for the session lists. */
+  active?: ActiveAgents | null,
 ): Promise<Record<string, BotSummary>> {
   const entries = await Promise.all(
     bots
       .filter((bot) => byBotId[bot.id])
       .map(async (bot) => {
         try {
-          const [work, main] = await Promise.all([board.list(bot.id, false), mainChatState(paseo, bot.id)]);
+          const [work, main] = await Promise.all([board.list(bot.id, false), mainChatState(paseo, bot.id, active)]);
           const titles = workTitles(work);
           const sessions = byBotId[bot.id]!.map((session) => {
             const workTitle = titles.get(session.id);

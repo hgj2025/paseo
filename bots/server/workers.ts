@@ -292,6 +292,59 @@ function cleanWorkerTitle(title: string | null | undefined, botName: string): st
   return cleanSessionTitle(title, botName);
 }
 
+type ListedAgent = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
+
+/**
+ * The host's unarchived agents, newest first. `foreground` is what a list without
+ * includeBackground returns; `withBackground` adds agents of background workspaces.
+ * The daemon matches labels by exact value only, so one read of every active agent
+ * serves all bots instead of a few label-filtered reads per bot.
+ */
+export interface ActiveAgents {
+  foreground: readonly ListedAgent[];
+  withBackground: readonly ListedAgent[];
+}
+
+const ACTIVE_PAGE = 200;
+
+async function listEveryActive(paseo: PaseoApi, includeBackground: boolean): Promise<ListedAgent[]> {
+  const agents: ListedAgent[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const result: Awaited<ReturnType<PaseoApi["agents"]["list"]>> = await paseo.agents.list({
+      filter: { includeArchived: false, ...(includeBackground ? { includeBackground: true } : {}) },
+      sort: [{ key: "updated_at", direction: "desc" }],
+      page: { limit: ACTIVE_PAGE, ...(cursor ? { cursor } : {}) },
+    });
+    for (const { agent } of result.entries) agents.push(agent);
+    cursor = result.pageInfo?.hasMore ? result.pageInfo.nextCursor : null;
+    if (result.pageInfo?.hasMore && (!cursor || cursors.has(cursor))) throw new Error("Paseo could not load the next page of agents.");
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+  return agents;
+}
+
+/** Reads the host's active agents once for every bot, or null when that fails (each bot then reads its own). */
+export async function listActiveAgents(paseo: PaseoApi): Promise<ActiveAgents | null> {
+  try {
+    const [foreground, withBackground] = await Promise.all([listEveryActive(paseo, false), listEveryActive(paseo, true)]);
+    return { foreground, withBackground };
+  } catch {
+    return null;
+  }
+}
+
+/** The first `limit` active agents carrying all these label values, as a label-filtered page would return them. */
+export function pickActive(agents: readonly ListedAgent[], labels: Record<string, string>, limit: number): ListedAgent[] {
+  const out: ListedAgent[] = [];
+  for (const agent of agents) {
+    if (out.length >= limit) break;
+    if (!agent.archivedAt && Object.entries(labels).every(([key, value]) => agent.labels?.[key] === value)) out.push(agent);
+  }
+  return out;
+}
+
 /**
  * Aggregates every active child session managed by a bot:
  * workers (start_worker), continued sessions (continue_session), /bot handoffs,
@@ -305,16 +358,22 @@ export async function listManagedSessions(
   stewardships: readonly Stewardship[],
   reports: WorkerReports,
   recentArchived = 0,
+  /** The host's active agents, read once for several bots; without it this bot's own pages are read. */
+  active?: ActiveAgents | null,
 ): Promise<ManagedSessionSummary[]> {
   const botNames = new Map(bots.map((entry) => [entry.id, entry.name]));
   const newestFirst = [{ key: "updated_at", direction: "desc" }] as const;
   const [workerPage, archivedPage, delegatedPage, watches] = await Promise.all([
-    paseo.agents.list({ filter: { labels: { [WORKER_LABEL]: bot.id }, includeArchived: false }, sort: [...newestFirst], page: { limit: 30 } }).catch(() => ({ entries: [] })),
+    active
+      ? { entries: pickActive(active.foreground, { [WORKER_LABEL]: bot.id }, 30).map((agent) => ({ agent })) }
+      : paseo.agents.list({ filter: { labels: { [WORKER_LABEL]: bot.id }, includeArchived: false }, sort: [...newestFirst], page: { limit: 30 } }).catch(() => ({ entries: [] })),
     // A separate page, so archived workers can't push idle open ones out of the first one.
     recentArchived > 0
       ? paseo.agents.list({ filter: { labels: { [WORKER_LABEL]: bot.id }, includeArchived: true }, sort: [...newestFirst], page: { limit: 30 } }).catch(() => ({ entries: [] }))
       : { entries: [] },
-    paseo.agents.list({ filter: { labels: { [ASKED_BY_LABEL]: bot.id }, includeArchived: false, includeBackground: true }, sort: [...newestFirst], page: { limit: 20 } }).catch(() => ({ entries: [] })),
+    active
+      ? { entries: pickActive(active.withBackground, { [ASKED_BY_LABEL]: bot.id }, 20).map((agent) => ({ agent })) }
+      : paseo.agents.list({ filter: { labels: { [ASKED_BY_LABEL]: bot.id }, includeArchived: false, includeBackground: true }, sort: [...newestFirst], page: { limit: 20 } }).catch(() => ({ entries: [] })),
     reports.listWatches(bot.id).catch(() => []),
   ]);
 
@@ -431,13 +490,16 @@ export async function listAllManagedSessions(
   reports: WorkerReports,
   recentArchived = SIDEBAR_RECENT_ARCHIVED,
   selfHostId?: string,
+  /** Already read active agents; by default they're read here, once for all bots. */
+  active?: ActiveAgents | null,
 ): Promise<Record<string, ManagedSessionSummary[]>> {
   // A bot set to run on this very host is local, even though its hostId is filled in.
   const activeLocal = bots.filter((bot) => !bot.archived && (!bot.hostId || bot.hostId === selfHostId));
+  const shared = active !== undefined ? active : activeLocal.length > 0 ? await listActiveAgents(paseo) : null;
   const pairs = await Promise.all(
     activeLocal.map(async (bot) => [
       bot.id,
-      await listManagedSessions(paseo, bot, bots, stewardships, reports, recentArchived),
+      await listManagedSessions(paseo, bot, bots, stewardships, reports, recentArchived, shared),
     ] as const),
   );
   return Object.fromEntries(pairs);
