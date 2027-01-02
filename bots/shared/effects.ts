@@ -2068,8 +2068,41 @@ function outputs(args: readonly Arg[], short: RegExp, long: string | null): Arg[
 
 // Files --------------------------------------------------------------------
 
-function copy(program: string, args: readonly Arg[], ctx: Ctx): void {
+/** Short options that take a value, in copy's programs. */
+const COPY_VALUED = "tSbmogV";
+
+/** Options of cp and mv whose writes copy places: a target file, or a target folder (`-t`). Any other asks in a command that runs an absent tool (settleAbsentTools). */
+const COPY_PLACED = /^-[RrafinpvLPHlsxudt]$|^--(force|recursive|archive|verbose|no-clobber|interactive|update(=[\w-]+)?|preserve(=[\w,]+)?|no-preserve=[\w,]+|dereference|no-dereference|link|symbolic-link|one-file-system|target-directory(=.*)?|strip-trailing-slashes|reflink(=\w+)?|sparse=\w+|attributes-only|remove-destination|copy-contents)$/s;
+
+/** `-rt DIR`, `-t..`: short options one by one, a valued one's value as its own word (`-r -t DIR`, `-t ..`). */
+function splitShortOptions(args: readonly Arg[]): Arg[] {
+  const out: Arg[] = [];
+  let options = true;
+  for (const arg of args) {
+    const text = arg.texts?.length === 1 && !arg.glob ? arg.texts[0]! : null;
+    if (options && text === "--") options = false;
+    if (!options || !text || text.length === 2 || !/^-[a-zA-Z]/.test(text)) { out.push(arg); continue; }
+    for (let i = 1; i < text.length; i++) {
+      out.push(literal(`-${text[i]}`));
+      if (COPY_VALUED.includes(text[i]!)) {
+        if (i + 1 < text.length) out.push(literal(text.slice(i + 1)));
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function copy(program: string, raw: readonly Arg[], ctx: Ctx): void {
+  const args = splitShortOptions(raw);
   const valued = /^-[tSbmogV]$|^--(target-directory|suffix|backup|mode|owner|group)$/;
+  for (let i = 0; i < args.length; i++) {
+    const value = args[i]!.value;
+    if (value === "--") break;
+    if (!value.startsWith("-") || value === "-") continue;
+    if (!COPY_PLACED.test(value)) ctx.marks.mayWrite = true;
+    if (value === "-t" || value === "--target-directory") i++;
+  }
   const plain = operands(args, valued);
   const targetDir = option(args, /^(-t|--target-directory)$/);
   const move = program === "mv" || program === "gmv";

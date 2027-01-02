@@ -1742,6 +1742,14 @@ describe("what the person shouldn't have been asked on 01-01", () => {
       "cp -r /tmp/e/* .. && ../node_modules/.bin/vitest run",
       "cd /tmp/e && cp --parents node_modules/.bin/vitest /w && cd /w/app && ../node_modules/.bin/vitest run",
       "mv /tmp/e/node_modules .. && ../node_modules/.bin/vitest run",
+      // `-t` in a cluster or with its value attached, and options whose target it doesn't follow.
+      "cp -rt .. /tmp/e/node_modules && ../node_modules/.bin/vitest run",
+      "gcp -rt .. /tmp/e/node_modules && ../node_modules/.bin/vitest run",
+      "cp -t.. -r /tmp/e/node_modules && ../node_modules/.bin/vitest run",
+      "cp -at .. /tmp/e/node_modules; ../node_modules/.bin/tsc --noEmit -p .",
+      "mv -ft .. /tmp/e/node_modules && ../node_modules/.bin/vitest run",
+      "cp -rT /tmp/e .. && ../node_modules/.bin/vitest run",
+      "cp -b /tmp/e/vitest ../node_modules/.bin/vitest && ../node_modules/.bin/vitest run",
       // A function runs its body when it's called, after the copy; a pipe runs both at once.
       "f() { ../node_modules/.bin/vitest run; }; rsync -a /tmp/e/ ../; f",
       "../node_modules/.bin/vitest run | rsync -a /tmp/e/ ../",
@@ -1749,6 +1757,14 @@ describe("what the person shouldn't have been asked on 01-01", () => {
     ]) expect(runsUnread(text), text).toBe(true);
     // After it, with nothing to run it again, a write doesn't matter.
     expect(runsUnread("../node_modules/.bin/vitest run 2>&1; rsync -a /tmp/e/ ../")).toBe(false);
+    expect(runsUnread("cp -rf /tmp/e/a.txt /tmp/b.txt && ../node_modules/.bin/vitest run")).toBe(false);
+  });
+
+  it("finds cp's and mv's target folder in a cluster of options", () => {
+    // A file outside the workspace, written over: `-rt DIR`, `-tDIR`.
+    expect(ask("cp /tmp/e/x /Users/u/code/x")).toBe("delete");
+    for (const text of ["cp -rt /Users/u/code /tmp/e/x", "mv -ft /Users/u/code /tmp/e/x", "cp -rt/Users/u/code /tmp/e/x", "gcp -at /Users/u/code /tmp/e/x"]) expect(ask(text), text).toBe("delete");
+    expect(ask("cp -rt /tmp/out /tmp/e/x")).toBeNull();
     expect(runsUnread("../node_modules/.bin/tsc --noEmit > /tmp/t.txt 2>&1 || true; npm install")).toBe(false);
   });
 
