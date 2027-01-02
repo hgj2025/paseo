@@ -118,6 +118,13 @@ export function setPathProbe(next: PathProbe | null): void {
   probe = next;
 }
 
+/** The Paseo daemon's process id, set by the server: `kill <it>` stops the daemon this plugin runs in. */
+let daemonPid: number | null = null;
+
+export function setDaemonPid(next: number | null): void {
+  daemonPid = next;
+}
+
 const MAX_DEPTH = 5;
 const MAX_MATCHES = 2_000;
 const REMOTE_TEMP_ITEM = /^\/(tmp|var\/tmp)(\/[\w.@%+=:,-]+)+\/?$/;
@@ -778,7 +785,8 @@ function locateTemp(texts: readonly string[], ctx: Ctx): string[] | null {
 }
 
 /** Credentials and login settings below a home folder: changing them is never a plain write. */
-const CREDENTIAL_IN_HOME = /^(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh)(\/|$)|^\.docker\/config\.json$|^\.netrc$|^\.paseo\/config\.json$|^\.codex\/auth\.json$/;
+// The shell's startup files count too: what's in them runs in every later shell, and tokens are kept there.
+const CREDENTIAL_IN_HOME = /^(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh)(\/|$)|^\.docker\/config\.json$|^\.netrc$|^\.paseo\/config\.json$|^\.codex\/auth\.json$|^\.(zshrc|zshenv|zprofile|zlogin|bashrc|bash_profile|bash_login|profile)$/;
 /** Private keys, certificates and ssh's list of allowed keys, by name: changing one outside the workspace is a credential change. */
 const KEY_FILE = /(^|\/)(id_(rsa|dsa|ecdsa|ed25519)(_sk)?|authorized_keys2?|[^/]+\.(pem|key|p12|pfx|jks|keystore))$/;
 /** The system's ssh and sudo settings. */
@@ -794,10 +802,33 @@ function credentialPlace(path: string, ctx: Ctx): boolean {
 
 /** Where Paseo keeps the plugins it loads: changing one changes what the running daemon runs. */
 const PLUGIN_HOME = /^(\.local\/share\/paseo[^/]*|\.paseo)\/plugins(\/|$)/;
+/**
+ * The plugin folder Paseo installs into (`~/.local/share/paseo-private/plugins/<name>`). A bot copies a
+ * plugin there only after the person agreed on the board, so it's a local delete: the plugin is copied
+ * first and the copy goes through. `~/.paseo/plugins` is still a release.
+ */
+const PLUGIN_INSTALL = /^\.local\/share\/paseo[^/]*\/plugins(\/[^/]+)?/;
 
 function installedPlugin(path: string, ctx: Ctx): boolean {
   const home = ctx.ws.home?.replace(/\/+$/, "");
   return Boolean(home) && path.startsWith(`${home}/`) && PLUGIN_HOME.test(path.slice(home!.length + 1));
+}
+
+/** The installed plugin's folder a change lands in, to copy before it; undefined outside the install folder. */
+function pluginInstallFolder(path: string, ctx: Ctx): string | undefined {
+  const home = ctx.ws.home?.replace(/\/+$/, "");
+  if (ctx.remote || !home || !path.startsWith(`${home}/`)) return undefined;
+  const found = PLUGIN_INSTALL.exec(path.slice(home.length + 1));
+  return found ? `${home}/${found[0]}` : undefined;
+}
+
+/** Installing into the plugin folder: a local delete of the plugin there, copied first (PLUGIN_INSTALL). */
+function pluginInstall(ctx: Ctx, paths: readonly string[], reason: string): boolean {
+  // One in ~/.paseo/plugins among them keeps the whole change a release.
+  if (paths.some((path) => installedPlugin(path, ctx) && !pluginInstallFolder(path, ctx))) return false;
+  const folders = [...new Set(paths.map((path) => pluginInstallFolder(path, ctx) ?? path))];
+  addAlways(ctx, "delete", reason, { on: "file", op: "overwrite", paths: folders });
+  return true;
 }
 
 /** The credential or login setting a change reaches, by where it lands and by the word as written; null when none. */
@@ -885,6 +916,7 @@ function change(ctx: Ctx, how: Change, arg: Arg, what = "", entry = false, saves
   const credential = credentialPath(arg, paths, ctx);
   if (credential) return add(ctx, "credential", `${label} ${credential}, which holds credentials or login settings`);
   const plugin = ctx.remote ? undefined : paths?.find((path) => installedPlugin(path, ctx));
+  if (plugin && pluginInstall(ctx, paths!, `${label} ${plugin}, in a plugin the running daemon loads`)) return;
   if (plugin) return addAlways(ctx, "release", `${label} ${plugin}, in a plugin the running daemon loads`);
   // `ln -s ~ /tmp/h && rm -rf /tmp/h/`: a link made in the same command can send any path anywhere.
   const links = ctx.links.at;
@@ -1499,8 +1531,11 @@ function runCommand(args: Arg[], stdin: Stdin, ctx: Ctx): void {
       if (has(rest, /^(publish|deploy|upload|push|yank|release)$/)) add(ctx, "release", `publishes with ${program}`);
       return;
     case "systemctl": case "launchctl": case "service": case "rc-service": case "sv":
+      if (program === "launchctl" && !ctx.remote && /^(stop|kill|kickstart|unload|bootout|remove|disable)$/.test(values[0] ?? "") && values.some((value) => /paseo/i.test(value))) return add(ctx, "write", STOPS_DAEMON, DAEMON);
       if (!has(rest, /^(status|is-active|is-enabled|is-failed|show|cat|list|list-[\w-]+|print|print-disabled|help|--version|blame|get-default)$/)) add(ctx, "write", `changes a service with ${program}`);
       return;
+    case "kill": case "pkill": case "killall":
+      return kills(program, rest, ctx);
     case "shutdown": case "reboot": case "halt": case "poweroff":
       return add(ctx, "write", "shuts down or restarts the machine", ctx.remote ? undefined : { on: "daemon" });
     case "mkfs": case "newfs": case "wipefs": case "fdisk": case "parted": case "sgdisk":
@@ -2240,7 +2275,8 @@ function rsync(args: readonly Arg[], ctx: Ctx): void {
     return;
   }
   const at = locate(destination, ctx, "follow");
-  const plugin = at?.find((path) => installedPlugin(path, ctx));
+  const plugin = ctx.remote ? undefined : at?.find((path) => installedPlugin(path, ctx));
+  if (plugin && pluginInstall(ctx, at!, `${deletes ? "deletes files in and copies into" : "copies into"} ${plugin}, a plugin the running daemon loads`)) return;
   if (plugin) return addAlways(ctx, "release", `copies into ${plugin}, a plugin the running daemon loads`);
   if (destinationInside(destination, ctx)) return;
   if (!at && ctx.trusted) return add(ctx, "unclear", `copies into a path it can't pin down (${destination.value})`);
@@ -2691,6 +2727,64 @@ function git(args: readonly Arg[], ctx: Ctx): void {
 }
 
 const REMOTE_REF: EffectTarget = { on: "remote-ref" };
+
+// Stopping the daemon by process ---------------------------------------------
+
+const DAEMON: EffectTarget = { on: "daemon" };
+const STOPS_DAEMON = "stops the Paseo daemon this plugin runs in";
+const KILLS_UNNAMED = "kills a process it can't name from the command, which may be the Paseo daemon";
+/** A word `kill` is sure of: a process id or job written out (`4242`, `%1`). */
+const LITERAL_PID = /^%?\d+$/;
+
+/**
+ * Which process ids a `kill` names; null when one can't be worked out (`kill $PID`, `kill -9 $(cat pid)`,
+ * `kill -- -1`, a pid xargs hands it), "none" for a kill that only checks or lists (`kill -0`, `kill -l`).
+ */
+function killTargets(words: readonly (string | null)[]): string[] | null | "none" {
+  const targets: string[] = [];
+  let options = true;
+  let signal = false;
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    if (word === null || word === undefined) return null;
+    if (options && word === "--") { options = false; continue; }
+    if (options && word.length > 1 && word.startsWith("-")) {
+      if (/^-(l|L|-list|-table)$/.test(word)) return "none";
+      // `kill -0 pid` and `kill -s 0 pid` only check that the process is there.
+      if (word === "-0") return "none";
+      if (/^-(s|n|-signal)$/.test(word)) {
+        if (words[i + 1] === "0") return "none";
+        i++;
+        signal = true;
+        continue;
+      }
+      // One signal (`-9`, `-KILL`) comes first; a dash after it is a process group, `-1` every process.
+      if (!signal) { signal = true; continue; }
+    }
+    options = false;
+    if (!LITERAL_PID.test(word)) return null;
+    targets.push(word.replace(/^%/, ""));
+  }
+  return targets;
+}
+
+/**
+ * kill, pkill and killall on this machine: stopping the daemon, or a process the command doesn't name,
+ * which may be it. Written-out pids that aren't the daemon's, and names that aren't Paseo's, go through.
+ */
+function kills(program: string, args: readonly Arg[], ctx: Ctx): void {
+  if (ctx.remote) return;
+  const words = args.map((arg) => (arg.texts?.length === 1 && !arg.glob ? arg.texts[0]! : null));
+  if (program === "kill") {
+    const targets = killTargets(words);
+    if (targets === null) return add(ctx, "write", KILLS_UNNAMED, DAEMON);
+    if (targets !== "none" && daemonPid !== null && targets.includes(String(daemonPid))) add(ctx, "write", STOPS_DAEMON, DAEMON);
+    return;
+  }
+  // pkill and killall pick processes by name: every node process, Paseo's, the one on its port.
+  if (words.some((word) => word === null)) return add(ctx, "write", KILLS_UNNAMED, DAEMON);
+  if (words.some((word) => /\b(paseo|6767)\b/i.test(word!) || /^(node|Paseo|Electron)\b/.test(word!))) add(ctx, "write", STOPS_DAEMON, DAEMON);
+}
 
 function push(args: readonly Arg[], ctx: Ctx, repo: Arg = literal(".")): void {
   const values = args.map((arg) => arg.value).filter((value) => !value.startsWith("--"));

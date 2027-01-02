@@ -8,7 +8,7 @@ import { ASK_OUTSIDE_WRITES, approvalPolicy, REMOTE_TMP_IS_SCRATCH } from "../sh
 import { commandEffects, setPathProbe } from "../shared/effects";
 import { setScriptReader } from "../shared/shell-read-only";
 import { workerReason } from "../shared/coordination";
-import { approvalCategory, approvalReason, approvedByRules, commandPrefix, irreversibleReason, isSafeReadOnlyCommand, permissionSubject, READ_ONLY_BASH_TOOL, ruleBlockReason, ruleMatches, shouldAutoApproveMainChat, type PermissionRule } from "../shared/rules";
+import { approvalCategory, approvalEffects, approvalReason, approvedByRules, commandPrefix, irreversibleReason, isSafeReadOnlyCommand, permissionSubject, READ_ONLY_BASH_TOOL, ruleBlockReason, ruleMatches, shouldAutoApproveMainChat, type PermissionRule } from "../shared/rules";
 
 const command = (text: string, cwd = "/work/app") => ({ kind: "command" as const, command: text, cwd });
 const tool = (name: string, input: unknown = {}, cwd = "/work/app") => ({ kind: "tool" as const, tool: name, input, cwd });
@@ -522,13 +522,16 @@ describe("what needs the person", () => {
     for (const text of ["cat ~/.ssh/config", "grep Host ~/.ssh/config", "ssh-keygen -lf ~/.ssh/id_ed25519.pub", "cp ~/.ssh/config /tmp/x", "echo x >> /me/.sshx/a", "ssh x 'cat /etc/ssh/sshd_config'", "echo x >> /tmp/.ssh/a"]) expect(ask(text), text).toBeNull();
     const edit = (filePath: string) => workerReason({ name: "Edit", detail: { type: "edit", filePath } }, { kind: "tool", tool: "Edit", input: { file_path: filePath } } as never, "/w", { scratch: ["/tmp"], home: "/me" })?.kind ?? null;
     expect(edit("/me/.ssh/config")).toBe("credential");
-    expect(edit("/me/.zshrc")).toBeNull();
+    // The shell's startup files run in every later shell and hold tokens.
+    for (const path of ["/me/.zshrc", "/me/.zprofile", "/me/.bashrc", "/me/.profile"]) expect(edit(path), path).toBe("credential");
+    for (const text of ["echo 'export GH_TOKEN=x' >> ~/.zshrc", "cp zprofile ~/.zprofile", "sed -i '' s/a/b/ /me/.bashrc", "echo x > ~/.profile"]) expect(ask(text), text).toBe("credential");
+    for (const text of ["cat ~/.zshrc", "grep PATH ~/.zprofile", "cp ~/.zshrc /tmp/zshrc", "echo x >> /me/.zshrc.bak"]) expect(ask(text), text).toBeNull();
   });
   const writes = [
       "curl -sS -X PUT https://api.example.com/v0/management/config -H 'Content-Type: application/json' -d @config.json",
       "ssh ny 'bash -s' <<'EOF'\nset -euo pipefail\nPORT=18081\ncurl -sS -X PUT \"http://127.0.0.1:$PORT/v0/management/config\" --data-binary @/opt/x/config.json\nEOF",
       "ssh oracle 'sudo python3 -' <<'PY'\nimport urllib.request\nreq = urllib.request.Request(\"http://127.0.0.1:8080/v0/config\", data=b\"{}\", method=\"PUT\")\nurllib.request.urlopen(req)\nPY",
-      "curl -X POST https://api.example.com/v1/jobs", "echo x >> ~/.zshrc", "psql -c \"UPDATE users SET a = 1\"", "ssh ny 'systemctl restart caddy'",
+      "curl -X POST https://api.example.com/v1/jobs", "echo x >> ~/.config/app/notes", "psql -c \"UPDATE users SET a = 1\"", "ssh ny 'systemctl restart caddy'",
       "networksetup -setwebproxystate Wi-Fi off", "orb -m devbox bash -lc 'cd /home/me/rig && sed -i s/a/b/ ca.conf'",
   ];
   it("lets other writes outside it through by default, and knows them as writes", () => {
@@ -1600,8 +1603,14 @@ describe("what the person shouldn't have been asked on 12-31", () => {
   });
 
   it("asks about installing into the plugins the daemon loads", () => {
-    for (const text of ["paseo plugin install ./bots", "paseo plugin update paseo-bots", "rsync -a bots/ ~/.local/share/paseo-private/plugins/paseo-bots/", "cp -R bots ~/.paseo/plugins/x"]) {
+    for (const text of ["paseo plugin install ./bots", "paseo plugin update paseo-bots", "cp -R bots ~/.paseo/plugins/x"]) {
       expect(approvalReason(command(text), { roots: ["/work/app"], home: "/Users/u" })?.kind, text).toBe("release");
+    }
+    // Copying into the plugin folder happens after the person agreed on the board: a delete there, copied first.
+    for (const text of ["rsync -a bots/ ~/.local/share/paseo-private/plugins/paseo-bots/", "rsync -a --delete bots/ /Users/u/.local/share/paseo-private/plugins/paseo-bots/", "cp -R bots/server ~/.local/share/paseo-private/plugins/paseo-bots/"]) {
+      const effects = approvalEffects(command(text), { roots: ["/work/app"], home: "/Users/u" });
+      expect(effects.map((effect) => effect.kind), text).toEqual(["delete"]);
+      expect(effects[0]!.target, text).toEqual({ on: "file", op: "overwrite", paths: ["/Users/u/.local/share/paseo-private/plugins/paseo-bots"] });
     }
     expect(approvalReason(command("paseo plugin reload paseo-bots"))).toBeNull();
   });

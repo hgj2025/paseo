@@ -53,14 +53,10 @@ export interface GatePlan {
 }
 
 export interface GateContext {
-  /** The shell command, when the request is one: checked for ways of stopping the daemon the effects don't see. */
-  command?: string;
   /** The tool's name, for a tool request: `mcp__server__tool`, `Edit`. */
   tool?: string;
   /** Whether the tool is Paseo's own (kill_agent, delete_schedule): its data lives in ~/.paseo, which the hourly snapshot holds. */
   paseoTool?: boolean;
-  /** The daemon's process id: `kill <it>` stops the daemon. */
-  daemonPid?: number;
   /** Where snapshots are kept: deleting there removes what the gate relies on. */
   backups?: readonly string[];
 }
@@ -154,31 +150,5 @@ export function gatePlan(effects: readonly Effect[], context: GateContext = {}):
     // Clusters, clouds, forges, object storage, an HTTP DELETE, a vault: somewhere else.
     ask("remote-delete", reason);
   }
-  if (context.command && stopsDaemon(context.command, context.daemonPid)) ask("daemon", "stops the Paseo daemon this plugin runs in");
   return plan;
-}
-
-/**
- * Ways of stopping the daemon that name it by process rather than by `paseo daemon`: killing it by
- * name, port or pid, killing every node process, or stopping its launchd job. Read from the words alone;
- * an indirect kill (a pid read from a file) isn't seen, and is covered by nothing but the daily report.
- */
-export function stopsDaemon(command: string, daemonPid?: number): boolean {
-  for (const segment of command.replace(/\\\n/g, " ").split(/;|&&|\|\||\n|&/)) {
-    const pieces = segment.split("|");
-    for (const [i, raw] of pieces.entries()) {
-      const piece = raw.replace(/^[\s({$]+/, "").replace(/^((sudo|exec|command|nohup)(\s+-\S+)*\s+)+/, "");
-      const [program = "", ...rest] = piece.trim().split(/\s+/);
-      const name = program.replace(/^.*\//, "");
-      const args = rest.join(" ");
-      if (/^(kill|pkill|killall)$/.test(name)) {
-        if (/\b(paseo|6767)\b/i.test(args)) return true;
-        if (name !== "kill" && /(^|\s)["']?(node|Paseo|Electron)\b/.test(args)) return true;
-        if (daemonPid !== undefined && name === "kill" && rest.some((word) => word.replace(/^%/, "") === String(daemonPid))) return true;
-      }
-      if (name === "xargs" && /\bkill\b/.test(args) && pieces.slice(0, i).some((before) => /\b(6767|paseo)\b/i.test(before))) return true;
-      if (name === "launchctl" && /^(stop|kill|kickstart|unload|bootout|remove|disable)\b/.test(args) && /paseo/i.test(args)) return true;
-    }
-  }
-  return false;
 }

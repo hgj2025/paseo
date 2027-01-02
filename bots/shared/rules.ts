@@ -70,6 +70,9 @@ const TOOL_KINDS: readonly [RegExp, EffectKind][] = [
 const PRIORITY: readonly EffectKind[] = ["credential", "delete", "release", "unclear", "write"];
 
 function pick(effects: readonly Effect[], writes = approvalPolicy.askOutsideWrites): Effect | null {
+  // Stopping the daemon is a write by kind, and asks whether other writes do or not.
+  const daemon = effects.find((effect) => effect.target?.on === "daemon");
+  if (daemon) return daemon;
   for (const kind of PRIORITY) {
     if (kind === "write" && !writes) continue;
     const found = effects.find((effect) => effect.kind === kind);

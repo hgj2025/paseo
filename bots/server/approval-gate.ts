@@ -54,14 +54,13 @@ function cut(text: string): string {
 }
 
 export class ApprovalGate {
-  constructor(readonly snapshots = new Snapshots(), private readonly daemonPid: number = process.pid) {}
+  constructor(readonly snapshots = new Snapshots()) {}
 
   async decide(input: { request: EditRequest & { kind?: string; input?: unknown }; subject: PermissionSubject; workspace: Workspace; home: string; label: Record<string, unknown> }): Promise<GateDecision> {
     const { request, subject, workspace, home } = input;
     const effects = [...approvalEffects(subject, workspace), ...toolEditEffects(request, subject, workspace, home)];
     const plan = gatePlan(effects, {
-      ...(subject.kind === "command" ? { command: subject.command } : { tool: subject.tool, paseoTool: paseoTool(request) !== null }),
-      daemonPid: this.daemonPid,
+      ...(subject.kind === "command" ? {} : { tool: subject.tool, paseoTool: paseoTool(request) !== null }),
       backups: this.snapshots.folders(),
     });
     const base = {

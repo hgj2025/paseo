@@ -48,7 +48,7 @@ import { ApprovalGate, type PolicyLogField } from "./server/approval-gate";
 import { ApprovalDigest } from "./server/approval-digest";
 import { fileProbe, readLocalScript } from "./server/script-files";
 import { judgedSubject, OwnScripts } from "./server/own-scripts";
-import { setPathProbe } from "./shared/effects";
+import { setDaemonPid, setPathProbe } from "./shared/effects";
 import { setScriptReader } from "./shared/shell-read-only";
 import { EDIT_REFUSED, LOOKUPS_REFUSED } from "./shared/coordination";
 import { RUNAWAY_REFUSED, TurnMeter } from "./shared/runaway";
@@ -245,6 +245,8 @@ export default function contribute(server: PluginServerContext) {
   // Scripts redirected into a shell (`ssh host 'bash -s' < /abs/audit.sh`) are read and judged by what's in them.
   setScriptReader(readLocalScript);
   setPathProbe(fileProbe);
+  // `kill <pid>` of the daemon this plugin runs in asks (shared/effects.ts kills).
+  setDaemonPid(process.pid);
   // Pull requests are often merged after the work was closed, and change while their items are open.
   const pullRequests = new PullRequestWatch(reports);
   const tidy = () => { sweepPipeline(true); void tidyAll(host, board, pullRequests).catch((error: unknown) => console.error("paseo-bots: couldn't put finished work away", error)); };

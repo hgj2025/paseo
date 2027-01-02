@@ -6,9 +6,9 @@ import { ApprovalDigest, digestMarkdown } from "../server/approval-digest";
 import type { ApprovalEntry } from "../server/approval-log";
 import { gitFolder, Snapshots } from "../server/snapshots";
 import { workerWorkspace } from "../shared/coordination";
-import { gatePlan, stopsDaemon } from "../shared/danger";
-import { commandEffects, setPathProbe } from "../shared/effects";
-import { approvalEffects, type PermissionSubject, type Workspace } from "../shared/rules";
+import { gatePlan } from "../shared/danger";
+import { commandEffects, setDaemonPid, setPathProbe } from "../shared/effects";
+import { approvalEffects, approvalReason, type PermissionSubject, type Workspace, shouldAutoApproveMainChat } from "../shared/rules";
 
 // Every command here is a string handed to the rule functions. Nothing runs it: no child_process, no
 // shell. The files the snapshot tests copy are made with fs in a folder under /tmp and nowhere else.
@@ -16,6 +16,7 @@ import { approvalEffects, type PermissionSubject, type Workspace } from "../shar
 const base = mkdtempSync("/tmp/paseo-bots-gate-test-");
 afterAll(() => {
   setPathProbe(null);
+  setDaemonPid(null);
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -23,12 +24,12 @@ const HOME = "/me";
 const space: Workspace = { roots: ["/w", "/tmp"], home: HOME };
 const command = (text: string, cwd = "/w"): PermissionSubject => ({ kind: "command", command: text, cwd });
 const plan = (text: string, workspace: Workspace = space, context: Parameters<typeof gatePlan>[1] = {}) =>
-  gatePlan(approvalEffects(command(text), workspace), { command: text, backups: ["/me/Backups/paseo-bots/before-delete", "/me/Backups/paseo-snapshots"], ...context });
+  gatePlan(approvalEffects(command(text), workspace), { backups: ["/me/Backups/paseo-bots/before-delete", "/me/Backups/paseo-snapshots"], ...context });
 const asks = (text: string, workspace?: Workspace) => [...new Set(plan(text, workspace).asks.map((entry) => entry.danger))];
 
 describe("what still asks", () => {
   it("asks about releases", () => {
-    for (const text of ["git push origin main", "git push --force origin topic", "git push origin +topic", "git push origin :topic", "git push origin v1.2.3", "git push --tags", "npm publish", "gh pr merge 7 --merge", "gh workflow run deploy.yml", "terraform apply", "kubectl apply -f deploy.yaml", "helm upgrade web ./chart", "gh api -X PUT repos/o/r/contents/README.md -f message=x -f content=eA==", "make deploy", "rsync -a --delete dist/ ~/.local/share/paseo-private/plugins/paseo-bots/"]) {
+    for (const text of ["git push origin main", "git push --force origin topic", "git push origin +topic", "git push origin :topic", "git push origin v1.2.3", "git push --tags", "npm publish", "gh pr merge 7 --merge", "gh workflow run deploy.yml", "terraform apply", "kubectl apply -f deploy.yaml", "helm upgrade web ./chart", "gh api -X PUT repos/o/r/contents/README.md -f message=x -f content=eA==", "make deploy", "cp -R bots ~/.paseo/plugins/x"]) {
       expect(asks(text), text).toEqual(["release"]);
     }
   });
@@ -64,15 +65,53 @@ describe("what still asks", () => {
     }
     // A key file in the workspace is the workspace's.
     expect(asks("openssl genrsa -out /w/test.key 2048 && rm /w/test.key")).toEqual([]);
+    // The shell's startup files run in every later shell and hold tokens.
+    for (const text of ["echo 'export GH_TOKEN=x' >> ~/.zshrc", "cp zprofile ~/.zprofile", "echo 'alias k=kubectl' >> /me/.bashrc", "echo x > ~/.profile"]) {
+      expect(asks(text), text).toEqual(["credential"]);
+    }
+    expect(asks("cat ~/.zshrc && grep PATH ~/.zprofile")).toEqual([]);
   });
   it("asks about stopping or restarting the daemon on 6767", () => {
     for (const text of ["paseo daemon restart", "paseo daemon stop", "kill $(lsof -ti :6767)", "lsof -ti:6767 | xargs kill -9", "pkill -f 'paseo daemon'", "killall node", "launchctl kickstart -k gui/501/sh.paseo.daemon", "ps aux | grep paseo | awk '{print $2}' | xargs kill", "sudo reboot"]) {
       expect(asks(text), text).toContain("daemon");
     }
-    expect(stopsDaemon("kill -TERM 4242", 4242)).toBe(true);
+    setDaemonPid(4242);
+    expect(plan("kill -TERM 4242").asks).toEqual([{ danger: "daemon", reason: "stops the Paseo daemon this plugin runs in" }]);
+    expect(plan("kill -9 4300 4242").asks.map((entry) => entry.danger)).toEqual(["daemon"]);
     // Another daemon (a checkout's dev daemon), a kill of something else, a grep for the word.
     for (const text of ["PASEO_HOME=/tmp/dev-home paseo daemon restart", "paseo daemon restart --home /tmp/dev-home", "kill 4243", "pkill -f vitest", "grep kill ~/.paseo/daemon.log", "paseo daemon status"]) {
-      expect(plan(text, space, { daemonPid: 4242 }).asks, text).toEqual([]);
+      expect(plan(text).asks, text).toEqual([]);
+    }
+    setDaemonPid(null);
+  });
+  it("keeps a daemon stop off the quick ways through, where writes don't ask", () => {
+    const main = { "paseo-bots.main": "true" };
+    for (const text of ["paseo daemon restart", "sudo reboot", "kill $PID", "killall node"]) {
+      expect(approvalReason(command(text), space)?.target, text).toEqual({ on: "daemon" });
+      expect(shouldAutoApproveMainChat(main, command(text), space), text).toBe(false);
+    }
+  });
+  it("asks about a kill whose target the command doesn't name, since it may be the daemon", () => {
+    for (const text of ["kill -9 $(cat /tmp/some.pid)", "kill $PID", 'kill "$pid" 2>/dev/null || true', "kill -- -4300", "kill -9 -1", "kill `cat x.pid`", "pgrep -f vitest | xargs kill", "pkill -f \"$PATTERN\"", "sleep 1; kill %1 $CHILD"]) {
+      expect(plan(text).asks, text).toEqual([{ danger: "daemon", reason: "kills a process it can't name from the command, which may be the Paseo daemon" }]);
+    }
+    // A kill in a script the command writes and runs is read too.
+    expect(plan("cat > /tmp/stop.sh <<'EOF'\nkill $(cat /tmp/x.pid)\nEOF\nbash /tmp/stop.sh").asks.map((entry) => entry.danger)).toEqual(["daemon"]);
+    // Written-out pids that aren't the daemon's, a job, a kill that only checks or lists.
+    for (const text of ["kill 4300", "kill -9 4300 4301 2>/dev/null", "kill -s TERM 4300", "kill %1", "kill -0 $PID", "kill -s 0 $(cat pid)", "kill -l", "(sleep 2; kill 4300) &", "pkill -f vitest", "killall Finder", "ssh prod 'kill $(cat /run/app.pid)'"]) {
+      expect(plan(text).asks, text).toEqual([]);
+    }
+    // Text that only mentions a kill: a heredoc written to a file nothing runs, a quoted string, a grep.
+    for (const text of ["cat > /tmp/notes.md <<'EOF'\nkill $PID\nkillall node\nEOF", "echo 'kill $PID'", "grep -n 'kill $PID' /w/a.sh"]) {
+      expect(plan(text).asks, text).toEqual([]);
+    }
+  });
+  it("copies the plugin before an install into the plugin folder, which the person agreed to on the board", () => {
+    for (const text of ["rsync -a --delete dist/ ~/.local/share/paseo-private/plugins/paseo-bots/", "cp -R bots/server /me/.local/share/paseo-private/plugins/paseo-bots/"]) {
+      const result = plan(text);
+      expect(result.asks, text).toEqual([]);
+      expect(result.paths, text).toEqual(["/me/.local/share/paseo-private/plugins/paseo-bots"]);
+      expect(result.notes.map((entry) => entry.note), text).toEqual(["outside-delete"]);
     }
   });
   it("asks about answering another session's approvals", () => {
@@ -205,7 +244,7 @@ describe("snapshots before a delete", () => {
 describe("the gate", () => {
   const root = join(base, "gate", "before-delete");
   const hourlyRoot = join(base, "gate", "hourly");
-  const gate = new ApprovalGate(new Snapshots({ root: () => root, hourlyRoot: () => hourlyRoot }), 4242);
+  const gate = new ApprovalGate(new Snapshots({ root: () => root, hourlyRoot: () => hourlyRoot }));
   const workspace: Workspace = { roots: [join(base, "gate", "ws")], home: HOME };
   const decide = (text: string, request: { name?: string; kind?: string; input?: unknown } = { name: "Bash" }) => gate.decide({ request, subject: command(text, workspace.roots[0]!), workspace, home: HOME, label: {} });
 
@@ -215,7 +254,9 @@ describe("the gate", () => {
   });
   it("asks about the classes, naming them for the notification", async () => {
     expect(await decide("git push origin main")).toMatchObject({ decision: "ask", category: "release", label: "发布", policy: { danger: ["release"] } });
+    setDaemonPid(4242);
     expect(await decide("kill 4242")).toMatchObject({ decision: "ask", label: "停止或重启 Paseo daemon" });
+    setDaemonPid(null);
   });
   // The gate's paths are made up (/me/…): /tmp is scratch, where deleting goes through without a copy.
   // What a copy holds is checked above, on real files under /tmp.
