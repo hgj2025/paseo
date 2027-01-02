@@ -246,6 +246,8 @@ describe("finished work", () => {
     git(work, "checkout", "-q", "-b", "main");
     writeFileSync(join(work, "a"), "1");
     git(work, "add", "."); git(work, "commit", "-qm", "one"); git(work, "push", "-q", "origin", "main");
+    git(work, "remote", "set-head", "origin", "main");
+    const root = execFileSync("git", ["-C", work, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     git(work, "checkout", "-q", "-b", "topic");
     writeFileSync(join(work, "a"), "2");
     git(work, "commit", "-qam", "two");
@@ -257,8 +259,11 @@ describe("finished work", () => {
     // Landed here only: a worktree still isn't removed for it.
     expect(await landedIn(work, "main")).toBe("local");
     expect(await isMerged(work, "main")).toBe(false);
+    // Started from a commit: it lands in the repository's own base branch.
+    expect(await landedIn(work, root.slice(0, 8))).toBe("local");
     git(work, "push", "-q", "origin", "main");
     expect(await landedIn(work, "main")).toBe("remote");
+    expect(await landedIn(work, root)).toBe("remote");
     expect(await isMerged(work, "main")).toBe(true);
     expect(await isMerged(work, "missing")).toBe(false);
     expect(await landedIn(work, "missing")).toBe(null);

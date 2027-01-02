@@ -4,6 +4,7 @@ import type { Bot } from "../shared/bot";
 import { isOpenWork } from "../shared/work";
 import { isInPlaceWorker, WORKER_LABEL, workerOrigin } from "../shared/workers";
 import type { BotsHost } from "./host";
+import { baseCommit } from "./lane-git";
 import type { PaseoApi } from "./paseo";
 import type { PullRequestWatch } from "./pr-watch";
 import type { WorkBoard } from "./work-board";
@@ -16,7 +17,8 @@ const run = promisify(execFile);
 const LOOK_BACK_MS = 30 * 86_400_000;
 const git = async (cwd: string, args: string[]) => (await run("git", ["-C", cwd, ...args], { timeout: 60_000 })).stdout.trim();
 
-const baseName = async (cwd: string, base?: string) => (base ?? (await git(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]))).replace(/^origin\//, "");
+// A base given as a commit isn't a branch anything lands in: the change goes to the repository's own base branch.
+const baseName = async (cwd: string, base?: string) => (base && !(await baseCommit(cwd, base)) ? base : await git(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])).replace(/^origin\//, "");
 
 /** Whether merging `cwd`'s commits into `target` would change nothing, which also covers squash merges. */
 async function holds(cwd: string, target: string): Promise<boolean> {

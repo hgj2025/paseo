@@ -4,7 +4,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { snapshotLane } from "../server/lane-git";
+import { snapshotLane, startCommit } from "../server/lane-git";
 import { MainGuard } from "../server/main-guard";
 import { Instructions, Pipeline, type LaneAction } from "../server/pipeline";
 import { WorkBoard } from "../server/work-board";
@@ -87,6 +87,39 @@ describe("what a branch holds", () => {
     const before = await snap();
     commit("i.bin", Buffer.from([0, 1, 3]));
     expect((await snap()).patch).not.toBe(before.patch);
+  });
+
+  it("starts from a base given as a full or short commit SHA", async () => {
+    git("checkout", "-q", "main");
+    const root = git("rev-parse", "HEAD");
+    commit("later.ts", "on main, after the start\n");
+    git("checkout", "-q", "-b", "from-sha", root);
+    commit("b.ts", "new\n");
+    for (const base of [root, root.slice(0, 7)]) {
+      const start = await startCommit(repo, base);
+      expect(start).toBe(root);
+      expect(await snapshotLane(repo, { base, start: "" })).toMatchObject({ from: root, files: ["b.ts"] });
+      expect(await snapshotLane(repo, { base, start })).toMatchObject({ from: root, files: ["b.ts"] });
+    }
+  });
+
+  it("still knows where it started after its base branch is deleted", async () => {
+    git("branch", "-q", "temp", "main");
+    const start = await startCommit(repo, "temp");
+    expect(start).toBe(git("rev-parse", "main"));
+    commit("b.ts", "new\n");
+    git("branch", "-q", "-D", "temp");
+    expect(await snapshotLane(repo, { base: "temp", start })).toMatchObject({ from: start, files: ["b.ts"] });
+  });
+
+  it("reads a base that is both a branch name and a commit as the branch", async () => {
+    const root = git("rev-parse", "HEAD");
+    const name = root.slice(0, 7);
+    git("checkout", "-q", "main");
+    const tip = commit("later.ts", "on main\n");
+    git("branch", "-q", name, tip);
+    expect(await startCommit(repo, name)).toBe(tip);
+    expect(await startCommit(repo, "no-such-branch")).toBe("");
   });
 
   it("reports no change, and changes that aren't committed", async () => {

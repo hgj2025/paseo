@@ -38,20 +38,35 @@ function patchId(cwd: string, from: string, sha: string): Promise<string | null>
   });
 }
 
+const commitOf = (cwd: string, name: string) => quiet(cwd, ["rev-parse", "--verify", "--quiet", `${name}^{commit}`]);
+
+const branchRefs = (base: string) => [`refs/remotes/origin/${base.replace(/^origin\//, "")}`, `refs/heads/${base}`];
+
+/**
+ * The full SHA of `base` when it names a commit but no branch, as in a base given as a (short) SHA; "" otherwise.
+ * A branch wins, so a branch whose name looks like hex is still read as the branch.
+ */
+export async function baseCommit(cwd: string, base: string): Promise<string> {
+  if (!base || base.startsWith("-")) return "";
+  for (const name of branchRefs(base)) if (await commitOf(cwd, name)) return "";
+  return commitOf(cwd, base);
+}
+
 /** The commit a new worker's branch starts from, as far as the repository can tell now. */
 export async function startCommit(repo: string, base?: string): Promise<string> {
-  const names = base ? [`refs/remotes/origin/${base.replace(/^origin\//, "")}`, `refs/heads/${base}`] : ["refs/remotes/origin/HEAD", "HEAD"];
+  const names = base ? branchRefs(base) : ["refs/remotes/origin/HEAD", "HEAD"];
   for (const name of names) {
-    const sha = await quiet(repo, ["rev-parse", "--verify", "--quiet", `${name}^{commit}`]);
+    const sha = await commitOf(repo, name);
     if (sha) return sha;
   }
-  return "";
+  return base ? baseCommit(repo, base) : "";
 }
 
 export async function snapshotLane(cwd: string, lane: Pick<Lane, "base" | "start">): Promise<LaneSnapshot> {
   const sha = (await git(cwd, ["rev-parse", "HEAD"])).trim();
   const base = lane.base.replace(/^origin\//, "");
-  const names = [...(base ? [`refs/remotes/origin/${base}`, `refs/heads/${base}`] : ["refs/remotes/origin/HEAD"]), ...(lane.start ? [lane.start] : [])];
+  const commit = await baseCommit(cwd, lane.base);
+  const names = [...(base ? branchRefs(base) : ["refs/remotes/origin/HEAD"]), ...(commit ? [commit] : []), ...(lane.start ? [lane.start] : [])];
   // The base may be ahead here or on the remote: the nearest point in common leaves out the most work that isn't the worker's.
   let from = "";
   let distance = Infinity;
