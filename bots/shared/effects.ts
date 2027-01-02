@@ -183,7 +183,7 @@ interface Ctx {
   links: { at: string[] | null };
   /** What earlier parts of the command did that later ones depend on: changed a git config. Shared with nested shells. */
   /** What earlier parts of the command did that changes how later ones read: git settings written, files written (real paths). */
-  marks: { gitConfig: boolean; written: Set<string>; env?: boolean; writes: string[]; unplaced: boolean; made: ScriptCreation[]; changed?: string[] };
+  marks: { gitConfig: boolean; written: Set<string>; env?: boolean; writes: string[]; unplaced: boolean; made: ScriptCreation[]; changed?: string[]; mayWrite?: boolean; repeats?: boolean; absent?: AbsentTool[] };
   /** The command being judged, for the `&&` list it's in. */
   command?: Command;
   /** Full backups made earlier in an `&&` list (see noteBackup): what was copied, and where to. Shared by the whole command. */
@@ -215,7 +215,41 @@ interface Ctx {
 export function commandEffects(command: string, ws: Workspace, cwd: string | null): Effect[] {
   const ctx = startCtx(ws, cwd ? [cwd] : null);
   walk(command, ctx);
+  settleAbsentTools(ctx);
   return ctx.out;
+}
+
+/**
+ * A `../node_modules/.bin/tsc` that isn't there, taken to run nothing (see projectTool): the nearest
+ * folders above its paths that are, and what the command had done when it got there.
+ */
+type AbsentTool = { head: string; theres: string[]; mayWrite: boolean; writes: number };
+
+/**
+ * An absent tool runs nothing only if nothing in the command could have put it there. Writes
+ * outside the workspace are let through, and many programs write without passing through
+ * `change` (rsync, 7z, `npm install --prefix`, `git worktree add`, `node -e`), so a step before it
+ * that isn't surely a read makes it ask, as does a write into its folders. When the command can run
+ * it again or alongside something else (a loop, a function, a pipe, `&`), the steps after it count too.
+ */
+function settleAbsentTools(ctx: Ctx): void {
+  const { absent, mayWrite, unplaced, writes, repeats } = ctx.marks;
+  const links = ctx.links.at;
+  for (const tool of absent ?? []) {
+    const written = repeats ? writes : writes.slice(0, tool.writes);
+    const made = (repeats ? mayWrite : tool.mayWrite) || unplaced || links === null || links.length || written.some((path) => tool.theres.some((there) => withinFolder(there, path) || withinFolder(path, there)));
+    if (made) addAlways(ctx, "unclear", `runs ${tool.head}, which it can't read`);
+  }
+}
+
+/**
+ * Commands that can run one again, or alongside another: in a pipe, in the background, in a
+ * function, a `for` loop, or programs that run one many times. `while`/`until` aren't kept as
+ * commands, so they're looked for in the text, where a quoted one only asks too often.
+ */
+function repeats(text: string, commands: readonly Command[]): boolean {
+  const runsAgain = (command: Command) => command.piped || command.pipes || command.inFunction || command.chain?.background || (command.words[0]?.literal && /^(for|select|watch|xargs|find|parallel)$/.test(command.words[0].value));
+  return commands.some(runsAgain) || /(^|[\s;&|(])(while|until)\s/.test(text);
 }
 
 /**
@@ -289,6 +323,7 @@ function sameShell(text: string, ctx: Ctx, trusted = ctx.trusted): void {
 function walk(text: string, ctx: Ctx): void {
   if (ctx.depth > MAX_DEPTH) return add(ctx, "unclear", "runs commands nested too deep to read");
   const commands = parse(text);
+  if (!commands || repeats(text, commands)) ctx.marks.repeats = true;
   if (!commands) return fallback(text, ctx);
   for (const command of commands) {
     if (command.chain !== ctx.chain.current) {
@@ -1163,6 +1198,20 @@ const WRAPPERS: Record<string, RegExp | null> = {
 };
 
 function run(args: Arg[], stdin: Stdin, ctx: Ctx): void {
+  const absent = ctx.marks.absent?.length ?? 0;
+  runCommand(args, stdin, ctx);
+  // An absent project tool ran nothing; anything else that isn't surely a read, or a write
+  // `change` records, may write anywhere.
+  if (ctx.marks.mayWrite || ctx.remote || (ctx.marks.absent?.length ?? 0) > absent) return;
+  const name = args[0]?.texts?.length === 1 && !args[0].glob ? args[0].texts[0]! : "";
+  if (RECORDED_WRITES.test(name) && !args.some((arg) => /^--parents$/.test(arg.value))) return;
+  if (!readsOnly(argvText(args), 1, null, null, false)) ctx.marks.mayWrite = true;
+}
+
+/** Programs whose every write goes through `change`, into marks.writes, or sets marks.mayWrite (see copy). */
+const RECORDED_WRITES = /^(cp|gcp|mv|gmv|rm|rmdir|unlink|mkdir)$/;
+
+function runCommand(args: Arg[], stdin: Stdin, ctx: Ctx): void {
   const [head, ...rest] = args;
   if (!head) return;
   // `timeout 5 $CMD`, `xargs "$TOOL"`: the program itself can't be known.
@@ -1499,16 +1548,24 @@ function projectBin(head: Arg, program: string, ctx: Ctx): boolean {
       }
     }
   }
-  return [...paths, ...others].every((path) => projectTool(path, program, ctx, ups > 0));
+  const theres: string[] = [];
+  if (![...paths, ...others].every((path) => projectTool(path, program, ctx, ups > 0, theres))) return false;
+  // In the project's own code a file it can't read isn't asked about anyway (see unreadable).
+  if (theres.length && ctx.trusted !== true) (ctx.marks.absent ??= []).push({ head: head.value, theres, mayWrite: Boolean(ctx.marks.mayWrite), writes: ctx.marks.writes.length });
+  return true;
 }
 
-/** A program file that's the project's, or, for a path that climbs from a folder that isn't sure, one that isn't there and that nothing in the command makes: that runs nothing. */
-function projectTool(path: string, program: string, ctx: Ctx, climbs: boolean): boolean {
+/**
+ * A program file that's the project's, or, for a path that climbs from a folder that isn't sure, one
+ * that isn't there: that runs nothing, as long as nothing in the command could make it (settleAbsentTools).
+ */
+function projectTool(path: string, program: string, ctx: Ctx, climbs: boolean, absent: string[]): boolean {
   if (isTempItem(path) || isTempItem(physical(path, true))) return false;
   if (climbs && probe?.kind(path) === "missing") {
     let there = path;
     while (there !== "/" && probe.kind(there) === "missing") there = there.slice(0, there.lastIndexOf("/")) || "/";
-    return !ctx.marks.unplaced && ctx.links.at?.length === 0 && !ctx.marks.writes.some((written) => withinFolder(there, written));
+    absent.push(there);
+    return true;
   }
   const modules = path.slice(0, path.lastIndexOf("/.bin/"));
   const home = physical(modules.slice(0, modules.lastIndexOf("/")) || "/", true);
@@ -1523,12 +1580,17 @@ function projectTool(path: string, program: string, ctx: Ctx, climbs: boolean): 
   return Boolean(ctx.ws.guarded?.some((folder) => withinFolder(physical(folder, true), home))) && installedBin(path, program);
 }
 
+/** Programs installed by a package of another name: `node_modules/.bin/tsc` is typescript's. */
+const BIN_PACKAGE: Record<string, string> = { tsc: "typescript", tsserver: "typescript", tsgo: "@typescript/native-preview" };
+
 /** A `node_modules/.bin/tsx` that links into its own `node_modules/tsx/`: the installed package's program. */
 function installedBin(path: string, program: string): boolean {
   const modules = path.slice(0, path.lastIndexOf("/.bin/"));
   if (!modules.endsWith("/node_modules") || isTempItem(modules) || isTempItem(physical(modules, true))) return false;
   const real = physical(path, true);
   const realModules = physical(modules, true);
+  const owner = BIN_PACKAGE[program];
+  if (owner && real.startsWith(`${realModules}/${owner}/`)) return true;
   return real.startsWith(`${realModules}/${program}/`) || new RegExp(`^${escapeRegExp(realModules)}/@[\\w.-]+/${escapeRegExp(program)}/`).test(real);
 }
 
@@ -2033,7 +2095,11 @@ function copy(program: string, args: readonly Arg[], ctx: Ctx): void {
     if (target) {
       change(ctx, replaces ? "replace" : "edit", target, program === "ln" ? "links over" : undefined, move);
       if (/^(cp|gcp|install)$/.test(program) && !has(args, /^-[a-zA-Z]*[ls]|^--(link|symbolic-link)$/)) noteCopy(source, target, ctx);
-    } else if (!destinationInside(destination, ctx)) add(ctx, !replaces ? "write" : ctx.trusted && !locate(destination, ctx, "follow") ? "unclear" : "delete", `${move ? "moves" : "copies"} files it can't name into ${destination.value}`);
+    } else {
+      // Files it can't name land somewhere it can't say: a tool run later may be one (settleAbsentTools).
+      ctx.marks.mayWrite = true;
+      if (!destinationInside(destination, ctx)) add(ctx, !replaces ? "write" : ctx.trusted && !locate(destination, ctx, "follow") ? "unclear" : "delete", `${move ? "moves" : "copies"} files it can't name into ${destination.value}`);
+    }
     if (program === "ln") {
       if (target) noteLink(target, ctx);
       else ctx.links.at = null;

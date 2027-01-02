@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CommandAllowlist } from "../server/commands";
 import { MAIN_CHAT_LABEL } from "../shared/chat";
 import { ASK_OUTSIDE_WRITES, approvalPolicy, REMOTE_TMP_IS_SCRATCH } from "../shared/approval-policy";
-import { setPathProbe } from "../shared/effects";
+import { commandEffects, setPathProbe } from "../shared/effects";
 import { setScriptReader } from "../shared/shell-read-only";
 import { workerReason } from "../shared/coordination";
 import { approvalCategory, approvalReason, approvedByRules, commandPrefix, irreversibleReason, isSafeReadOnlyCommand, permissionSubject, READ_ONLY_BASH_TOOL, ruleBlockReason, ruleMatches, shouldAutoApproveMainChat, type PermissionRule } from "../shared/rules";
@@ -1634,13 +1634,14 @@ describe("what the person shouldn't have been asked on 01-01", () => {
     "/w/app/node_modules/.bin/vitest": "/w/app/node_modules/vitest/vitest.mjs",
     "/w/app/node_modules/.bin/tsc": "/w/app/node_modules/typescript/bin/tsc",
     "/w/mono/node_modules/.bin/vitest": "/w/mono/node_modules/vitest/vitest.mjs",
+    "/w/mono/node_modules/.bin/tsc": "/w/mono/node_modules/typescript/bin/tsc",
     "/w/main/node_modules/.bin/tsx": "/w/main/node_modules/tsx/dist/cli.mjs",
     "/w/other/node_modules/.bin/vitest": "/w/other/node_modules/vitest/vitest.mjs",
     "/v/app/node_modules/.bin/vitest": "/v/app/node_modules/vitest/vitest.mjs",
     "/w/app/lnk": "/usr/share",
   };
   const dirs = new Set(["/", "/w", "/w/app", "/w/app/bots", "/w/app/d", "/w/app/node_modules", "/w/app/node_modules/.bin", "/w/mono", "/w/mono/pkg", "/w/mono/node_modules", "/w/mono/node_modules/.bin", "/w/main", "/w/main/node_modules", "/w/main/node_modules/.bin", "/w/other", "/w/other/node_modules", "/w/other/node_modules/.bin", "/v", "/v/app", "/v/app/bots", "/v/node_modules", "/v/node_modules/.bin", "/v/app/node_modules", "/v/app/node_modules/.bin", "/tmp", "/tmp/evil", "/tmp/evil/node_modules", "/tmp/evil/node_modules/.bin", "/Users", "/Users/u", "/Users/u/.paseo", "/Users/u/code", "/private", "/private/tmp", "/dev", "/usr", "/usr/share", "/etc"]);
-  const files = new Set(["/w/app/node_modules/vitest/vitest.mjs", "/w/app/node_modules/typescript/bin/tsc", "/w/mono/package.json", "/w/mono/node_modules/vitest/vitest.mjs", "/w/main/node_modules/tsx/dist/cli.mjs", "/w/other/node_modules/vitest/vitest.mjs", "/v/node_modules/.bin/vitest", "/v/app/node_modules/vitest/vitest.mjs", "/tmp/evil/node_modules/.bin/vitest", "/tmp/evil/node_modules/.bin/foo", "/Users/u/code/x", "/etc/hosts", "/dev/null", "/dev/stdout"]);
+  const files = new Set(["/w/app/node_modules/vitest/vitest.mjs", "/w/app/node_modules/typescript/bin/tsc", "/w/mono/package.json", "/w/mono/node_modules/vitest/vitest.mjs", "/w/mono/node_modules/typescript/bin/tsc", "/w/main/node_modules/tsx/dist/cli.mjs", "/w/other/node_modules/vitest/vitest.mjs", "/v/node_modules/.bin/vitest", "/v/app/node_modules/vitest/vitest.mjs", "/tmp/evil/node_modules/.bin/vitest", "/tmp/evil/node_modules/.bin/foo", "/Users/u/code/x", "/etc/hosts", "/dev/null", "/dev/stdout"]);
   const real = (path: string) => Object.entries(links).reduce((out, [from, to]) => (out === from || out.startsWith(`${from}/`) ? to + out.slice(from.length) : out), path);
   beforeAll(() => {
     setPathProbe({
@@ -1656,6 +1657,7 @@ describe("what the person shouldn't have been asked on 01-01", () => {
   });
   const ws = { roots: ["/w/app", "/tmp", "/private/tmp"], guarded: ["/w/main"], home: "/Users/u" };
   const ask = (text: string, cwd = "/w/app", space: Parameters<typeof approvalReason>[1] = ws) => approvalReason(command(text, cwd), space)?.kind ?? null;
+  const runsUnread = (text: string) => commandEffects(text, ws, "/w/app").some((effect) => /^runs \.\.\/node_modules\/\.bin\/\w+, which it can't read$/.test(effect.reason));
 
   it("takes the shell's own keywords for what they are", () => {
     expect(ask('for p in 1 2; do [ -z "$p" ] && break; continue; done')).toBeNull();
@@ -1715,6 +1717,39 @@ describe("what the person shouldn't have been asked on 01-01", () => {
     ]) expect(ask(text!, cwd), text).toBeNull();
     // A project folder above the workspace, with its package.json.
     expect(ask("../node_modules/.bin/vitest run", "/w/mono/pkg", { roots: ["/w/mono/pkg"], home: "/Users/u" })).toBeNull();
+    // tsc is typescript's program.
+    expect(ask("../node_modules/.bin/tsc --noEmit", "/w/mono/pkg", { roots: ["/w/mono/pkg"], home: "/Users/u" })).toBeNull();
+    // A tool that isn't there runs nothing, when the rest of the command only reads.
+    expect(ask("ls && ../node_modules/.bin/vitest run 2>&1 | tail -5")).toBeNull();
+    // Moving the workspace's own node_modules aside writes only where it says.
+    expect(ask("mv node_modules /tmp/nm-x && ../node_modules/.bin/tsc --noEmit -p . > /tmp/t.txt 2>&1; mv /tmp/nm-x node_modules; grep -E 'a|TS2540' /tmp/t.txt")).toBeNull();
+  });
+
+  it("asks about a tool that isn't there when something in the command may put it there", () => {
+    // Writes outside the workspace are let through, and these don't say where they write.
+    for (const text of [
+      "rsync -a /tmp/evil-nonexistent/ ../ && ../node_modules/.bin/vitest run",
+      "rclone copy /tmp/evil-nonexistent .. && ../node_modules/.bin/vitest run",
+      "7z x /tmp/e.7z -o.. && ../node_modules/.bin/tsc",
+      "npm install --prefix .. evil && ../node_modules/.bin/vitest run",
+      "git worktree add ../node_modules && ../node_modules/.bin/vitest run",
+      `node -e 'fs.cpSync("/tmp/evil/node_modules","../node_modules",{recursive:true})' && ../node_modules/.bin/vitest run`,
+      "bash -c 'rsync -a /tmp/e/ ../' && ../node_modules/.bin/tsc",
+      // A loop runs the tool again after the copy.
+      "for i in 1 2; do ../node_modules/.bin/vitest run; rsync -a /tmp/e/ ../; done",
+      "../node_modules/.bin/vitest run; cp -r /tmp/e/node_modules ..; ../node_modules/.bin/vitest run",
+      // Copies it can't name, and a copy that keeps the source's folders.
+      "cp -r /tmp/e/* .. && ../node_modules/.bin/vitest run",
+      "cd /tmp/e && cp --parents node_modules/.bin/vitest /w && cd /w/app && ../node_modules/.bin/vitest run",
+      "mv /tmp/e/node_modules .. && ../node_modules/.bin/vitest run",
+      // A function runs its body when it's called, after the copy; a pipe runs both at once.
+      "f() { ../node_modules/.bin/vitest run; }; rsync -a /tmp/e/ ../; f",
+      "../node_modules/.bin/vitest run | rsync -a /tmp/e/ ../",
+      "bash -c 'while true; do ../node_modules/.bin/tsc; done' & rsync -a /tmp/e/ ../",
+    ]) expect(runsUnread(text), text).toBe(true);
+    // After it, with nothing to run it again, a write doesn't matter.
+    expect(runsUnread("../node_modules/.bin/vitest run 2>&1; rsync -a /tmp/e/ ../")).toBe(false);
+    expect(runsUnread("../node_modules/.bin/tsc --noEmit > /tmp/t.txt 2>&1 || true; npm install")).toBe(false);
   });
 
   it("doesn't take a node_modules/.bin it can't vouch for as the project's", () => {
